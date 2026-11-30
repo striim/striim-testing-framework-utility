@@ -147,22 +147,30 @@ if [ "$ROLE" = primary ]; then
     # its only primary, 10428), and start_db refuses a running database: rejoin with start_node.
     # Right after the kill the secondary may not answer yet, and start_db then sees it running, so
     # decide again until one of them works.
-    started=
-    for _ in $(seq 1 24); do
+    # It also covers the reverse: the probe answers, the secondary dies, start_node fails.
+    started=; deadline=$(( t0 + 300 )); : > /tmp/vcluster.log
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+      rc=0
       if sql "$SECONDARY" 'SELECT 1' >/dev/null 2>&1; then
         log "$DB still running on $SECONDARY; start_node"
-        if "$VCLUSTER" start_node --db-name "$DB" --config "$VCONF" --password "$PASSWORD" \
-            --hosts "$SECONDARY" --start-hosts "$PRIMARY" >/tmp/vcluster.log 2>&1; then
+        "$VCLUSTER" start_node --db-name "$DB" --config "$VCONF" --password "$PASSWORD" \
+          --hosts "$SECONDARY" --start-hosts "$PRIMARY" >>/tmp/vcluster.log 2>&1 || rc=$?
+        if [ "$rc" -eq 0 ]; then
           wait_for 300 sql "$PRIMARY" 'SELECT 1' || fail "rejoined primary not answering"
           log "rejoined $DB in $(( $(date +%s) - t0 ))s"; started=1; break
         fi
-      elif "$VCLUSTER" start_db --db-name "$DB" --config "$VCONF" --password "$PASSWORD" \
-          --config-param "$S3_PARAMS" >/tmp/vcluster.log 2>&1; then
-        log "started $DB in $(( $(date +%s) - t0 ))s"; started=1; break
+        log "start_node failed (exit $rc); deciding again"
+      else
+        "$VCLUSTER" start_db --db-name "$DB" --config "$VCONF" --password "$PASSWORD" \
+          --config-param "$S3_PARAMS" >>/tmp/vcluster.log 2>&1 || rc=$?
+        if [ "$rc" -eq 0 ]; then
+          log "started $DB in $(( $(date +%s) - t0 ))s"; started=1; break
+        fi
+        log "start_db failed (exit $rc); deciding again"
       fi
       sleep 5
     done
-    [ -n "$started" ] || fail "neither start_db nor start_node worked within 120s (see /tmp/vcluster.log)"
+    [ -n "$started" ] || fail "neither start_db nor start_node worked within $(( $(date +%s) - t0 ))s (every attempt in /tmp/vcluster.log)"
   fi
   { printf '%s\n' "$TOKEN" > "$READY.tmp" && mv -f "$READY.tmp" "$READY"; } || fail "could not write $READY"
 else
