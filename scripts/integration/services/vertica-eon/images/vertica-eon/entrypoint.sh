@@ -143,9 +143,19 @@ if [ "$ROLE" = primary ]; then
     # A first boot that stopped part-way leaves a catalog start_db cannot use.
     [ -f "$CREATED" ] || fail "/data/$DB exists but the first boot did not finish; $RECREATE"
     t0=$(date +%s)
-    "$VCLUSTER" start_db --db-name "$DB" --config "$VCONF" --password "$PASSWORD" \
-      --config-param "$S3_PARAMS" >/tmp/vcluster.log 2>&1 || fail "start_db failed"
-    log "started $DB in $(( $(date +%s) - t0 ))s"
+    if sql "$SECONDARY" 'SELECT 1' >/dev/null 2>&1; then
+      # This node was killed alone: the database still runs on the secondary, read-only without
+      # its only primary (10428), and start_db refuses a running database. Rejoin this node.
+      log "$DB still running on $SECONDARY; start_node"
+      "$VCLUSTER" start_node --db-name "$DB" --config "$VCONF" --password "$PASSWORD" \
+        --hosts "$SECONDARY" --start-hosts "$PRIMARY" >/tmp/vcluster.log 2>&1 || fail "start_node failed"
+      wait_for 300 sql "$PRIMARY" 'SELECT 1' >/dev/null 2>&1 || fail "rejoined primary not answering"
+      log "rejoined $DB in $(( $(date +%s) - t0 ))s"
+    else
+      "$VCLUSTER" start_db --db-name "$DB" --config "$VCONF" --password "$PASSWORD" \
+        --config-param "$S3_PARAMS" >/tmp/vcluster.log 2>&1 || fail "start_db failed"
+      log "started $DB in $(( $(date +%s) - t0 ))s"
+    fi
   fi
   { printf '%s\n' "$TOKEN" > "$READY.tmp" && mv -f "$READY.tmp" "$READY"; } || fail "could not write $READY"
 else

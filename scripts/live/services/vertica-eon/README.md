@@ -17,7 +17,9 @@ How it is built:
   (shared through a volume), the node management agents, then on first boot `vcluster create_db`
   (two shards, depot 1 GB), `add_subcluster` and `init.sql`; on later boots `start_db`. A node 2
   restarted alone rejoins with `start_node`; service.yaml declares it as the member `secondary`, so a
-  `service_outage` action with `member: secondary` stops it. A first boot that stopped part-way cannot be resumed: the
+  `service_outage` action with `member: secondary` stops it. Node 1 killed alone finds the
+  database still running on node 2 (read-only without its only primary, error 10428) and rejoins
+  with `start_node`, since `start_db` refuses a running database. A first boot that stopped part-way cannot be resumed: the
   primary exits saying to recreate the stack (`python -m livetest.cli stop vertica-eon`, then start).
 - The catalog stores node IPs, so the nodes have static IPs, `.11` and `.12` of a /24 set by
   `SLT_VERTICA_EON_SUBNET` (its first three octets, default `172.16.250`). Host names

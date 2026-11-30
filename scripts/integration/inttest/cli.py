@@ -79,10 +79,14 @@ def _resolve_services(targets: list) -> list:
     if unknown:
         raise SystemExit(
             f"unknown target(s) {unknown}: expected 'all' or a service {registered}")
-    from inttest.services import with_dependencies
+    from inttest.services import DependencyError, with_dependencies
+    try:
+        ordered = with_dependencies(registered)
+    except DependencyError as e:
+        raise SystemExit(f"service dependencies: {e}") from e
     if "all" in targets:
-        return with_dependencies(registered)
-    return [s for s in with_dependencies(registered) if s in targets]
+        return ordered
+    return [s for s in ordered if s in targets]
 
 
 def _postgres_setup() -> None:
@@ -105,9 +109,12 @@ def _postgres_setup() -> None:
 def cmd_up(targets: list) -> int:
     """Bring up the resolved services (idempotent)."""
     with _compose_lock():
-        from inttest.services import with_dependencies
+        from inttest.services import DependencyError, with_dependencies
         # A named service brings up its depends_on first (vertica-eon: minio); `stop` stops only it.
-        services = with_dependencies(_resolve_services(targets))
+        try:
+            services = with_dependencies(_resolve_services(targets))
+        except DependencyError as e:
+            raise SystemExit(f"service dependencies: {e}") from e
         for service in services:
             try:
                 if "all" not in targets:

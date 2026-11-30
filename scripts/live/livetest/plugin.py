@@ -4003,7 +4003,11 @@ class LiveItem(pytest.Item):
                                                                report=lambda msg: _report(m.name, msg))
                                         _report(m.name, f"action: app {_st}{_tag}")
                                 finally:
-                                    _conc_problem = _stop_concurrent(_so_flag, _so_threads, down_service=_so_svc)
+                                    # A member outage leaves the service's routes up (vertica-eon's reach node 1), so their
+                                    # errors are not forgiven.
+                                    _conc_problem = _stop_concurrent(
+                                        _so_flag, _so_threads,
+                                        down_service=None if action_spec.get("member") else _so_svc)
                                 if _conc_problem:
                                     pytest.fail(f"{m.name}: action concurrent SQL: {_conc_problem}", pytrace=False)
                         ran = True

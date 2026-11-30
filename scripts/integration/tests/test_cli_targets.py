@@ -136,3 +136,13 @@ def test_postgres_setup_resolves_its_tokens_without_pytest():
         cwd=root, capture_output=True, text=True)
     assert probe.returncode == 0, probe.stdout + probe.stderr
     assert probe.stdout.strip() == "False", probe.stdout + probe.stderr
+
+
+def test_a_dependency_error_is_a_message_not_a_traceback(monkeypatch):
+    from inttest import services
+    def boom(names):
+        raise services.DependencyError("cycle: a -> b -> a")
+    monkeypatch.setattr(services, "with_dependencies", boom)
+    with pytest.raises(SystemExit) as exc:
+        cli._resolve_services(["postgres"])
+    assert "cycle: a -> b -> a" in str(exc.value)
