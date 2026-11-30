@@ -198,6 +198,14 @@ def test_an_outage_target_without_a_container_predicts_a_skip(monkeypatch, tmp_p
     assert c.skips and "has no container" in c.message
 
 
+def test_an_outage_member_is_checked_not_the_service_container(monkeypatch, tmp_path):
+    seen = []
+    spec = {"type": "service_outage", "service": "vertica-eon", "member": "secondary"}
+    assert gates(monkeypatch, tmp_path, m(action_specs=[spec]),
+                 outage=lambda svc, env, member=None: seen.append(member) or ("slt-x", "")) == []
+    assert seen == ["secondary"]
+
+
 def test_spanner_without_openssl_fails(monkeypatch, tmp_path):
     c, = gates(monkeypatch, tmp_path, m(requires=["spanner"]), openssl=False)
     assert c.status == doctor.FAIL and c.code == INFRA and "openssl" in c.subject

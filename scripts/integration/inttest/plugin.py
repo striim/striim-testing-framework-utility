@@ -647,6 +647,23 @@ def _int_all_skipped_guard(session, exitstatus):
     return 1 if exitstatus == 0 else exitstatus
 
 
+def _teardown_order(started) -> list:
+    """`started` by name, except that a service goes before its `depends_on` (vertica-eon before
+    minio). Only the names given: never a dependency this session did not start."""
+    from . import services as _services
+    left = sorted(started)
+    try:
+        needs = {n: set(_services.with_dependencies([n])) - {n} for n in left}
+    except Exception:  # noqa: BLE001 - an unreadable definition must not stop the teardown
+        return left
+    out = []
+    while left:
+        name = next((n for n in left if not any(n in needs[m] for m in left if m != n)), left[0])
+        out.append(name)
+        left.remove(name)
+    return out
+
+
 def pytest_sessionfinish(session, exitstatus):
     """Tear down every service THIS host brought up -- but only from the xdist
     controller (workers each reach sessionfinish independently and must not race each
@@ -688,7 +705,7 @@ def pytest_sessionfinish(session, exitstatus):
                 print(f"[integration] left running (SLT_INFRA_OWNERSHIP=shared): {', '.join(sorted(started))}")
         elif not paths_mod.flag("INT_KEEP_SERVICES"):
             failed = set()
-            for name in sorted(started):
+            for name in _teardown_order(started):
                 try:
                     _docker_mod.compose_down(name, lock)
                     # `down` is project-scoped: a same-named container of another compose project survives it

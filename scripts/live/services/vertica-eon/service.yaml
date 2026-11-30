@@ -1,6 +1,9 @@
 name: vertica-eon
 compose: compose.yaml            # relative to this file
 container: slt-vertica-eon-1     # the primary node; slt-vertica-eon-2 is the secondary
+# service_outage `member: secondary` stops node 2 instead of node 1.
+members:
+  secondary: slt-vertica-eon-2
 isolation: none                  # fixed qasource/qatarget schemas; tests use ${TID}-prefixed tables
 # Eon mode keeps its communal storage in MinIO: requiring vertica-eon brings up minio first.
 depends_on: [minio]

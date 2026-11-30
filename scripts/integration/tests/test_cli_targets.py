@@ -52,6 +52,20 @@ def test_start_postgres_runs_the_cold_db_setup(monkeypatch):
     assert started == ["postgres"] and setups == ["postgres"]
 
 
+def test_start_brings_up_a_services_dependency_first(monkeypatch):
+    started, _ = _capture(monkeypatch)
+    assert cli.cmd_up(["vertica-eon"]) == 0
+    assert started == ["minio", "vertica-eon"]
+
+
+def test_stop_stops_only_the_named_service_and_all_stops_dependents_first(monkeypatch):
+    started, _ = _capture(monkeypatch)
+    assert cli.cmd_down(["vertica-eon"]) == 0
+    assert started == [("down", "vertica-eon")]
+    order = cli._resolve_services(["all"])
+    assert order.index("minio") < order.index("vertica-eon")
+
+
 def test_start_without_postgres_skips_the_setup(monkeypatch):
     started, setups = _capture(monkeypatch)
     assert cli.cmd_up(["gcs"]) == 0

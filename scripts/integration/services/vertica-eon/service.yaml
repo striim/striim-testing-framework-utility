@@ -1,0 +1,56 @@
+name: vertica-eon
+compose: compose.yaml            # relative to this file
+container: int-vertica-eon-1     # the primary node; int-vertica-eon-2 is the secondary
+isolation: none                  # fixed qasource/qatarget schemas; tests use ${TID}-prefixed tables
+# Eon mode keeps its communal storage in MinIO: requiring vertica-eon brings up minio first.
+depends_on: [minio]
+# If INT_VERTICA_EON_HOST is set, reuse a live Eon database (from INT_VERTICA_EON_* env) and
+# skip Docker. Accounts and schemas as services/vertica.
+live_override_env: INT_VERTICA_EON_HOST
+docker_defaults:
+  host: localhost
+  port: 15435                   # node 1, primary subcluster
+  secondary_port: 15436         # node 2, secondary subcluster
+  dbname: intdb
+  admin_user: dbadmin
+  admin_password: striim
+  source_user: qasource
+  source_password: striim
+  source_schema: qasource
+  target_user: qatarget
+  target_password: striim
+  target_schema: qatarget
+# Published host ports, overridable exactly as compose.yaml interpolates them.
+docker_env:
+  port: INT_VERTICA_EON_HOST_PORT
+  secondary_port: INT_VERTICA_EON_SECONDARY_HOST_PORT
+live_env:
+  host: INT_VERTICA_EON_HOST
+  port: INT_VERTICA_EON_PORT
+  secondary_port: INT_VERTICA_EON_SECONDARY_PORT
+  dbname: INT_VERTICA_EON_DB
+  admin_user: INT_VERTICA_EON_ADMIN_USER
+  admin_password: INT_VERTICA_EON_ADMIN_PASSWORD
+  source_user: INT_VERTICA_EON_SOURCE_USER
+  source_password: INT_VERTICA_EON_SOURCE_PASSWORD
+  source_schema: INT_VERTICA_EON_SOURCE_SCHEMA
+  target_user: INT_VERTICA_EON_TARGET_USER
+  target_password: INT_VERTICA_EON_TARGET_PASSWORD
+  target_schema: INT_VERTICA_EON_TARGET_SCHEMA
+# {view_host} is the host the processor under test reaches Vertica by; the harness's own
+# connection (the vertica-eon routes) goes to node 1. The _SECONDARY_ tokens reach node 2.
+provides:
+  VERTICA_EON_HOST: "{view_host}"
+  VERTICA_EON_PORT: "{port}"
+  VERTICA_EON_SECONDARY_PORT: "{secondary_port}"
+  VERTICA_EON_DB: "{dbname}"
+  VERTICA_EON_ADMIN_USER: "{admin_user}"
+  VERTICA_EON_ADMIN_PASSWORD: "{admin_password}"
+  VERTICA_EON_SOURCE_USER: "{source_user}"
+  VERTICA_EON_SOURCE_PASSWORD: "{source_password}"
+  VERTICA_EON_SOURCE_SCHEMA: "{source_schema}"
+  VERTICA_EON_TARGET_USER: "{target_user}"
+  VERTICA_EON_TARGET_PASSWORD: "{target_password}"
+  VERTICA_EON_TARGET_SCHEMA: "{target_schema}"
+  VERTICA_EON_URL: "jdbc:vertica://{view_host}:{port}/{dbname}"
+  VERTICA_EON_SECONDARY_URL: "jdbc:vertica://{view_host}:{secondary_port}/{dbname}"

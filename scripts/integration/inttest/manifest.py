@@ -546,7 +546,10 @@ def _normalize_requires(raw, path) -> list:
         raise ManifestError(
             f"{path}: 'requires' names {unknown}, which no services root defines (known: "
             f"{sorted(known)})")
-    return out
+    try:   # a service's depends_on come first (vertica-eon needs minio), as in the live tier
+        return services.with_dependencies(out)
+    except services.DependencyError as e:
+        raise ManifestError(f"{path}: 'requires': {e}") from e
 
 
 def _normalize_file_specs(raw, field_name: str, test_dir: Path, path) -> list:

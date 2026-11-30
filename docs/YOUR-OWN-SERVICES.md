@@ -97,6 +97,7 @@ Every key a `service.yaml` can hold:
 | `isolation` | yes | `none` for every shipped service: tests keep apart by `${TID}` in their object names |
 | `compose` | yes, to start it in Docker | the compose file, relative to `service.yaml` |
 | `container` | yes, to start it in Docker | the name of the container that compose starts. The framework checks whether it runs, and reuses it when it does |
+| `members` | no | `name: container` for the service's other containers, written as `container` is (the stack prefix is added the same way). A `service_outage` action with `member: <name>` stops that container instead of `container`. The shipped `vertica-eon` declares `secondary: slt-vertica-eon-2` |
 | `docker_defaults` | no | the settings the framework and the test use when the framework runs the container: `host` and `port` (and any `*_port`), accounts, database names. Each value is available to `provides:` as `{key}` |
 | `docker_env` | no | `key: VARIABLE`: when `VARIABLE` is set, it replaces that `docker_defaults` key. Use it for every published port, with the same variable compose publishes it by, so moving the port moves both |
 | `live_override_env` | no | a variable that, when set, means "use an existing instance, do not start a container" |

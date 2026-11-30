@@ -632,3 +632,10 @@ def test_a_worker_run_never_tears_down(int_session, monkeypatch):
     monkeypatch.setenv("PYTEST_XDIST_WORKER", "gw0")
     plugin.pytest_sessionfinish(int_session.session, 0)
     assert int_session.calls == [] and int_session.registry.exists()
+
+
+def test_teardown_stops_a_service_before_its_dependency():
+    assert plugin._teardown_order({"minio", "postgres", "vertica-eon"}) == ["postgres", "vertica-eon", "minio"]
+    assert plugin._teardown_order({"oracle", "postgres"}) == ["oracle", "postgres"]
+    # a dependency this session did not start is never added
+    assert plugin._teardown_order({"vertica-eon"}) == ["vertica-eon"]
