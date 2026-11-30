@@ -620,6 +620,28 @@ def test_build_jar_uses_prebuilt_dir(tmp_path, monkeypatch):
 
 
 
+def test_build_jar_prebuilt_accepts_the_name_tag_its_pom_declares(tmp_path, monkeypatch):
+    # A module whose pom sets OP_TAG ships <Module><tag>V<version>; without the property the same
+    # name is another module's jar.
+    monkeypatch.setattr(opartifacts, "_root", lambda: tmp_path)
+    _hermetic_build_env(tmp_path, monkeypatch)
+    tagged = tmp_path / "stage" / "ReferenceOpCustExtV2v7-5.4.jar"
+    _jar(tagged, major=61)
+    monkeypatch.setenv("SLT_PREBUILT_DIR", str(tmp_path / "stage"))
+    with pytest.raises(opartifacts.OpArtifactError, match="no ReferenceOp jar"):
+        opartifacts.build_jar(MODULE, RELEASE_54, run=lambda *a, **k: pytest.fail("must not build"))
+    (tmp_path / MODULE).mkdir(parents=True, exist_ok=True)
+    (tmp_path / MODULE / "pom.xml").write_text("<project><properties><OP_TAG>CustExt</OP_TAG>"
+                                               "<OP_VERSION>V2v7</OP_VERSION></properties></project>")
+    assert opartifacts.build_jar(MODULE, RELEASE_54).path == tagged
+    monkeypatch.delenv("SLT_PREBUILT_DIR")
+    with zipfile.ZipFile(tagged, "a") as z:
+        z.writestr("META-INF/MANIFEST.MF", "Striim-Module-Name: ReferenceOpCustExtV2v7\r\n")
+    monkeypatch.setenv("SLT_PREBUILT_JAR", str(tagged))
+    built = opartifacts.build_jar(MODULE, RELEASE_54)
+    assert (built.path, built.op_name) == (tagged, "ReferenceOpCustExtV2v7")
+
+
 def test_build_jar_prebuilt_dir_never_takes_another_modules_jar(tmp_path, monkeypatch):
     _hermetic_build_env(tmp_path, monkeypatch)
     _jar(tmp_path / "stage" / "OtherOpV1-5.4.jar", major=61)

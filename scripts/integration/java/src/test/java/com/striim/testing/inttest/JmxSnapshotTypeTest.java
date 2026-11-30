@@ -4,7 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 
 import org.junit.jupiter.api.Test;
 
-/** The bean type drops the module version in both numbering schemes, as OpJmxRegistry does. */
+/** The bean type drops the module version in every numbering scheme, as OpJmxRegistry does. */
 class JmxSnapshotTypeTest {
 
     @Test
@@ -17,6 +17,16 @@ class JmxSnapshotTypeTest {
     void stripsLetterVersions() {
         assertEquals("LookupOp", JmxSnapshot.unversioned("LookupOpV8F"));
         assertEquals("LookupOp", JmxSnapshot.unversioned("LookupOpV1"));
+    }
+
+    @Test
+    void stripsFieldVersions() {
+        assertEquals("ExampleCacheOp", JmxSnapshot.unversioned("ExampleCacheOpV2v7"));
+    }
+
+    @Test
+    void keepsTheNameTag() {
+        assertEquals("ExampleCacheOpCustExt", JmxSnapshot.unversioned("ExampleCacheOpCustExtV2v7"));
     }
 
     @Test
