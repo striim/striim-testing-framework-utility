@@ -128,7 +128,7 @@ def test_the_catalog_ships_only_the_public_services():
     assert not [k for k in keys if k.split("/")[1] == "teradata"], keys
     overlays = {"live/striim/compose.node-fault.yaml", "live/striim/compose.debug.yaml"}
     assert overlays <= keys
-    assert len(keys - overlays) == 24, sorted(keys)
+    assert len(keys - overlays) == 26, sorted(keys)
 
 
 @pytest.mark.parametrize("path", COMPOSE_FILES, ids=_key)

@@ -31,8 +31,9 @@ def _say(report, msg):
             pass
 
 
-def container_for(service: str, env=None) -> tuple[str | None, str]:
-    """(container, "") for a Docker-managed service, else (None, reason) and the test skips."""
+def container_for(service: str, env=None, member: str | None = None) -> tuple[str | None, str]:
+    """(container, "") for a Docker-managed service, else (None, reason) and the test skips.
+    With `member`, the container the service's `members:` names for it, not `container`."""
     env = os.environ if env is None else env
     try:
         defn = registry.load_service(service, env=env)
@@ -44,6 +45,11 @@ def container_for(service: str, env=None) -> tuple[str | None, str]:
     if defn.live_override_env and (env.get(defn.live_override_env) or "").strip():
         return None, (f"service_outage needs the Docker {service} container; "
                       f"{defn.live_override_env} points at an existing instance")
+    if member is not None:
+        if member not in defn.members:
+            return None, (f"service_outage: service {service} has no member {member!r} "
+                          f"(members: {sorted(defn.members)})")
+        return defn.members[member], ""
     if not defn.container:
         return None, f"service_outage: service {service} has no container"
     return defn.container, ""
@@ -78,10 +84,16 @@ def restart_in_place_for(service: str, env=None, services_dir=None) -> tuple[str
     return defn.restart_in_place, defn.restart_in_place_timeout or RESTART_IN_PLACE_TIMEOUT
 
 
-def hooks_for(service: str, signal: str, env=None, services_dir=None):
+def hooks_for(service: str, signal: str, env=None, services_dir=None, member: str | None = None):
     """(graceful, restart) for `cycle`: the service's graceful_stop under TERM (None if it has
     none), its restart_in_place under RESTART (OutageError if it has none). Each is looked up
-    only for its own signal."""
+    only for its own signal. Both hooks are the service container's: with `member`, TERM is a
+    plain `docker stop` and RESTART is refused."""
+    if member is not None:
+        if signal == "RESTART":
+            raise OutageError(f"service_outage: signal RESTART cannot target member {member!r} "
+                              f"of {service}: restart_in_place is the service's own")
+        return None, None
     if signal == "TERM":
         cmd, timeout = graceful_stop_for(service, env=env, services_dir=services_dir)
         return ((cmd, timeout) if cmd else None), None

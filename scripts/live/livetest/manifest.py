@@ -71,7 +71,7 @@ _TOKEN_NAME = re.compile(r"[A-Z][A-Z0-9_]*\Z")
 VALID_RECOVER_MODES = {"kill", "stop", "quiesce", "restart"}
 _RECOVER_KEYS = {"mode", "after", "settle", "expect_running", "times", "every", "trigger", "sentinel", "node", "app"}
 _SERVICE_OUTAGE_KEYS = {"type", "service", "cycles", "delay_before", "down_for", "signal",
-                        "ready_timeout", "settle", "concurrent", "halts"}
+                        "ready_timeout", "settle", "concurrent", "halts", "member"}
 _SERVICE_OUTAGE_HALTS_KEYS = {"contains", "timeout", "restart"}
 _TOKEN_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
 # `capture` (a step of its own, or a `capture:` entry of drop_recreate_app / alter_recompile)
@@ -1753,6 +1753,28 @@ def load_manifest(path: Path) -> TestManifest:
                     raise ManifestError(
                         f"{path}: action[{i}] 'signal' must be KILL, TERM, RESTART or PAUSE, "
                         f"got {so_signal!r}")
+                so_member = None
+                if "member" in action:
+                    so_member = action["member"]
+                    if not isinstance(so_member, str) or not so_member.strip():
+                        raise ManifestError(
+                            f"{path}: action[{i}] 'service_outage' 'member' must be a non-empty "
+                            f"member name, got {so_member!r}")
+                    so_member = so_member.strip()
+                    if so_signal == "RESTART":
+                        raise ManifestError(
+                            f"{path}: action[{i}] signal RESTART cannot take 'member': "
+                            f"restart_in_place restarts the service's own container")
+                    from livetest import registry
+                    try:
+                        so_members = registry.load_service(so_service).members
+                    except registry.RegistryError as e:
+                        raise ManifestError(f"{path}: action[{i}] 'service_outage': {e}") from e
+                    if so_member not in so_members:
+                        raise ManifestError(
+                            f"{path}: action[{i}] 'service_outage' member {so_member!r} is not "
+                            f"declared by service {so_service!r} (its service.yaml 'members': "
+                            f"{sorted(so_members) or 'none'})")
                 if so_signal == "RESTART":
                     for so_key in ("down_for", "ready_timeout"):
                         if so_key in action:
@@ -1816,6 +1838,7 @@ def load_manifest(path: Path) -> TestManifest:
                         action.get("settle", 30), "settle", path),
                     "concurrent": _parse_concurrent(action, i, path, requires),
                     **({"halts": so_halts} if so_halts else {}),
+                    **({"member": so_member} if so_member else {}),
                 })
             else:
                 raise ManifestError(f"{path}: action[{i}] unknown type {action_type!r}")

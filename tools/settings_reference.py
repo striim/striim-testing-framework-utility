@@ -233,6 +233,10 @@ SERVICE_EXTRAS = {
                              "for a build without network access."),
     "SLT_VERTICA_EON_SUBNET": ("`172.16.250`", "First three octets of the /24 the two nodes get static IPs in (`.11`, `.12`). "
                                "Give each stack running at once its own."),
+    "INT_VERTICA_EON_BASE": (None, "Base image the nodes are built from: a local image built from the default, "
+                             "for a build without network access."),
+    "INT_VERTICA_EON_SUBNET": ("`172.16.240`", "First three octets of the /24 the two nodes get static IPs in (`.11`, `.12`). "
+                               "Give each stack running at once its own."),
     "SLT_BIGQUERY_WRITER_ENDPOINT": (None, "Local IPv4 HTTP endpoint for the writer's documented PSC property."),
     "SLT_BIGQUERY_TOKEN_URI": (None, "Dedicated local fake OAuth endpoint ending in `/token`."),
     "SLT_BIGQUERY_IMAGE": (None, "Required user-supplied qualified emulator image, already present locally; the framework does not build it. Retain its digest in qualification evidence."),

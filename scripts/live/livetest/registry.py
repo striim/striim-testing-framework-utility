@@ -162,6 +162,9 @@ class ServiceDef:
     # Services this one needs running first (vertica-eon needs minio): requires: and `start` bring
     # them up before it (with_dependencies).
     depends_on: list = field(default_factory=list)
+    # Other containers of the service by name (vertica-eon's `secondary` node), prefixed as
+    # `container` is: service_outage `member:` stops one of them instead of `container`.
+    members: dict = field(default_factory=dict)
 
     def __post_init__(self):
         self.family = self.family or self.name
@@ -313,7 +316,7 @@ SERVICE_KEYS = frozenset({
     "post_up", "required_files", "required_files_env", "python_module", "python_module_hint",
     "driver", "pre_up", "pre_up_env", "pre_up_check", "pre_up_timeout", "unavailable_policy",
     "graceful_stop", "graceful_stop_timeout", "restart_in_place", "restart_in_place_timeout",
-    "depends_on",
+    "depends_on", "members",
 })
 
 
@@ -374,7 +377,18 @@ def load_service(name: str, services_dir: Path | None = None, env=None) -> Servi
         driver=_driver(raw.get("driver"), path),
         family=_optional_str(raw.get("family"), "family", path) or name,
         depends_on=_depends_on(raw.get("depends_on"), name, path),
+        members=_members(raw.get("members"), path, env),
     )
+
+
+def _members(raw, path: Path, env=None) -> dict:
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict) or not all(
+            isinstance(k, str) and k.strip() and isinstance(v, str) and v.strip()
+            for k, v in raw.items()):
+        raise RegistryError(f"{path}: 'members' must map member names to container names")
+    return {k.strip(): stack.prefixed(v.strip(), env) for k, v in raw.items()}
 
 
 def _depends_on(raw, name: str, path: Path) -> list:

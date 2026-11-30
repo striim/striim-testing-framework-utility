@@ -137,9 +137,10 @@ assert:                                     # required
 ```
 
 Remaining optional keys: `password_properties:` (names `properties:` keys to wrap in `Password`),
-`requires:` (services: `postgres`, `mysql`, `mariadb`, `oracle`, `sqlserver`, `spanner`, `gcs`, `bigtable`, `vertica`, or a
-connection-only `teradata`/`servicenow`; see [SERVICES.md](SERVICES.md); a name no services root
-defines is refused at load), `ddl:`/`seed:`
+`requires:` (services: `postgres`, `mysql`, `mariadb`, `oracle`, `sqlserver`, `spanner`, `gcs`, `bigtable`, `vertica`,
+`vertica-eon`, `minio`, or a connection-only `teradata`/`servicenow`; see [SERVICES.md](SERVICES.md); a
+name no services root defines is refused at load; a service's `depends_on` is added before it, so
+`vertica-eon` brings `minio`), `ddl:`/`seed:`
 (a filename, or a `{file, db}` list — `db` defaults to `postgres-source`; other routes are
 `oracle-source`/`spanner-google`/`spanner-postgres`, …), `types:` (source schemas by `TableName`, for
 `TypeResolver`-consuming ops — see below), `source:` (drive the op as a reader — see below),

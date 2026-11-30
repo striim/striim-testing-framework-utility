@@ -860,3 +860,82 @@ def test_resume_app_checks_the_response():
     with pytest.raises(StriimError, match="RESUME APPLICATION a.b rejected: not halted"):
         c.resume_app("a.b")
     assert sent == ["RESUME APPLICATION a.b;"]
+
+
+# --- member: a named container of the service other than `container` ---------------------
+
+_EON = _BASE.replace("requires: [postgres]", "requires: [vertica-eon]")
+
+
+def test_stock_vertica_eon_declares_its_secondary_node():
+    from livetest import registry
+    d = registry.load_service("vertica-eon", env={})
+    assert d.members == {"secondary": "slt-vertica-eon-2"}
+
+
+def test_members_carry_the_stack_prefix(tmp_path):
+    from livetest import registry
+    d = registry.load_service("gsx", services_dir=_svc(tmp_path, "members: {b: slt-gsx-2}\n"),
+                              env={"SLT_STACK_PREFIX": "alt"})
+    assert (d.container, d.members) == ("alt-slt-gsx", {"b": "alt-slt-gsx-2"})
+
+
+@pytest.mark.parametrize("extra", ["members: [slt-gsx-2]\n", "members: {b: ''}\n",
+                                   "members: {b: 2}\n"])
+def test_members_must_map_names_to_containers(tmp_path, extra):
+    from livetest import registry
+    with pytest.raises(registry.RegistryError, match="'members' must map"):
+        registry.load_service("gsx", services_dir=_svc(tmp_path, extra))
+
+
+def test_member_manifest(tmp_path):
+    s = _load(tmp_path, "  - type: service_outage\n    service: vertica-eon\n"
+                        "    member: secondary\n    signal: TERM\n", base=_EON).action_specs[0]
+    assert (s["service"], s["member"], s["signal"]) == ("vertica-eon", "secondary", "TERM")
+
+
+@pytest.mark.parametrize("action,base,match", [
+    ("    service: vertica-eon\n    member: tertiary\n", _EON,
+     r"member 'tertiary' is not declared by service 'vertica-eon' .*\['secondary'\]"),
+    ("    service: postgres\n    member: secondary\n", _BASE,
+     r"member 'secondary' is not declared by service 'postgres' .*none"),
+    ("    service: vertica-eon\n    member: ''\n", _EON, "non-empty member name"),
+    ("    service: vertica-eon\n    member: secondary\n    signal: RESTART\n", _EON,
+     "signal RESTART cannot take 'member'"),
+])
+def test_member_manifest_rejects(tmp_path, action, base, match):
+    with pytest.raises(ManifestError, match=match):
+        _load(tmp_path, "  - type: service_outage\n" + action, base=base)
+
+
+def test_container_for_member():
+    assert outage.container_for("vertica-eon", env={}, member="secondary") == ("slt-vertica-eon-2", "")
+    assert outage.container_for("vertica-eon", env={})[0] == "slt-vertica-eon-1"
+
+
+def test_container_for_member_follows_the_stack_prefix():
+    c, _ = outage.container_for("vertica-eon", env={"SLT_STACK_PREFIX": "alt"}, member="secondary")
+    assert c == "alt-slt-vertica-eon-2"
+
+
+def test_container_for_unknown_member_skips():
+    c, why = outage.container_for("vertica-eon", env={}, member="tertiary")
+    assert c is None and "no member 'tertiary'" in why
+
+
+def test_container_for_member_with_live_override_skips():
+    c, why = outage.container_for("vertica-eon", env={"SLT_VERTICA_EON_HOST": "v.example"},
+                                  member="secondary")
+    assert c is None and "SLT_VERTICA_EON_HOST" in why
+
+
+def test_hooks_for_member_term_is_a_plain_stop(tmp_path, monkeypatch):
+    monkeypatch.setattr(outage, "graceful_stop_for",
+                        lambda *a, **kw: pytest.fail("graceful_stop looked up"))
+    assert outage.hooks_for("gsx", "TERM", env={}, services_dir=_svc(tmp_path, _BOTH),
+                            member="b") == (None, None)
+
+
+def test_hooks_for_member_refuses_restart(tmp_path):
+    with pytest.raises(OutageError, match="RESTART cannot target member 'b'"):
+        outage.hooks_for("gsx", "RESTART", env={}, services_dir=_svc(tmp_path, _BOTH), member="b")

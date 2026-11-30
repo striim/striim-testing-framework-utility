@@ -387,6 +387,10 @@ in the primary subcluster, node 2 in a secondary subcluster (`sc_secondary`). Re
 
 - The routes reach node 1. Connect to node 2 with `${VERTICA_EON_SECONDARY_URL}` to work in the
   secondary subcluster.
+- To stop node 2 mid-run, a `service_outage` action names its member:
+  `{type: service_outage, service: vertica-eon, member: secondary}`. Restarted, node 2 rejoins with
+  `start_node`. Without `member:` the action stops node 1, the primary subcluster, which takes the
+  database down.
 - The nodes have static IPs, because Vertica's catalog stores them: `.11` and `.12` of the /24 whose
   first three octets are `SLT_VERTICA_EON_SUBNET` (default `172.16.250`). A second stack
   (`SLT_STACK_PREFIX`) running at the same time needs another value, for example `172.16.251`, and
@@ -600,10 +604,19 @@ other ports, so both tiers can run at once. Same accounts and passwords.
 | `bigtable` (Bigtable emulator) | 19470 | `INT_BIGTABLE_HOST` and `INT_BIGTABLE_*` |
 | `gcs` (`fake-gcs-server` 1.54.0) | 14443 | `INT_GCS_HOST` and `INT_GCS_*` |
 | `vertica` (as the live tier, database `intdb`) | 15433 | `INT_VERTICA_HOST` and `INT_VERTICA_*` |
+| `vertica-eon` (as the live tier, database `intdb`; brings `minio`) | 15435, 15436 | `INT_VERTICA_EON_HOST` and `INT_VERTICA_EON_*` |
+| `minio` (as the live tier) | 19100 | none: always the container |
 | `teradata` | your instance | `INT_TERADATA_HOST` and `INT_TERADATA_*` |
 | `servicenow` | your instance | `INT_SERVICENOW_HOST` and `INT_SERVICENOW_*` |
 
 Each one's settings are under `live_env` in `scripts/integration/services/<name>/service.yaml`.
+
+`vertica-eon` runs containers `int-vertica-eon-1` (node 1) and `int-vertica-eon-2` (node 2) on the
+subnet `INT_VERTICA_EON_SUBNET` (default `172.16.240`), with its communal storage in `int-minio`.
+Its tokens are the live tier's `VERTICA_EON_*` plus `VERTICA_EON_ADMIN_USER` and
+`VERTICA_EON_ADMIN_PASSWORD`. A session that started both stops `vertica-eon` before `minio`.
+Unlike the live tier, a fresh `minio` does not reset a running `vertica-eon`: stopping `minio` alone
+(`python -m inttest.cli stop minio`) breaks the database, so stop `vertica-eon` too.
 
 ### Real Cloud Spanner
 

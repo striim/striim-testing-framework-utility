@@ -2482,7 +2482,7 @@ class LiveItem(pytest.Item):
             pytest.skip(why)
         for _spec in m.action_specs:
             if _spec["type"] == "service_outage":
-                _c, _why = outage.container_for(_spec["service"])
+                _c, _why = outage.container_for(_spec["service"], member=_spec.get("member"))
                 if _c is None:
                     pytest.skip(_why)
         os.environ.setdefault("SLT_STRIIM_VIEW_HOST", ctx.view_host)
@@ -3947,15 +3947,18 @@ class LiveItem(pytest.Item):
                             elif action_spec["type"] == "service_outage":
                                 _so_svc = action_spec["service"]
                                 _so_cycles = action_spec["cycles"]
-                                _so_c, _so_why = outage.container_for(_so_svc)
+                                _so_member = action_spec.get("member")
+                                _so_name = f"{_so_svc} {_so_member}" if _so_member else _so_svc
+                                _so_c, _so_why = outage.container_for(_so_svc, member=_so_member)
                                 if _so_c is None:
                                     # Checked before provisioning, so the environment changed.
                                     raise outage.OutageError(_so_why)
                                 _so_graceful, _so_restart = outage.hooks_for(
-                                    _so_svc, action_spec["signal"])
+                                    _so_svc, action_spec["signal"], member=_so_member)
                                 _so_ops = action_spec.get("concurrent", [])
                                 _so_halts = action_spec.get("halts")
-                                _report(m.name, f"action: service_outage {_so_svc} "
+                                _report(m.name, f"action: service_outage {_so_svc}"
+                                                f"{f' member {_so_member} ({_so_c})' if _so_member else ''} "
                                                 f"({_so_cycles} cycles, {action_spec['signal']}"
                                                 f"{', graceful_stop' if _so_graceful else ''}"
                                                 f"{', halts' if _so_halts else ''})")
@@ -3966,14 +3969,14 @@ class LiveItem(pytest.Item):
                                         _wait_hb(action_spec["delay_before"],
                                                  f"action: waiting to "
                                                  f"{'restart' if _so_restart else 'stop'} "
-                                                 f"{_so_svc}{_tag}")
+                                                 f"{_so_name}{_tag}")
                                         outage.cycle(
                                             _so_c, action_spec["signal"], action_spec["down_for"],
                                             action_spec["ready_timeout"],
                                             wait=lambda s, _t=_tag: _wait_hb(
-                                                s, f"action: {_so_svc} down, waiting to restart{_t}"),
+                                                s, f"action: {_so_name} down, waiting to restart{_t}"),
                                             report=lambda msg: _report(m.name, msg),
-                                            progress=_hb(f"action: {_so_svc} "
+                                            progress=_hb(f"action: {_so_name} "
                                                          f"{'restart' if _so_restart else 'stop/start'}"
                                                          f"{_tag}"),
                                             graceful=_so_graceful, restart=_so_restart,
@@ -3984,23 +3987,27 @@ class LiveItem(pytest.Item):
                                                     log_tail=lambda: _halt_log_tail(ctx, log_marks),
                                                     mode=ctx.mode,
                                                     report=lambda msg: _report(m.name, msg),
-                                                    progress=_hb(f"action: {_so_svc} down, "
+                                                    progress=_hb(f"action: {_so_name} down, "
                                                                  f"waiting for the app to halt"))))
                                         if _so_halts:
-                                            _report(m.name, f"action: {_so_svc} back; restarting "
+                                            _report(m.name, f"action: {_so_name} back; restarting "
                                                             f"app ({_so_halts['restart']})")
                                             outage.restart_halted(
                                                 client, app, _so_halts["restart"],
                                                 timeout=min(300, m.timeout),
                                                 report=lambda msg: _report(m.name, msg),
                                                 progress=_hb("action: waiting for app RUNNING"))
-                                        _report(m.name, f"action: {_so_svc} back{_tag}; "
+                                        _report(m.name, f"action: {_so_name} back{_tag}; "
                                                         f"watching app {action_spec['settle']:.0f}s")
                                         _st = outage.watch_app(client, app, action_spec["settle"],
                                                                report=lambda msg: _report(m.name, msg))
                                         _report(m.name, f"action: app {_st}{_tag}")
                                 finally:
-                                    _conc_problem = _stop_concurrent(_so_flag, _so_threads, down_service=_so_svc)
+                                    # A member outage leaves the service's routes up (vertica-eon's reach node 1), so their
+                                    # errors are not forgiven.
+                                    _conc_problem = _stop_concurrent(
+                                        _so_flag, _so_threads,
+                                        down_service=None if action_spec.get("member") else _so_svc)
                                 if _conc_problem:
                                     pytest.fail(f"{m.name}: action concurrent SQL: {_conc_problem}", pytrace=False)
                         ran = True

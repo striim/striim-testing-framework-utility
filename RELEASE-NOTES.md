@@ -265,6 +265,15 @@ the last release; the release makes it that version's entry.
   A second stack running at once sets its own `SLT_VERTICA_EON_SUBNET`.
 - **`depends_on:` in a `service.yaml`** names services to bring up first, for a test that requires
   it and for `python -m livetest.cli start <name>` ([docs/YOUR-OWN-SERVICES.md](docs/YOUR-OWN-SERVICES.md)).
+- **`service_outage` can stop one named container of a service.** A `service.yaml` may declare
+  `members:` (name to container); `member: <name>` on the action stops that container instead of
+  the service's own. `vertica-eon` declares `secondary`, so `member: secondary` stops node 2
+  ([docs/TEST-YAML.md](docs/TEST-YAML.md)).
+- **Integration-tier `vertica-eon` and `minio` services**, ported from the live tier: ports 15435,
+  15436 and 19100, database `intdb`, containers `int-vertica-eon-1`, `int-vertica-eon-2` and
+  `int-minio`. The integration tier now honours `depends_on`: `requires: [vertica-eon]` and
+  `python -m inttest.cli start vertica-eon` start `minio` first, and a session stops `vertica-eon`
+  before `minio` ([docs/SERVICES.md](docs/SERVICES.md)).
 - **`target.system_properties:` passes `-D` arguments to the integration driver JVM.** A mapping
   of name to value, added after `-Duser.timezone` in name order. `file.encoding` and names
   starting with `user.`, `java.`, `jdk.` or `sun.` are refused at load. Perf mode refuses the

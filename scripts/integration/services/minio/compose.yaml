@@ -1,0 +1,31 @@
+# Integration-tier MinIO, ported from scripts/live/services/minio. vertica-eon keeps its communal
+# storage here. Port 19100, not 19000, so this stack and a live stack can run at once.
+# Parallel stacks: INT_STACK_PREFIX namespaces the project and container_name.
+name: ${INT_STACK_PREFIX:+${INT_STACK_PREFIX}-}int-minio
+services:
+  int-minio:
+    # As the live tier's copy: Chainguard's free image, pinned by digest. Re-pin both together.
+    image: cgr.dev/chainguard/minio@sha256:b288eaa709ba2f799a39e9a8ceda71a08fabf90109b12c90badba9afff29485c
+    container_name: ${INT_STACK_PREFIX:+${INT_STACK_PREFIX}-}int-minio
+    command: ["server", "/data", "--address", ":9000"]
+    environment:
+      # Also in vertica-eon/compose.yaml (EON_S3_ACCESS_KEY, EON_S3_SECRET_KEY): change both.
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin-test
+    mem_limit: ${INT_MINIO_MEM_LIMIT:-512m}
+    # Both lines: this machine and its containers (vertica-eon reaches MinIO through
+    # host.docker.internal), as the other services publish (docs/SETTINGS.md, SLT_BIND_ADDRESS).
+    ports:
+      - "${SLT_BIND_ADDRESS:-0.0.0.0}:${INT_MINIO_HOST_PORT:-19100}:9000"
+      - "${SLT_BIND_GATEWAY:-${SLT_BIND_ADDRESS:-0.0.0.0}}:${INT_MINIO_HOST_PORT:-19100}:9000"
+    volumes:
+      - int-minio-data:/data
+    healthcheck:
+      # The image has bash but no curl: an HTTP GET over bash's /dev/tcp.
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/9000 && printf 'GET /minio/health/live HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && read -r s <&3 && [[ $$s == *' 200 '* ]]"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+volumes:
+  int-minio-data:

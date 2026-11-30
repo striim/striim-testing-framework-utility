@@ -126,7 +126,7 @@ def started_registry_path(state_dir: Path | None = None) -> Path:
 # test_services_live.py, spanner in test_spanner_live.py; oracle has no standalone
 # live test today).
 _BUILTIN_SERVICES = frozenset({"postgres", "oracle", "spanner", "sqlserver", "gcs", "mysql",
-                               "mariadb", "teradata", "vertica", "bigtable"})
+                               "mariadb", "teradata", "vertica", "vertica-eon", "minio", "bigtable"})
 
 
 def supported_services() -> frozenset:
@@ -352,6 +352,43 @@ def _service_spec(service_name: str) -> dict:
     spec.update(hook_policy(spec, path))
     spec['required_files_env'] = _required_files_env(spec.get('required_files_env'), path)
     return spec
+
+
+class DependencyError(ValueError):
+    """A service.yaml `depends_on` is malformed or the services depend on each other."""
+
+
+def dependencies(service_name: str) -> list:
+    """The service's `depends_on` (vertica-eon needs minio), as the live tier reads it."""
+    deps = _service_spec(service_name).get("depends_on") or []
+    if not isinstance(deps, list) or not all(isinstance(d, str) and d.strip() for d in deps):
+        raise DependencyError(f"{service_name}: 'depends_on' must be a list of service names")
+    if service_name in deps:
+        raise DependencyError(f"{service_name}: 'depends_on' names the service itself")
+    return list(deps)
+
+
+def with_dependencies(names) -> list:
+    """``names`` with each service's ``depends_on`` before it, recursively, each name once, in
+    first-seen order: the bring-up order (teardown is its reverse). Mirrors the live tier's
+    ``livetest.registry.with_dependencies``; a cycle raises DependencyError."""
+    out: list = []
+    path: list = []
+
+    def visit(name):
+        if name in out:
+            return
+        if name in path:
+            raise DependencyError(f"services depend on each other: {' -> '.join(path + [name])}")
+        path.append(name)
+        for dep in dependencies(name):
+            visit(dep)
+        path.pop()
+        out.append(name)
+
+    for n in names:
+        visit(n)
+    return out
 
 
 def live_service_dir(service_name: str) -> Path:

@@ -240,6 +240,8 @@ def test_every_service_publishing_an_overridable_port_declares_docker_env():
             continue
         raw = tokens_mod._load_service_def(compose.parent.name, services_dir)
         declared = set((raw.get("docker_env") or {}).values())
+        for dep in raw.get("depends_on") or ():   # vertica-eon's compose dials minio's published port
+            declared |= set((tokens_mod._load_service_def(dep, services_dir).get("docker_env") or {}).values())
         for var in published:
             if var not in declared:
                 missing.append(f"{compose.parent.name}:{var}")

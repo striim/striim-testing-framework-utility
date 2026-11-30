@@ -772,7 +772,8 @@ def check_case_gates(files: list, env: dict, dotenv: dict, tier_of=None, which=N
                                          f"a single server, so it skips"))
         for spec in m.action_specs:
             if spec["type"] == "service_outage":
-                container, why = outage(spec["service"], env)
+                member = {"member": spec["member"]} if spec.get("member") else {}
+                container, why = outage(spec["service"], env, **member)
                 if container is None:
                     checks.append(_skip(subject, why))
         if {"spanner", "gcs", "bigquery"} & ({*m.requires} | {_family(s) for s in m.requires}):

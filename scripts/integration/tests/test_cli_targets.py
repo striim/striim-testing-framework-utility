@@ -52,6 +52,20 @@ def test_start_postgres_runs_the_cold_db_setup(monkeypatch):
     assert started == ["postgres"] and setups == ["postgres"]
 
 
+def test_start_brings_up_a_services_dependency_first(monkeypatch):
+    started, _ = _capture(monkeypatch)
+    assert cli.cmd_up(["vertica-eon"]) == 0
+    assert started == ["minio", "vertica-eon"]
+
+
+def test_stop_stops_only_the_named_service_and_all_stops_dependents_first(monkeypatch):
+    started, _ = _capture(monkeypatch)
+    assert cli.cmd_down(["vertica-eon"]) == 0
+    assert started == [("down", "vertica-eon")]
+    order = cli._resolve_services(["all"])
+    assert order.index("minio") < order.index("vertica-eon")
+
+
 def test_start_without_postgres_skips_the_setup(monkeypatch):
     started, setups = _capture(monkeypatch)
     assert cli.cmd_up(["gcs"]) == 0
@@ -122,3 +136,13 @@ def test_postgres_setup_resolves_its_tokens_without_pytest():
         cwd=root, capture_output=True, text=True)
     assert probe.returncode == 0, probe.stdout + probe.stderr
     assert probe.stdout.strip() == "False", probe.stdout + probe.stderr
+
+
+def test_a_dependency_error_is_a_message_not_a_traceback(monkeypatch):
+    from inttest import services
+    def boom(names):
+        raise services.DependencyError("cycle: a -> b -> a")
+    monkeypatch.setattr(services, "with_dependencies", boom)
+    with pytest.raises(SystemExit) as exc:
+        cli._resolve_services(["postgres"])
+    assert "cycle: a -> b -> a" in str(exc.value)

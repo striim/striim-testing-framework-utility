@@ -70,7 +70,7 @@ make_certs() {
 }
 
 nma_up() { curl -sfk "https://$1:5554/v1/health"; }
-sql() { "$VSQL" -h "$1" -U dbadmin -w "$PASSWORD" -d "$DB" -Atc "$2"; }
+sql() { timeout 15 "$VSQL" -h "$1" -U dbadmin -w "$PASSWORD" -d "$DB" -Atc "$2"; }
 
 # Secondary: wait (up to $1 seconds) until the primary's current life is ready. READY matching
 # a BOOT that changed since our entry is a new life that finished. READY matching the BOOT seen
@@ -143,9 +143,34 @@ if [ "$ROLE" = primary ]; then
     # A first boot that stopped part-way leaves a catalog start_db cannot use.
     [ -f "$CREATED" ] || fail "/data/$DB exists but the first boot did not finish; $RECREATE"
     t0=$(date +%s)
-    "$VCLUSTER" start_db --db-name "$DB" --config "$VCONF" --password "$PASSWORD" \
-      --config-param "$S3_PARAMS" >/tmp/vcluster.log 2>&1 || fail "start_db failed"
-    log "started $DB in $(( $(date +%s) - t0 ))s"
+    # Killed alone, this node finds the database still running on the secondary (read-only without
+    # its only primary, 10428), and start_db refuses a running database: rejoin with start_node.
+    # Right after the kill the secondary may not answer yet, and start_db then sees it running, so
+    # decide again until one of them works.
+    # It also covers the reverse: the probe answers, the secondary dies, start_node fails.
+    started=; deadline=$(( t0 + 300 )); : > /tmp/vcluster.log
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+      rc=0
+      if sql "$SECONDARY" 'SELECT 1' >/dev/null 2>&1; then
+        log "$DB still running on $SECONDARY; start_node"
+        "$VCLUSTER" start_node --db-name "$DB" --config "$VCONF" --password "$PASSWORD" \
+          --hosts "$SECONDARY" --start-hosts "$PRIMARY" >>/tmp/vcluster.log 2>&1 || rc=$?
+        if [ "$rc" -eq 0 ]; then
+          wait_for 300 sql "$PRIMARY" 'SELECT 1' || fail "rejoined primary not answering"
+          log "rejoined $DB in $(( $(date +%s) - t0 ))s"; started=1; break
+        fi
+        log "start_node failed (exit $rc); deciding again"
+      else
+        "$VCLUSTER" start_db --db-name "$DB" --config "$VCONF" --password "$PASSWORD" \
+          --config-param "$S3_PARAMS" >>/tmp/vcluster.log 2>&1 || rc=$?
+        if [ "$rc" -eq 0 ]; then
+          log "started $DB in $(( $(date +%s) - t0 ))s"; started=1; break
+        fi
+        log "start_db failed (exit $rc); deciding again"
+      fi
+      sleep 5
+    done
+    [ -n "$started" ] || fail "neither start_db nor start_node worked within $(( $(date +%s) - t0 ))s (every attempt in /tmp/vcluster.log)"
   fi
   { printf '%s\n' "$TOKEN" > "$READY.tmp" && mv -f "$READY.tmp" "$READY"; } || fail "could not write $READY"
 else
