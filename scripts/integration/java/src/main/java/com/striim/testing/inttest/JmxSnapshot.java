@@ -53,10 +53,11 @@ final class JmxSnapshot {
     static final String DOMAIN = "com.example";
 
     /**
-     * Mirrors {@code OpJmxRegistry.VERSIONED}, both schemes: {@code FooOpV8_7} and the older
-     * {@code FooOpV8F} give {@code FooOp}.
+     * Mirrors {@code OpJmxRegistry.VERSIONED}, every scheme: {@code FooOpV2v7}, {@code FooOpV8_7} and
+     * the older {@code FooOpV8F} give {@code FooOp}. A name tag stays: {@code FooOpCustExtV2v7} gives
+     * {@code FooOpCustExt}.
      */
-    private static final Pattern VERSIONED = Pattern.compile("^(.+?)V\\d+(?:_\\d+|[A-Z]*)$");
+    private static final Pattern VERSIONED = Pattern.compile("^(.+?)V\\d+(?:v\\d+|_\\d+|[A-Z]*)$");
 
     private static final String REGISTRY_SIMPLE_NAME = ".OpJmxRegistry";
 

@@ -105,6 +105,17 @@ def module_name(module_ref: str) -> str:
     return _module_dir(module_ref).name
 
 
+def name_tag(module_ref: str) -> str:
+    """The module's name tag: its pom's `OP_TAG` or `UDF_TAG` property (e.g. "CustExt"), which
+    sits between the module name and the version in its jar and Striim-Module-Name; "" if none."""
+    try:
+        text = (_root() / _module_dir(module_ref) / "pom.xml").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    m = re.search(r"<(OP_TAG|UDF_TAG)>\s*([A-Za-z0-9]+)\s*</\1>", text)
+    return m.group(2) if m else ""
+
+
 def _release_jar_candidates(module_dir: Path, series: str) -> list[Path]:
     target = module_dir / "target"
     if not target.is_dir():
@@ -389,11 +400,17 @@ def prebuilt_env_var(module_ref: str) -> str:
     return "SLT_PREBUILT_JAR_" + re.sub(r"[^A-Z0-9]", "_", module_name(module_ref).upper())
 
 
+def _tag_re(module_ref: str) -> str:
+    """The optional name tag in a jar name: a module that gained a tag keeps older untagged jars."""
+    tag = name_tag(module_ref)
+    return f"(?:{re.escape(tag)})?" if tag else ""
+
+
 def _prebuilt_jar(module_ref: str, suffix: str, series: str | None = None
                   ) -> tuple[Path, str] | None:
     """The prebuilt jar to use instead of building `module_ref`, and the variable that chose it;
     None when no prebuilt variable is set. A directory must hold exactly one jar of THIS module
-    named "<module>[V<version>]-<suffix>.jar" or "-<series>.jar" (the name Maven gives the jar that
+    named "<module>[<tag>][V<version>]-<suffix>.jar" or "-<series>.jar" (the name Maven gives the jar that
     ships), searched recursively; one of each is ambiguous. Another module's jar never stands in."""
     for var in (prebuilt_env_var(module_ref), "SLT_PREBUILT_JAR", "SLT_PREBUILT_DIR"):
         value = os.environ.get(var)
@@ -406,7 +423,7 @@ def _prebuilt_jar(module_ref: str, suffix: str, series: str | None = None
     if path.is_dir():
         mod = module_name(module_ref)
         # A release jar beside a series jar is ambiguous: one may be a stale framework copy.
-        own = re.compile(rf"{re.escape(mod)}(?:V\d[^-]*)?-(?:{'|'.join(map(re.escape, names))})\.jar",
+        own = re.compile(rf"{re.escape(mod)}{_tag_re(module_ref)}(?:V\d[^-]*)?-(?:{'|'.join(map(re.escape, names))})\.jar",
                          re.IGNORECASE)
         matches = sorted(p for p in path.rglob("*.jar")
                          if own.fullmatch(p.name) and not opjarrelease.is_private_cache(p))
@@ -421,7 +438,7 @@ def _prebuilt_jar(module_ref: str, suffix: str, series: str | None = None
     elif var == "SLT_PREBUILT_JAR" and path.is_file():
         mod_id = jar_module_name(path)
         mod = module_name(module_ref)
-        own = re.compile(rf"{re.escape(mod)}(?:V\d[^-]*)?", re.IGNORECASE)
+        own = re.compile(rf"{re.escape(mod)}{_tag_re(module_ref)}(?:V\d[^-]*)?", re.IGNORECASE)
         if mod_id and not own.fullmatch(mod_id):
             raise OpJarRejected(
                 f"{var}: Striim-Module-Name {mod_id!r} does not match module {mod!r}: {path}")
