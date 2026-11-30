@@ -70,7 +70,7 @@ make_certs() {
 }
 
 nma_up() { curl -sfk "https://$1:5554/v1/health"; }
-sql() { "$VSQL" -h "$1" -U dbadmin -w "$PASSWORD" -d "$DB" -Atc "$2"; }
+sql() { timeout 15 "$VSQL" -h "$1" -U dbadmin -w "$PASSWORD" -d "$DB" -Atc "$2"; }
 
 # Secondary: wait (up to $1 seconds) until the primary's current life is ready. READY matching
 # a BOOT that changed since our entry is a new life that finished. READY matching the BOOT seen
@@ -147,10 +147,19 @@ if [ "$ROLE" = primary ]; then
       # This node was killed alone: the database still runs on the secondary, read-only without
       # its only primary (10428), and start_db refuses a running database. Rejoin this node.
       log "$DB still running on $SECONDARY; start_node"
-      "$VCLUSTER" start_node --db-name "$DB" --config "$VCONF" --password "$PASSWORD" \
-        --hosts "$SECONDARY" --start-hosts "$PRIMARY" >/tmp/vcluster.log 2>&1 || fail "start_node failed"
-      wait_for 300 sql "$PRIMARY" 'SELECT 1' >/dev/null 2>&1 || fail "rejoined primary not answering"
-      log "rejoined $DB in $(( $(date +%s) - t0 ))s"
+      if "$VCLUSTER" start_node --db-name "$DB" --config "$VCONF" --password "$PASSWORD" \
+          --hosts "$SECONDARY" --start-hosts "$PRIMARY" >/tmp/vcluster.log 2>&1; then
+        wait_for 300 sql "$PRIMARY" 'SELECT 1' || fail "rejoined primary not answering"
+        log "rejoined $DB in $(( $(date +%s) - t0 ))s"
+      elif sql "$SECONDARY" 'SELECT 1' >/dev/null 2>&1; then
+        fail "start_node failed with $DB still running on $SECONDARY"
+      else
+        # The secondary went down meanwhile: nothing runs, so start the whole database.
+        log "start_node failed and $SECONDARY no longer answers; start_db"
+        "$VCLUSTER" start_db --db-name "$DB" --config "$VCONF" --password "$PASSWORD" \
+          --config-param "$S3_PARAMS" >/tmp/vcluster.log 2>&1 || fail "start_db failed"
+        log "started $DB in $(( $(date +%s) - t0 ))s"
+      fi
     else
       "$VCLUSTER" start_db --db-name "$DB" --config "$VCONF" --password "$PASSWORD" \
         --config-param "$S3_PARAMS" >/tmp/vcluster.log 2>&1 || fail "start_db failed"
