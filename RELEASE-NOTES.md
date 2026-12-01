@@ -258,6 +258,10 @@ the last release; the release makes it that version's entry.
 
 **New**
 
+- **A progress trigger's read that times out is retried until the trigger's `timeout`.** A Striim
+  status read or a count that times out under load (a 1M-row load made `STATUS` miss its 5 s once)
+  no longer fails the case at once as `progress-read-error`; any other read error still does, and
+  the deadline error names the last timeout.
 - **`recover.trigger` `kind: target-count` reads Vertica tables.** `db` may be `vertica-source`,
   `vertica-target`, `vertica-eon-source` or `vertica-eon-target`. For this, the ownership ledger
   acquires the tables those routes' DDL files create (`vertica-table`, in the route's own schema):

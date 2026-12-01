@@ -56,6 +56,54 @@ def test_late_read_cannot_satisfy():
         wait(normalize(spec()), read, now=clock.now, sleep=clock.sleep)
 
 
+def test_a_timed_out_read_is_retried_until_the_window_opens():
+    # A Striim status read or a count that times out under load is not a failure until the deadline.
+    from livetest.progress import normalize, wait
+    class ReadTimeout(Exception):   # as requests names it; the client raises its own error from it
+        pass
+    def striim_error():
+        try:
+            raise ReadTimeout("HTTPConnectionPool(host='localhost', port=9080)")
+        except ReadTimeout as cause:
+            try:
+                raise RuntimeError("could not read status for app") from cause
+            except RuntimeError as e:
+                return e
+    clock = Clock(); results = iter([TimeoutError("Read timed out"), striim_error(), 3])
+    def read(left):
+        r = next(results)
+        if isinstance(r, Exception): raise r
+        return r
+    found = wait(normalize(spec()), read, now=clock.now, sleep=clock.sleep)
+    assert found["value"] == 3 and found["held"] is True
+
+
+def test_timed_out_reads_to_the_deadline_name_the_last_one():
+    from livetest.progress import normalize, wait, ProgressError
+    clock = Clock()
+    def read(left): raise TimeoutError("Read timed out")
+    with pytest.raises(ProgressError, match="progress-deadline: last observed None; last read timed out: Read timed out"):
+        wait(normalize(spec()), read, now=clock.now, sleep=clock.sleep)
+
+
+def test_a_read_that_fails_otherwise_still_fails_at_once():
+    from livetest.progress import normalize, wait, ProgressError
+    clock = Clock(); calls = []
+    def read(left): calls.append(left); raise ValueError("relation does not exist")
+    with pytest.raises(ProgressError, match="progress-read-error: relation does not exist"):
+        wait(normalize(spec()), read, now=clock.now, sleep=clock.sleep)
+    assert len(calls) == 1
+
+
+def test_a_progress_error_from_the_read_is_not_retried():
+    from livetest.progress import normalize, wait, ProgressError
+    clock = Clock(); calls = []
+    def read(left): calls.append(left); raise ProgressError("progress-app-not-running")
+    with pytest.raises(ProgressError, match="progress-app-not-running"):
+        wait(normalize(spec()), read, now=clock.now, sleep=clock.sleep)
+    assert len(calls) == 1
+
+
 def test_checkpoint_advance_uses_selected_numeric_field():
     from livetest.progress import normalize, checkpoint_position
     s = normalize({"kind": "checkpoint", "timeout": "2s"})

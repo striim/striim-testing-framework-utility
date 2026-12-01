@@ -150,9 +150,21 @@ def held(s, value, baseline=0):
     return value > s.get("above", baseline) and ("below" not in s or value < s["below"])
 
 
+def _timed_out(e):
+    """A read that timed out (a busy server under load), not one that failed: retried to the deadline."""
+    seen = set()
+    while e is not None and id(e) not in seen:
+        seen.add(id(e))
+        if isinstance(e, TimeoutError) or "Timeout" in type(e).__name__ or "timed out" in str(e):
+            return True
+        e = e.__cause__ or e.__context__
+    return False
+
+
 def wait(s, read, *, baseline=0, now=time.monotonic, sleep=time.sleep, status=None):
     started = now(); deadline = started + s["timeout"]
     last = None
+    timed_out = None
     while now() < deadline:
         if status is not None and status() != "RUNNING":
             raise ProgressError("progress-app-not-running")
@@ -160,8 +172,14 @@ def wait(s, read, *, baseline=0, now=time.monotonic, sleep=time.sleep, status=No
             break
         try:
             last = _integer(read(deadline - now()))
+        except ProgressError:
+            raise
         except Exception as e:
-            raise ProgressError(f"progress-read-error: {e}") from e
+            if not _timed_out(e):
+                raise ProgressError(f"progress-read-error: {e}") from e
+            timed_out = e
+            sleep(max(0, min(s["poll"], deadline - now())))
+            continue
         at = now()
         if at > deadline:
             break
@@ -171,7 +189,8 @@ def wait(s, read, *, baseline=0, now=time.monotonic, sleep=time.sleep, status=No
         if "below" in s and last >= s["below"]:
             raise ProgressError(f"progress-window-missed: observed {last}")
         sleep(max(0, min(s["poll"], deadline - now())))
-    raise ProgressError(f"progress-deadline: last observed {last}")
+    tail = f"; last read timed out: {timed_out}" if timed_out is not None else ""
+    raise ProgressError(f"progress-deadline: last observed {last}{tail}")
 
 
 def after_interrupt(s, read, *, now=time.monotonic):
