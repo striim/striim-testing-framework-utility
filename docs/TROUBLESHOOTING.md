@@ -168,10 +168,10 @@ which nothing executed as **exit 3, not a pass**.
 | `raw-file-route-unsupported` | Raw inventory needs Docker access to owned output files. | Run the case in Docker mode with its owned directory. |
 | `raw-file-target-not-owned` | The raw path is outside this attempt's confirmed owned directory. | Use ${OWNED_DIR} and let the framework acquire the exact output scope. |
 
-## Prior-attempt Spanner or Kafka resources
+## Prior-attempt Spanner, Vertica or Kafka resources
 
-A later attempt can fail with `collision:kafka-topic` or `collision:spanner-table`
-after an earlier attempt's cleanup failed. This is intentional: attempts can use
+A later attempt can fail with `collision:kafka-topic`, `collision:spanner-table` or
+`collision:vertica-table` after an earlier attempt's cleanup failed. This is intentional: attempts can use
 the same run/worker/case name, but matching names and endpoints cannot prove an
 object's incarnation. Replay refuses prior-attempt sink deletes, and acquisition
 refuses to clear a resource that already exists.
@@ -216,6 +216,23 @@ admin = SpannerAdmin({"project": os.environ["CLEANUP_PROJECT"],
 table = os.environ["CLEANUP_TABLE"]
 admin.drop_owned_table(table)
 assert table not in admin.list_owned_tables(), "table is still present"
+PY
+```
+
+For a leftover Vertica table (`<schema>.<table>` as recorded; the route's user owns the schema):
+
+```bash
+export CLEANUP_HOST='<recorded host>' CLEANUP_PORT='<recorded port>' CLEANUP_DATABASE='<recorded dbname>'
+export CLEANUP_USER='<route user>' CLEANUP_PASSWORD='<its password>' CLEANUP_TABLE='<exact recorded schema.table>'
+.venv-test/bin/python - <<'PY'
+import os
+from livetest.verticaadmin import VerticaAdmin
+schema, table = os.environ["CLEANUP_TABLE"].split(".", 1)
+admin = VerticaAdmin({"host": os.environ["CLEANUP_HOST"], "port": os.environ["CLEANUP_PORT"],
+                      "dbname": os.environ["CLEANUP_DATABASE"], "target_user": os.environ["CLEANUP_USER"],
+                      "target_password": os.environ["CLEANUP_PASSWORD"], "target_schema": schema}, role="target")
+admin._drop([table])
+assert table not in [t.lower() for t in admin._list_tables()], "table is still present"
 PY
 ```
 

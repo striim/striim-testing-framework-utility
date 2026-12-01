@@ -20,7 +20,8 @@ _FIELDS = {
     "kafka-consumer": {"topic", "partition", "group", "above"},
     "postgres-slot": {"db", "slot", "above"},
 }
-_DBS = {"postgres-source", "postgres-target", "spanner-google", "spanner-postgres"}
+_DBS = {"postgres-source", "postgres-target", "spanner-google", "spanner-postgres",
+        "vertica-source", "vertica-target", "vertica-eon-source", "vertica-eon-target"}
 
 
 def lsn(value):
@@ -105,8 +106,17 @@ def reader(s, *, admins, tokens, client, app, owned):
     name_key = "table" if kind == "target-count" else "slot" if kind == "postgres-slot" else "topic"
     name = render(s[name_key], tokens)
     db = s.get("db", "kafka")
-    resource = "pg-table" if db.startswith("postgres") and kind == "target-count" else (
+    vertica = kind == "target-count" and db.startswith("vertica-")
+    resource = "pg-table" if db.startswith("postgres") and kind == "target-count" else "vertica-table" if vertica else (
         "spanner-table" if kind == "target-count" else "pg-slot" if kind == "postgres-slot" else "topic")
+    if vertica:
+        from livetest.ownership import vertica_table_name
+        if db not in admins:
+            raise ProgressError(f"progress-target-not-owned: {name}")
+        try:
+            name = vertica_table_name(admins[db]["admin"], name)    # the ledger's schema.table
+        except Exception as e:
+            raise ProgressError(f"invalid-progress-target: {e}") from e
     if not owned(resource, db, name):
         raise ProgressError(f"progress-target-not-owned: {name}")
     admin = admins[db]["admin"]
@@ -121,6 +131,8 @@ def reader(s, *, admins, tokens, client, app, owned):
             if len(rows) != 1 or rows[0][0] is None: raise ValueError("slot position unavailable")
             return lsn(rows[0][0])
         return position
+    if vertica:
+        return lambda left: _integer(admin.count_rows_bounded(name, left))
     if db.startswith("postgres"):
         sql = "SELECT count(*) FROM " + _table(name)
         return lambda left: _integer(PgProbe(admin).query(sql, remaining=left)[0][0])

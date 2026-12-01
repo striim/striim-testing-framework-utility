@@ -270,3 +270,39 @@ def test_refused_fault_record_carries_deadline_utc():
     row = records[-1]["actual"]["rows"][0]
     _utc(row["deadlineUtc"])
     assert row["issuedAt"] is None and row["issuedUtc"] is None
+
+
+@pytest.mark.parametrize("route", ["vertica-target", "vertica-eon-target", "vertica-source", "vertica-eon-source"])
+def test_vertica_count_reads_an_owned_table_within_the_deadline(route, tmp_path):
+    from types import SimpleNamespace
+    from livetest import progress
+    from livetest.ownership import Ledger
+    from livetest.verticaadmin import VerticaAdmin
+    schema = "qatarget" if route.endswith("target") else "qasource"
+    calls = []
+    def connect(**kw):
+        calls.append(kw)
+        def execute(sql): calls.append(sql)
+        return SimpleNamespace(cursor=lambda: SimpleNamespace(execute=execute, fetchall=lambda: [(4,)]),
+                               close=lambda: calls.append("closed"))
+    admin = VerticaAdmin({"host": "h", "port": 5433, f"{schema[2:]}_schema": schema, f"{schema[2:]}_user": schema},
+                         connect=connect, role=schema[2:])
+    ledger = Ledger(tmp_path / "ledger.json", SimpleNamespace(attempt="current"), {"entries": []}, env={})
+    ledger.add("vertica-table", f"{schema}.case_rows", route, "confirmed")
+    kw = dict(admins={route: {"admin": admin}}, tokens={"TID": "case_", "S": schema.upper()}, client=None,
+              app="N.A", owned=ledger.owns)
+    for table in ("${TID}rows", "${S}.${TID}ROWS", '"${TID}rows"'):
+        read = progress.reader(progress.normalize({**spec(), "db": route, "table": table}), **kw)
+        assert read(.3) == 4
+        assert calls[-2] == f"SELECT COUNT(*) FROM {schema}.case_rows" and calls[-1] == "closed"
+        assert calls[-3]["connection_timeout"] == .3
+    for table in ("${TID}other", "public.${TID}rows"):
+        with pytest.raises(progress.ProgressError, match="not-owned|invalid-progress-target"):
+            progress.reader(progress.normalize({**spec(), "db": route, "table": table}), **kw)
+    with pytest.raises(progress.ProgressError, match="progress-target-not-owned"):
+        progress.reader(progress.normalize({**spec(), "db": route, "table": "rows"}), **{**kw, "admins": {}})
+
+
+def test_vertica_admin_route_is_not_a_trigger_target():
+    with pytest.raises(ManifestError, match="unsupported database route"):
+        _normalize_recover({"mode": "stop", "trigger": {**spec(), "db": "vertica-admin"}}, "test.yaml")

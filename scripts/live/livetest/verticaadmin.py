@@ -30,7 +30,7 @@ def _default_connect(**kw):
         warnings.filterwarnings("ignore", message="TLS is not configured on the server")
         return vertica_python.connect(host=kw["host"], port=int(kw["port"]), user=kw["user"],
                                       password=kw["password"], database=kw["database"],
-                                      autocommit=True, connection_timeout=30)
+                                      autocommit=True, connection_timeout=kw.get("connection_timeout", 30))
 
 
 class VerticaAdmin:
@@ -216,6 +216,26 @@ class VerticaAdmin:
         # writer's uncommitted rows and no count_rows_committed is needed (assertions/data.py).
         _, rows = self._query(f"SELECT COUNT(*) FROM {self._qualified(table)}")
         return int(rows[0][0])
+
+    def count_rows_bounded(self, table: str, remaining: float) -> int:
+        """COUNT(*) within ``remaining`` seconds: one connect attempt, its socket timeout (connect
+        and reads) set to ``remaining``, the call joined for ``remaining``."""
+        from livetest.lifecycle import bounded
+        sql = f"SELECT COUNT(*) FROM {self._qualified(table)}"
+        remaining = max(0.05, float(remaining))
+        user, pw = self._creds(self.role)
+
+        def work():
+            conn = self._connect(host=self.dsn["host"], port=self.dsn["port"],
+                                 database=self.dsn.get("dbname", "sltdb"), user=user, password=pw,
+                                 connection_timeout=remaining)
+            try:
+                cur = conn.cursor()
+                cur.execute(sql)
+                return int(cur.fetchall()[0][0])
+            finally:
+                conn.close()
+        return bounded(work, remaining)
 
     def select_rows(self, table: str) -> list[dict]:
         cols, rows = self._query(f"SELECT * FROM {self._qualified(table)}")
