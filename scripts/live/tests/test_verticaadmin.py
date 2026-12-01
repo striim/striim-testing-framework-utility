@@ -251,3 +251,21 @@ def test_table_listing_does_not_match_an_underscore_lookalike():
     db = _CatalogDb()
     adm = VerticaAdmin({**_dsn(), "source_schema": "qa_source"}, connect=db.connect)
     assert adm._list_tables() == ["wanted"]
+
+
+def test_count_rows_bounded_sets_the_socket_timeout_and_is_joined_for_remaining():
+    import threading
+    from livetest.lifecycle import ProbeHung
+    db = _FakeDb(results={"SELECT COUNT(*)": [(7,)]})
+    timeouts = []
+    def connect(connection_timeout, **kw):
+        timeouts.append(connection_timeout)
+        return db.connect(**kw)
+    admin = VerticaAdmin(_dsn(), connect=connect, role="target")
+    assert admin.count_rows_bounded("t1_rows", 2.5) == 7
+    assert timeouts == [2.5] and db.executed[-1][1] == "SELECT COUNT(*) FROM qatarget.t1_rows"
+    release = threading.Event()
+    hung = VerticaAdmin(_dsn(), connect=lambda **kw: release.wait(5), role="target")
+    with pytest.raises(ProbeHung):
+        hung.count_rows_bounded("t1_rows", .05)
+    release.set()

@@ -258,6 +258,17 @@ the last release; the release makes it that version's entry.
 
 **New**
 
+- **A progress trigger's read that times out is retried until the trigger's `timeout`.** A Striim
+  status read or a count that times out under load (a 1M-row load made `STATUS` miss its 5 s once)
+  no longer fails the case at once as `progress-read-error`; any other read error still does, and
+  the deadline error names the last timeout.
+- **`recover.trigger` `kind: target-count` reads Vertica tables.** `db` may be `vertica-source`,
+  `vertica-target`, `vertica-eon-source` or `vertica-eon-target`. For this, the ownership ledger
+  acquires the tables those routes' DDL files create (`vertica-table`, in the route's own schema):
+  a table that already exists and is not this attempt's is refused as `collision:vertica-table`,
+  a table in another schema is refused, and the attempt that created a table drops it with
+  `CASCADE` at cleanup. A prior attempt's table is never deleted (reset and replay report it as a
+  gap). Other objects such as views, and the `-admin` routes, stay verification gaps.
 - **`vertica-eon` and `minio` services.** `requires: [vertica-eon]` runs Vertica 25.3 Community
   Edition in Eon mode on two nodes (a primary and a secondary subcluster), with its communal storage
   in a test-only MinIO, which it starts first. Routes `vertica-eon-source`, `vertica-eon-target`
