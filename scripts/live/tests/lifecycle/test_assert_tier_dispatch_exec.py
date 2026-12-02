@@ -47,6 +47,10 @@ if SC.get("bigtable_edges"):
     # the bigtable service's own edge: one admin under both routes, no emulator
     _bt_admin = SimpleNamespace(list_owned_tables=lambda: [])
     P._bigtable_admins = lambda base: [(_bt_admin, "bigtable-target"), (_bt_admin, "bigtable-source")]
+if SC.get("kafka_edges"):
+    # the kafka service's own edge: no broker
+    P._kafka_admin = lambda base, ledger=None, audit=False: SimpleNamespace(
+        dsn={"broker": "b"}, topic_exists=lambda t: False, delete_topic=lambda t: None)
 '''
 
 # tier -> (lines added under assert:, top-level lines, function replaced, a spec value it must receive)
@@ -60,6 +64,8 @@ TIERS = {
     "gcs": ("  gcs:\n    - {bucket: declaredbucket, object: o, size: 1}\n", "", "P.assert_gcs", "declaredbucket"),
     "bigtable": ("  bigtable:\n    - {table: declaredtable, db: bigtable-target, expected: []}\n", "",
                  "P.assert_bigtable", "declaredtable"),
+    "kafka_equal": ("  kafka_equal:\n    - {left: declaredleft, right: declaredright}\n", "",
+                    "P.assert_kafka_equal", "declaredleft"),
     "placement": ("  placement:\n    - {flow: '${NS}.declaredflow', node: primary}\n", "",
                   "node_fault.assert_placement", "declaredflow"),
     # the top-level key, polled for a terminal HALT and recorded as tier `halt`
@@ -77,6 +83,8 @@ def _edit(tier):
             text = text.replace("requires: [postgres]", "requires: [postgres, gcs]")
         if tier == "bigtable":
             text = text.replace("requires: [postgres]", "requires: [postgres, bigtable]")
+        if tier == "kafka_equal":
+            text = text.replace("requires: [postgres]", "requires: [postgres, kafka]")
         return text.rstrip() + "\n" + assert_lines + top_lines
     return edit
 
@@ -88,7 +96,7 @@ def _prepare(root, name):
 
 def _scenario(tier, **extra):
     return {"tier_patch": {TIERS[tier][2]: tier}, "gcs_edges": tier == "gcs",
-            "bigtable_edges": tier == "bigtable", **extra}
+            "bigtable_edges": tier == "bigtable", "kafka_edges": tier == "kafka_equal", **extra}
 
 
 @pytest.mark.parametrize("tier", ALL)

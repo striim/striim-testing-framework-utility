@@ -258,6 +258,14 @@ the last release; the release makes it that version's entry.
 
 **New**
 
+- **`setup: kafka:` creates topics before deploy.** Each entry is `{topic, partitions, replication,
+  config}`; the topic is owned by the run like a `setup: bigtable:` table: refused if it exists,
+  deleted at teardown, kept by `SLT_KEEP_RESOURCES`. Needs `requires: [kafka]`
+  ([docs/TEST-YAML.md](docs/TEST-YAML.md)).
+- **`assert: kafka_equal:` checks that two topics hold byte-identical records**: partition
+  placement, keys, values and headers, read to each partition's high watermark. A pair with fewer
+  than `min_records` records fails. Differences are recorded in `evidence.json`
+  ([docs/TEST-YAML.md](docs/TEST-YAML.md)).
 - **A progress trigger's read that times out is retried until the trigger's `timeout`.** A Striim
   status read or a count that times out under load (a 1M-row load made `STATUS` miss its 5 s once)
   no longer fails the case at once as `progress-read-error`; any other read error still does, and

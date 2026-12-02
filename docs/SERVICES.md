@@ -433,6 +433,8 @@ Kafka with ZooKeeper and a Confluent Schema Registry, for `KafkaReader` and `Kaf
   compares topics.
 - A topic your app creates that the framework does not know about (a persisted stream's topic, for
   example) goes in `kafka_cleanup_topics:` so it is removed at the end.
+- `setup: kafka:` creates topics with a set partition count before deploy and deletes them at
+  teardown; `assert: kafka_equal:` checks that two topics hold byte-identical records. See TEST-YAML.md.
 - `KAFKA_ZOOKEEPER` is the ZooKeeper address Striim reaches: `host.docker.internal:2181` for the
   Docker stack, following `SLT_ZOOKEEPER_CLIENT_PORT`. For your own Kafka it is the host Striim
   reaches the broker by (`SLT_KAFKA_HOST`; for a `localhost` broker, `SLT_KAFKA_VIEW_HOST` or else

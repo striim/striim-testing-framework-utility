@@ -263,6 +263,82 @@ class KafkaAdmin:
                 return
             time.sleep(1)
 
+    def create_topic(self, topic: str, partitions: int = 1, replication: int = 1, *, config=None,
+                     wait_s: float = 30.0) -> None:
+        """`setup: kafka:` -- create a topic that must not exist yet (an existing one is an error,
+        never adopted), then wait until its metadata shows `partitions` partitions."""
+        from confluent_kafka.admin import NewTopic
+        a = self._admin_client()
+        new = NewTopic(_check_topic(topic), num_partitions=partitions, replication_factor=replication,
+                       config=dict(config or {}))
+        for _t, f in a.create_topics([new]).items():
+            f.result(30)
+        deadline = time.monotonic() + wait_s
+        while True:
+            found = a.list_topics(timeout=10).topics.get(topic)
+            seen = None if found is None or getattr(found, "error", None) is not None else len(found.partitions)
+            if seen == partitions:
+                return
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"topic {topic!r} shows {seen} partition(s) after {wait_s}s, "
+                                   f"not the {partitions} requested")
+            time.sleep(0.5)
+
+    def read_partitions(self, topic: str, poll_budget: float = 8.0) -> dict:
+        """Every record of every partition of `topic`, from its low watermark up to the high
+        watermark captured at read time: {partition: [{"offset", "key", "value", "headers"}]},
+        in offset order. Keys and values are bytes or None; headers a list of (name, bytes|None).
+        A missing topic raises NotYetReadable; a read that did not reach every captured high
+        watermark within `poll_budget` raises PartialRead (the caller polls again)."""
+        from confluent_kafka import KafkaError, TopicPartition
+        from livetest.assertions import NotYetReadable, PartialRead
+        c = self._consumer(f"slt-equal-{topic}-{int(time.monotonic()*1000)}")
+        try:
+            md = c.list_topics(_check_topic(topic), timeout=10)
+            t = md.topics.get(topic)
+            if t is None or t.error is not None or not t.partitions:
+                raise NotYetReadable(f"topic {topic} does not exist")
+            out, captured, tps = {}, {}, []
+            for p in sorted(t.partitions):
+                lo, hi = c.get_watermark_offsets(TopicPartition(topic, p), timeout=10, cached=False)
+                out[p] = []
+                if hi > lo:
+                    captured[p] = [lo, hi]
+                    tps.append(TopicPartition(topic, p, lo))
+            if tps:
+                c.assign(tps)
+            deadline = time.monotonic() + poll_budget
+            while captured and time.monotonic() < deadline:
+                msg = c.poll(1.0)
+                if msg is None:
+                    continue
+                p = msg.partition()
+                if msg.error() is not None:
+                    # End of partition: every offset below its end was fetched, including offsets
+                    # that deliver no record (transaction markers, aborted or compacted records).
+                    # An end short of hi (an open transaction) is not the end yet.
+                    if msg.error().code() == KafkaError._PARTITION_EOF and p in captured:
+                        end = msg.offset()
+                        if end is None or end < 0 or end >= captured[p][1]:
+                            del captured[p]
+                    continue
+                if p not in captured:
+                    continue
+                offset, (next_offset, hi) = msg.offset(), captured[p]
+                if offset < next_offset or offset >= hi:
+                    continue
+                out[p].append({"offset": offset, "key": msg.key(), "value": msg.value(),
+                               "headers": list(msg.headers() or [])})
+                captured[p][0] = offset + 1
+                if offset + 1 >= hi:
+                    del captured[p]
+            if captured:
+                unread = sum(hi - nxt for nxt, hi in captured.values())
+                raise PartialRead(f"topic {topic}: {unread} offset(s) unread within {poll_budget}s", out)
+            return out
+        finally:
+            c.close()
+
     def clear_topic(self, topic: str) -> None:
         # Delete + recreate so each test starts empty: a prior run's messages (a
         # matching target especially) would otherwise satisfy the diff (false pass).
