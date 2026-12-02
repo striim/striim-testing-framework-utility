@@ -938,7 +938,7 @@ Trigger kinds:
 
 | kind | Fields and condition |
 |---|---|
-| `target-count` | `db`, `table`, integer `above`, `below`; count must be strictly between both bounds. Postgres and both Spanner dialects. |
+| `target-count` | `db`, `table`, integer `above`, `below`; count must be strictly between both bounds. Postgres, both Spanner dialects and Vertica (`vertica-[eon-]source\|target`; `table` is `${TID}name` or `<route schema>.${TID}name`). |
 | `checkpoint` | optional `field` (default serialNo), optional integer `above`; maximum history field must advance past above. Without above, the baseline is read before post-start input, using the existing checkpoint-history reader. Missing fields fail. |
 | `kafka-end` | `topic`, integer `partition`, integer `above`; fresh topic end offset must exceed above. |
 | `kafka-consumer` | same plus `group`; committed consumer offset must exceed above. A group without a committed offset has not passed the barrier. |
@@ -1671,7 +1671,7 @@ object with the same name that the run did not create is left alone and fails th
 (`collision:<kind>:<name>`). Tables on other database engines are not tracked and are reported as unverified.
 With `--keep-resources` nothing is removed. Replay can remove the saved Postgres/file
 resources; it refuses prior-attempt Spanner/Kafka entries without incarnation proof.
-See [the exact-name cleanup guidance](TROUBLESHOOTING.md#prior-attempt-spanner-or-kafka-resources).
+See [the exact-name cleanup guidance](TROUBLESHOOTING.md#prior-attempt-spanner-vertica-or-kafka-resources).
 
 ### Sentinel output references
 

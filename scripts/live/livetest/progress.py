@@ -20,7 +20,8 @@ _FIELDS = {
     "kafka-consumer": {"topic", "partition", "group", "above"},
     "postgres-slot": {"db", "slot", "above"},
 }
-_DBS = {"postgres-source", "postgres-target", "spanner-google", "spanner-postgres"}
+_DBS = {"postgres-source", "postgres-target", "spanner-google", "spanner-postgres",
+        "vertica-source", "vertica-target", "vertica-eon-source", "vertica-eon-target"}
 
 
 def lsn(value):
@@ -105,8 +106,17 @@ def reader(s, *, admins, tokens, client, app, owned):
     name_key = "table" if kind == "target-count" else "slot" if kind == "postgres-slot" else "topic"
     name = render(s[name_key], tokens)
     db = s.get("db", "kafka")
-    resource = "pg-table" if db.startswith("postgres") and kind == "target-count" else (
+    vertica = kind == "target-count" and db.startswith("vertica-")
+    resource = "pg-table" if db.startswith("postgres") and kind == "target-count" else "vertica-table" if vertica else (
         "spanner-table" if kind == "target-count" else "pg-slot" if kind == "postgres-slot" else "topic")
+    if vertica:
+        from livetest.ownership import vertica_table_name
+        if db not in admins:
+            raise ProgressError(f"progress-target-not-owned: {name}")
+        try:
+            name = vertica_table_name(admins[db]["admin"], name)    # the ledger's schema.table
+        except Exception as e:
+            raise ProgressError(f"invalid-progress-target: {e}") from e
     if not owned(resource, db, name):
         raise ProgressError(f"progress-target-not-owned: {name}")
     admin = admins[db]["admin"]
@@ -121,6 +131,8 @@ def reader(s, *, admins, tokens, client, app, owned):
             if len(rows) != 1 or rows[0][0] is None: raise ValueError("slot position unavailable")
             return lsn(rows[0][0])
         return position
+    if vertica:
+        return lambda left: _integer(admin.count_rows_bounded(name, left))
     if db.startswith("postgres"):
         sql = "SELECT count(*) FROM " + _table(name)
         return lambda left: _integer(PgProbe(admin).query(sql, remaining=left)[0][0])
@@ -138,9 +150,21 @@ def held(s, value, baseline=0):
     return value > s.get("above", baseline) and ("below" not in s or value < s["below"])
 
 
+def _timed_out(e):
+    """A read that timed out (a busy server under load), not one that failed: retried to the deadline."""
+    seen = set()
+    while e is not None and id(e) not in seen:
+        seen.add(id(e))
+        if isinstance(e, TimeoutError) or "Timeout" in type(e).__name__ or "timed out" in str(e):
+            return True
+        e = e.__cause__ or e.__context__
+    return False
+
+
 def wait(s, read, *, baseline=0, now=time.monotonic, sleep=time.sleep, status=None):
     started = now(); deadline = started + s["timeout"]
     last = None
+    timed_out = None
     while now() < deadline:
         if status is not None and status() != "RUNNING":
             raise ProgressError("progress-app-not-running")
@@ -148,8 +172,14 @@ def wait(s, read, *, baseline=0, now=time.monotonic, sleep=time.sleep, status=No
             break
         try:
             last = _integer(read(deadline - now()))
+        except ProgressError:
+            raise
         except Exception as e:
-            raise ProgressError(f"progress-read-error: {e}") from e
+            if not _timed_out(e):
+                raise ProgressError(f"progress-read-error: {e}") from e
+            timed_out = e
+            sleep(max(0, min(s["poll"], deadline - now())))
+            continue
         at = now()
         if at > deadline:
             break
@@ -159,7 +189,8 @@ def wait(s, read, *, baseline=0, now=time.monotonic, sleep=time.sleep, status=No
         if "below" in s and last >= s["below"]:
             raise ProgressError(f"progress-window-missed: observed {last}")
         sleep(max(0, min(s["poll"], deadline - now())))
-    raise ProgressError(f"progress-deadline: last observed {last}")
+    tail = f"; last read timed out: {timed_out}" if timed_out is not None else ""
+    raise ProgressError(f"progress-deadline: last observed {last}{tail}")
 
 
 def after_interrupt(s, read, *, now=time.monotonic):

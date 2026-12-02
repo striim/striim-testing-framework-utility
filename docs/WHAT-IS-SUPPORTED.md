@@ -265,7 +265,7 @@ row above for recorded runs; a skip is never a pass.
 | Transaction seeds | source or target | — | — | — | Native or Docker Postgres; post-start requires lifecycle readiness |
 | Snapshot observer | repeatable read/read only | multi-use read-only transaction | — | — | Native or Docker; declared lifecycle and owned target tables |
 | Append-only audit | yes | both dialects | kafka_record | yes | Native or Docker database/Kafka; Docker file; append writer and fresh owned target |
-| Progress trigger | target-count or slot | target-count | end or consumer offset | — | Native or Docker with confirmed current-attempt ownership; checkpoint reads Striim |
+| Progress trigger | target-count or slot | target-count | end or consumer offset | — | Native or Docker with confirmed current-attempt ownership; checkpoint reads Striim; Vertica routes support target-count |
 | Fault-boundary evidence | any supported case | any supported case | any supported case | any supported case | Timed or progress recovery; no issued fault is a failure |
 | Fresh recovery sentinel | yes | both dialects | yes | yes | Same lifecycle sentinel route, fresh per-cycle marker; file requires Docker |
 | Named node fault and role placement | route independent | route independent | route independent | route independent | Framework Docker cluster with two app nodes and agent; published survivor API; disabled_parallel |

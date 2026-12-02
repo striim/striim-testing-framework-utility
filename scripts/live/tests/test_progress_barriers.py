@@ -56,6 +56,54 @@ def test_late_read_cannot_satisfy():
         wait(normalize(spec()), read, now=clock.now, sleep=clock.sleep)
 
 
+def test_a_timed_out_read_is_retried_until_the_window_opens():
+    # A Striim status read or a count that times out under load is not a failure until the deadline.
+    from livetest.progress import normalize, wait
+    class ReadTimeout(Exception):   # as requests names it; the client raises its own error from it
+        pass
+    def striim_error():
+        try:
+            raise ReadTimeout("HTTPConnectionPool(host='localhost', port=9080)")
+        except ReadTimeout as cause:
+            try:
+                raise RuntimeError("could not read status for app") from cause
+            except RuntimeError as e:
+                return e
+    clock = Clock(); results = iter([TimeoutError("Read timed out"), striim_error(), 3])
+    def read(left):
+        r = next(results)
+        if isinstance(r, Exception): raise r
+        return r
+    found = wait(normalize(spec()), read, now=clock.now, sleep=clock.sleep)
+    assert found["value"] == 3 and found["held"] is True
+
+
+def test_timed_out_reads_to_the_deadline_name_the_last_one():
+    from livetest.progress import normalize, wait, ProgressError
+    clock = Clock()
+    def read(left): raise TimeoutError("Read timed out")
+    with pytest.raises(ProgressError, match="progress-deadline: last observed None; last read timed out: Read timed out"):
+        wait(normalize(spec()), read, now=clock.now, sleep=clock.sleep)
+
+
+def test_a_read_that_fails_otherwise_still_fails_at_once():
+    from livetest.progress import normalize, wait, ProgressError
+    clock = Clock(); calls = []
+    def read(left): calls.append(left); raise ValueError("relation does not exist")
+    with pytest.raises(ProgressError, match="progress-read-error: relation does not exist"):
+        wait(normalize(spec()), read, now=clock.now, sleep=clock.sleep)
+    assert len(calls) == 1
+
+
+def test_a_progress_error_from_the_read_is_not_retried():
+    from livetest.progress import normalize, wait, ProgressError
+    clock = Clock(); calls = []
+    def read(left): calls.append(left); raise ProgressError("progress-app-not-running")
+    with pytest.raises(ProgressError, match="progress-app-not-running"):
+        wait(normalize(spec()), read, now=clock.now, sleep=clock.sleep)
+    assert len(calls) == 1
+
+
 def test_checkpoint_advance_uses_selected_numeric_field():
     from livetest.progress import normalize, checkpoint_position
     s = normalize({"kind": "checkpoint", "timeout": "2s"})
@@ -270,3 +318,39 @@ def test_refused_fault_record_carries_deadline_utc():
     row = records[-1]["actual"]["rows"][0]
     _utc(row["deadlineUtc"])
     assert row["issuedAt"] is None and row["issuedUtc"] is None
+
+
+@pytest.mark.parametrize("route", ["vertica-target", "vertica-eon-target", "vertica-source", "vertica-eon-source"])
+def test_vertica_count_reads_an_owned_table_within_the_deadline(route, tmp_path):
+    from types import SimpleNamespace
+    from livetest import progress
+    from livetest.ownership import Ledger
+    from livetest.verticaadmin import VerticaAdmin
+    schema = "qatarget" if route.endswith("target") else "qasource"
+    calls = []
+    def connect(**kw):
+        calls.append(kw)
+        def execute(sql): calls.append(sql)
+        return SimpleNamespace(cursor=lambda: SimpleNamespace(execute=execute, fetchall=lambda: [(4,)]),
+                               close=lambda: calls.append("closed"))
+    admin = VerticaAdmin({"host": "h", "port": 5433, f"{schema[2:]}_schema": schema, f"{schema[2:]}_user": schema},
+                         connect=connect, role=schema[2:])
+    ledger = Ledger(tmp_path / "ledger.json", SimpleNamespace(attempt="current"), {"entries": []}, env={})
+    ledger.add("vertica-table", f"{schema}.case_rows", route, "confirmed")
+    kw = dict(admins={route: {"admin": admin}}, tokens={"TID": "case_", "S": schema.upper()}, client=None,
+              app="N.A", owned=ledger.owns)
+    for table in ("${TID}rows", "${S}.${TID}ROWS", '"${TID}rows"'):
+        read = progress.reader(progress.normalize({**spec(), "db": route, "table": table}), **kw)
+        assert read(.3) == 4
+        assert calls[-2] == f"SELECT COUNT(*) FROM {schema}.case_rows" and calls[-1] == "closed"
+        assert calls[-3]["connection_timeout"] == .3
+    for table in ("${TID}other", "public.${TID}rows"):
+        with pytest.raises(progress.ProgressError, match="not-owned|invalid-progress-target"):
+            progress.reader(progress.normalize({**spec(), "db": route, "table": table}), **kw)
+    with pytest.raises(progress.ProgressError, match="progress-target-not-owned"):
+        progress.reader(progress.normalize({**spec(), "db": route, "table": "rows"}), **{**kw, "admins": {}})
+
+
+def test_vertica_admin_route_is_not_a_trigger_target():
+    with pytest.raises(ManifestError, match="unsupported database route"):
+        _normalize_recover({"mode": "stop", "trigger": {**spec(), "db": "vertica-admin"}}, "test.yaml")
