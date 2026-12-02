@@ -30,6 +30,7 @@ from livetest.assertions.file import assert_file, parse_file_specs
 from livetest import exactdata as _slt_exact, inputs as _slt_inputs   # C8
 from livetest.assertions.gcs import assert_gcs, parse_gcs_specs
 from livetest.assertions.bigtable import assert_bigtable, parse_bigtable_specs
+from livetest.assertions.kafka_equal import assert_kafka_equal, parse_kafka_equal_specs
 from livetest.assertions.json import assert_json, parse_json_specs
 from livetest.assertions.monitor import assert_monitor, parse_monitor_specs
 from livetest.assertions.checkpoint_history import (
@@ -1503,6 +1504,28 @@ def setup_bigtable_tables(specs, admins: dict, tokens: dict, ledger, test_name: 
     return made
 
 
+def setup_kafka_topics(specs, admins: dict, tokens: dict, ledger, test_name: str, report=None) -> list:
+    """`setup: kafka:` -- create each topic (partitions, replication, config) through the kafka
+    admin, acquired through the ownership ledger: a topic that already exists is refused, and the
+    ledger's cleanup deletes the topic or keeps it, with the case's other resources. Returns the
+    rendered topic names."""
+    made = []
+    for spec in specs:
+        topic = render(spec.topic, tokens)
+        if report is not None:
+            report(test_name, f"creating kafka topic {topic} ({spec.partitions} partition(s))")
+        admin = require_service_admin(admins, "kafka", test_name, "setup.kafka")["admin"]
+
+        def create(admin=admin, topic=topic, spec=spec):
+            admin.create_topic(topic, spec.partitions, spec.replication, config=spec.config)
+        try:
+            ledger.acquire_topic(admin, topic, create)
+        except Exception as e:  # noqa: BLE001 - reported as the case's failure
+            pytest.fail(f"{test_name}: setup kafka topic {topic!r} failed: {e}")
+        made.append(topic)
+    return made
+
+
 def admin_groups(admins: dict, specs: list, test_name: str, kind: str) -> list:
     """Group data/file specs by db and pair each with its admin; fail fast on an unrequired db."""
     out = []
@@ -2892,6 +2915,8 @@ class LiveItem(pytest.Item):
 
             # `setup: bigtable:` tables, before the DDL and the deploy; the ledger's cleanup drops them.
             setup_bigtable_tables(m.bigtable_setup, admins, tokens, ledger, m.name, _report)
+            # `setup: kafka:` topics, likewise; the ledger's cleanup deletes them.
+            setup_kafka_topics(m.kafka_setup, admins, tokens, ledger, m.name, _report)
 
             # DDL always runs before deploy (reader/writer need the tables to exist).
             _report(m.name, "loading DDL")
@@ -4156,6 +4181,16 @@ class LiveItem(pytest.Item):
                                 admin, group, timeout=m.timeout, status_probe=_terminal_probe,
                                 db=_spec_route(group[0]), progress=_hb("asserting bigtable"))
                         ran = True
+                    if m.assert_.get("kafka_equal"):
+                        # Two topics read whole, every partition, and compared byte for byte.
+                        _report(m.name, "asserting: kafka_equal")
+                        kspecs = [{**_ks, "left": render(_ks["left"], tokens), "right": render(_ks["right"], tokens)}
+                                  for _ks in parse_kafka_equal_specs(m.assert_["kafka_equal"])]
+                        kafka_entry = require_service_admin(admins, "kafka", m.name, "assert.kafka_equal")
+                        self._slt_records += assert_kafka_equal(
+                            kafka_entry["admin"], kspecs, timeout=m.timeout, status_probe=_terminal_probe,
+                            progress=_hb("asserting kafka_equal"))
+                        ran = True
                     if m.assert_.get("json"):
                         _report(m.name, "asserting: json")
                         jspecs = substitute_targets(parse_json_specs(m.assert_["json"]), tokens)
@@ -4215,7 +4250,7 @@ class LiveItem(pytest.Item):
                     self._slt_records.extend(e.records)
                     raise
             if not ran:
-                pytest.fail(f"{m.name}: no supported assertion ran (supported: smoke, data, diff, file, gcs, json, bigtable, monitor, checkpoint_history, jmx)")
+                pytest.fail(f"{m.name}: no supported assertion ran (supported: smoke, data, diff, file, gcs, json, bigtable, kafka_equal, monitor, checkpoint_history, jmx)")
             succeeded = True
         finally:
             _tx_cleanup_error = None

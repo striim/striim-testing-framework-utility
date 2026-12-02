@@ -258,6 +258,14 @@ the last release; the release makes it that version's entry.
 
 **New**
 
+- **`setup: kafka:` creates topics before deploy.** Each entry is `{topic, partitions, replication,
+  config}`; the topic is owned by the run like a `setup: bigtable:` table: refused if it exists,
+  deleted at teardown, kept by `SLT_KEEP_RESOURCES`. Needs `requires: [kafka]`
+  ([docs/TEST-YAML.md](docs/TEST-YAML.md)).
+- **`assert: kafka_equal:` checks that two topics hold byte-identical records**: partition
+  placement, keys, values and headers, read to each partition's high watermark. A pair with fewer
+  than `min_records` records fails. Differences are recorded in `evidence.json`
+  ([docs/TEST-YAML.md](docs/TEST-YAML.md)).
 - **`vertica-eon` and `minio` services.** `requires: [vertica-eon]` runs Vertica 25.3 Community
   Edition in Eon mode on two nodes (a primary and a secondary subcluster), with its communal storage
   in a test-only MinIO, which it starts first. Routes `vertica-eon-source`, `vertica-eon-target`

@@ -9,6 +9,7 @@ import yaml
 
 from livetest import paths
 from livetest.bigtablespec import BigtableSetup, BigtableSpecError, normalize_setup  # noqa: F401
+from livetest.kafkaspec import KafkaSpecError, KafkaTopicSetup, normalize_kafka_setup  # noqa: F401
 from livetest.service_cache import cached_tokens
 from livetest.enforcement import WALKER_EXEMPT_DIR_PARTS
 from livetest.releases import ReleaseError, check_release_entry, release_matches
@@ -21,14 +22,15 @@ VALID_TOPOLOGIES = {"single", "agent", "cluster"}
 # Assertion tiers an `xfail.tiers` may name. The record `type` each assert_* function writes
 # (resultschema.build_assertion_result) is the vocabulary; `smoke` is deliberately absent.
 XFAIL_TIERS_ALLOWED = frozenset(
-    {"data", "diff", "file", "gcs", "json", "bigtable", "monitor", "halt", "checkpoint_history", "jmx",
-     "placement"})
+    {"data", "diff", "file", "gcs", "json", "bigtable", "kafka_equal", "monitor", "halt", "checkpoint_history",
+     "jmx", "placement"})
 XFAIL_TIERS_DEFAULT = XFAIL_TIERS_ALLOWED - {"placement"}
 # The `assert:` tiers runtest reads; any other key would check nothing.
 VALID_ASSERT_TIERS = frozenset(
-    {"smoke", "data", "diff", "file", "gcs", "json", "bigtable", "monitor", "checkpoint_history", "jmx",
-     "placement"})
+    {"smoke", "data", "diff", "file", "gcs", "json", "bigtable", "kafka_equal", "monitor", "checkpoint_history",
+     "jmx", "placement"})
 VALID_SEED_WHEN = {"pre_deploy", "post_start", "post_recover"}
+_SETUP_KINDS = frozenset({"bigtable", "kafka"})
 # Every key load_manifest reads. Anything else is a typo or a key dropped in a schema change,
 # and both used to load silently: `timout: 30` simply never applied its timeout, and a manifest
 # still carrying a removed lifecycle key quietly reverted to the default -- which for a CDC test
@@ -1176,6 +1178,7 @@ class TestManifest:
     ddl_files: list = field(default_factory=list)   # [(db, file), ...]
     seed_files: list = field(default_factory=list)  # [(db, file, when, after), ...]
     bigtable_setup: list = field(default_factory=list)  # [BigtableSetup, ...]: `setup: bigtable:`
+    kafka_setup: list = field(default_factory=list)     # [KafkaTopicSetup, ...]: `setup: kafka:`
     action_specs: list = field(default_factory=list)  # [{type, cycles, delay_before_stop, stop_duration}, ...]
     assert_: dict = field(default_factory=dict)
     timeout: int = 120
@@ -1460,6 +1463,12 @@ def load_manifest(path: Path) -> TestManifest:
             parse_bigtable_specs(assert_["bigtable"])
         except BigtableSpecError as e:
             raise ManifestError(f"{path}: {e}") from None
+    if assert_ and assert_.get("kafka_equal") is not None:
+        from livetest.assertions.kafka_equal import parse_kafka_equal_specs
+        try:
+            parse_kafka_equal_specs(assert_["kafka_equal"])
+        except KafkaSpecError as e:
+            raise ManifestError(f"{path}: {e}") from None
     if (assert_ or {}).get("placement") is not None:
         from livetest.node_fault import normalize_placement
         try:
@@ -1525,10 +1534,31 @@ def load_manifest(path: Path) -> TestManifest:
             isinstance(t, str) and t.strip() for t in kafka_cleanup_topics):
         raise ManifestError(
             f"{path}: 'kafka_cleanup_topics' must be a list of non-empty topic-name strings")
+    # `setup:` holds one list per kind: `bigtable:` (bigtablespec, shared with the integration
+    # tier) and `kafka:` (kafkaspec, live only).
+    setup_raw, kafka_setup_raw = raw.get("setup"), None
+    if setup_raw is not None and not isinstance(setup_raw, dict):
+        raise ManifestError(f"{path}: 'setup' must be a mapping of {sorted(_SETUP_KINDS)} lists, got {setup_raw!r}")
+    if isinstance(setup_raw, dict):
+        unknown = sorted(set(setup_raw) - _SETUP_KINDS)
+        if unknown:
+            raise ManifestError(f"{path}: 'setup' has unknown key(s) {unknown} -- allowed: {sorted(_SETUP_KINDS)}")
+        kafka_setup_raw = setup_raw.get("kafka")
+        setup_raw = {k: v for k, v in setup_raw.items() if k != "kafka"}
     try:
-        bigtable_setup = normalize_setup(raw.get("setup"), path)
+        bigtable_setup = normalize_setup(setup_raw, path)
     except BigtableSpecError as e:
         raise ManifestError(str(e)) from None
+    try:
+        kafka_setup = normalize_kafka_setup(kafka_setup_raw, path)
+    except KafkaSpecError as e:
+        raise ManifestError(str(e)) from None
+    _asserts_kafka_equal = isinstance(raw.get("assert"), dict) and raw["assert"].get("kafka_equal")
+    if (kafka_setup or _asserts_kafka_equal) and "kafka" not in requires:
+        raise ManifestError(
+            f"{path}: '{'setup.kafka' if kafka_setup else 'assert.kafka_equal'}' needs 'requires: [kafka]' "
+            f"-- topics are created and read through the kafka admin, which exists only for a test that "
+            f"requires the kafka service")
     _asserts_bigtable = isinstance(raw.get("assert"), dict) and raw["assert"].get("bigtable")
     if (bigtable_setup or _asserts_bigtable) and "bigtable" not in requires:
         raise ManifestError(
@@ -1931,6 +1961,7 @@ def load_manifest(path: Path) -> TestManifest:
         ddl_files=ddl_files,
         seed_files=seed_files,
         bigtable_setup=bigtable_setup,
+        kafka_setup=kafka_setup,
         action_specs=action_specs,
         assert_=dict(raw.get("assert", {})),
         timeout=_timeout(raw, path),
