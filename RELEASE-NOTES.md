@@ -258,6 +258,9 @@ the last release; the release makes it that version's entry.
 
 **New**
 
+- **`INT_BIGTABLE_CREDENTIALS` names a real Cloud Bigtable key, validated like `INT_SPANNER_CREDENTIALS`.**
+  Set, the project and instance must be given (no defaults) and the emulator settings, including
+  `BIGTABLE_EMULATOR_HOST`, must be unset. The services still run the emulator; this only validates.
 - **`setup: kafka:` creates topics before deploy.** Each entry is `{topic, partitions, replication,
   config}`; the topic is owned by the run like a `setup: bigtable:` table: refused if it exists,
   deleted at teardown, kept by `SLT_KEEP_RESOURCES`. Needs `requires: [kafka]`
