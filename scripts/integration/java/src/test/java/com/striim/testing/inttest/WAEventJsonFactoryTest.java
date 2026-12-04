@@ -256,4 +256,20 @@ class WAEventJsonFactoryTest {
         assertTrue(out.contains("\"values\":[101,7,12500]"), out);
         assertTrue(out.contains("\"UNIT_PRICE\":12500.0"), out);
     }
+
+    @Test
+    void javaTimeValuesAreWrittenAsEpochMillisAndIsoDates() throws Exception {
+        // The bare MAPPER has no JavaTimeModule: a reader that emits java.time.Instant metadata
+        // (BigtableCdcReader's TimeStamp/OPERATION_TS) failed every write before this branch.
+        java.time.Instant commit = java.time.Instant.parse("2026-12-04T19:55:03.896859Z");
+        List<WAEvent> events = WAEventJsonFactory.readEvents(FIXTURE);
+        events.get(0).metadata.put("TimeStamp", commit);
+        events.get(0).data = new Object[] {commit, java.time.LocalDate.parse("2026-12-04"), null};
+
+        JsonNode out = MAPPER.readTree(WAEventJsonFactory.writeEvents(events));
+        assertEquals(commit.toEpochMilli(), out.get(0).get("metadata").get("TimeStamp").asLong());
+        JsonNode values = out.get(0).get("data").get("values");
+        assertEquals(commit.toEpochMilli(), values.get(0).asLong());
+        assertEquals("2026-12-04", values.get(1).asText());
+    }
 }

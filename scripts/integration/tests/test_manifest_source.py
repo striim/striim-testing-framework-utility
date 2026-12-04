@@ -197,8 +197,23 @@ source:
 assert:
   smoke: true
 """)
-    with pytest.raises(ManifestError, match="'source' needs 'assert.data'"):
+    with pytest.raises(ManifestError, match="'source' needs 'assert.data' or 'assert.expect_error'"):
         load_manifest(path)
+
+
+def test_a_reader_case_may_assert_its_refusal_instead_of_rows(tmp_path):
+    # plugin._expect_error drives the operator with `source`, so a reader's refusal or halt is
+    # assertable: the case has a source and an expect_error, and no data.
+    path, _ = _write(tmp_path, BASE + """
+source:
+  max_ticks: 3
+assert:
+  expect_error: "BIGTABLE-PARTIAL-DELETE"
+""")
+    m = load_manifest(path)
+    assert m.source.max_ticks == 3
+    assert m.assert_.expect_error == "BIGTABLE-PARTIAL-DELETE"
+    assert not m.assert_.data
 
 
 # --- the wire, from the Python side ------------------------------------------------

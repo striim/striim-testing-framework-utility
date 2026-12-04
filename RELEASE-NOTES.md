@@ -258,6 +258,10 @@ the last release; the release makes it that version's entry.
 
 **New**
 
+- **Integration events may carry `java.time` values.** An `Instant` is written as epoch millis
+  (as a Joda `DateTime` already was) and a `LocalDate` as `yyyy-MM-dd`; before, the write failed.
+- **A reader case may assert `expect_error` instead of `data`.** `source:` with `assert.expect_error`
+  drives the reader and asserts its refusal or halt.
 - **`assert.junit:` runs a module's own JUnit tests in the integration tier**, against the services
   the case requires, and fails the case when a test fails, any test skips, or fewer than
   `min_tests` ran. Tests gated on a service variable such as `BIGTABLE_EMULATOR_HOST` skip in the

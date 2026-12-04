@@ -2191,12 +2191,14 @@ def load_manifest(path) -> TestManifest:
             f"is committed while the FIRST permutation's reader runs; later permutations would "
             f"re-seed before their reader starts, which a change stream never sees. Give each "
             f"permutation its own case.")
-    if source is not None and not assert_.data:
+    # `assert.expect_error` also drives the operator (plugin._expect_error passes `source`), so a
+    # reader case may assert the refusal or halt its source produces instead of its rows.
+    if source is not None and not assert_.data and assert_.expect_error is None:
         raise ManifestError(
-            f"{path}: 'source' needs 'assert.data' -- a smoke-only case never drives the "
-            f"operator, so the reader would be ticked zero times and the block would sit "
-            f"unused. Add an 'assert.data' entry (for a reader: a 'match' and no 'input'), "
-            f"or remove 'source'")
+            f"{path}: 'source' needs 'assert.data' or 'assert.expect_error' -- a smoke-only case "
+            f"never drives the operator, so the reader would be ticked zero times and the block "
+            f"would sit unused. Add an 'assert.data' entry (for a reader: a 'match' and no "
+            f"'input'), an 'assert.expect_error' for a refusal or halt, or remove 'source'")
     # A `gcs_objects` check reads ${GCS_BUCKET}, which only a `requires: [gcs]` test
     # provisions (plugin.py step 4b's `_ensure_gcs_bucket`) -- reject rather than let
     # the key sit silently dead, same policy as the password_properties cross-check
