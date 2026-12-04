@@ -400,6 +400,7 @@ The integration engine's own settings ([INTEGRATION-TESTS.md](INTEGRATION-TESTS.
 | `INT_BIGTABLE_GRPC_HOST_PORT` | shell, `.env` | `19470` | Host port the container publishes; change it when the port is in use. |
 | `INT_BIGTABLE_CPUS` | shell, `.env`, machine | `0.5` | CPUs the container may use. |
 | `INT_BIGTABLE_MEM_LIMIT` | shell, `.env`, machine | `2g` | Memory limit of the container. |
+| `INT_BIGTABLE_CREDENTIALS` | shell, `.env`, machine |  | Your own instance: path of a service-account key file (in `.env`, relative to its folder). Set, the settings are validated as real Cloud Bigtable (`INT_BIGTABLE_PROJECT` and `INT_BIGTABLE_INSTANCE` required, no default; `INT_BIGTABLE_HOST`/`PORT` and `BIGTABLE_EMULATOR_HOST` must be unset). Validation only for now: the services still run the emulator (`inttest/bigtablereal.py`). |
 
 ### GCS emulator, integration (`gcs`)
 
