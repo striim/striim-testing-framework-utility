@@ -3198,8 +3198,10 @@ class LiveItem(pytest.Item):
                 # would fold a failed record into the sidecar. Catch, record, re-raise: the
                 # test still fails (a propagating exception is the only pass/fail gate),
                 # and .slt.json still shows why.
+                # Under `recover:` the halt must follow the restore: a deploy/startup refusal
+                # is then an ordinary failure, not the expected outcome.
                 try:
-                    return accept_expected_halt(m.expect_halt, exc,
+                    return accept_expected_halt(m.expect_halt and not m.recover, exc,
                                                 contains=m.expect_halt_contains,
                                                 skipped=tuple(skipped_by_startup_halt(m)))
                 except AssertionFailed as af:
@@ -3569,7 +3571,15 @@ class LiveItem(pytest.Item):
                                     raise _fault_progress.ProgressError("progress-deadline during source observations")
                                 if _fault_target is not None:
                                     _fault_target.check_owner(left)
+                                if _rc.get("expect_halt"):
+                                    recovery.require_running_before_interrupt(
+                                        client, dict.fromkeys([_rc_app, *smoke_apps]))
                             def _issue_interrupt():
+                                nonlocal log_marks
+                                if _rc.get("expect_halt"):
+                                    # The halt reason must be logged after the interruption:
+                                    # the expect_halt step reads the node log from here.
+                                    log_marks = _node_log_marks(ctx)
                                 # The last checkpoint read before the command (predates only).
                                 if _cp_witness is not None and _i == 0:
                                     _cp_witness.capture("interrupt")
@@ -3597,6 +3607,7 @@ class LiveItem(pytest.Item):
                                     client, ctx, _rc_app, _rc["mode"], timeout=m.timeout,
                                     settle=_settle,
                                     expect_running=_rc["expect_running"],
+                                    expect_halt=_rc.get("expect_halt", False),
                                     record=self._slt_records.append,
                                     report=lambda msg: _report(m.name, msg),
                                     progress=_hb(f"recover: waiting for app RUNNING{_tag}"),

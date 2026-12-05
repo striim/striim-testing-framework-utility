@@ -391,10 +391,48 @@ def _restore_budget(default: float = 600.0) -> float:
     return value if value > 0 else default
 
 
+def require_running_before_interrupt(client, apps) -> None:
+    """`recover:` + `expect_halt`: every app the halt is asserted on must be RUNNING when the
+    interruption is issued. A halt before it was not caused by the restart; raises RecoveryError."""
+    for a in apps:
+        status = client.current_status(a)
+        if status != "RUNNING":
+            raise RecoveryError(
+                f"{a} was {status} before the interruption, not RUNNING -- 'recover' with "
+                f"'expect_halt: true' asserts that the restart halts the app, so a halt or stop "
+                f"before the interruption fails the case")
+
+
+def _restore_expecting_halt(client, app: str, budget: float, poll: float, say) -> str:
+    """The restore under `expect_halt`: START the app from a restartable status (a `kill` very
+    likely left it CRASH or HALT, which the restart must replace), wait for that status to change,
+    and return the last status read. A START the platform refuses is reported, not raised: the
+    refusal may be the expected halt, which the expect_halt step then checks with its reason."""
+    status = client.current_status(app)
+    if status in _RESTARTABLE:
+        say(f"recover: app is {status}; START APPLICATION (expecting a halt)")
+        try:
+            client.start_app(app)
+        except Exception as e:      # noqa: BLE001 -- the expect_halt step decides
+            say(f"recover: START was refused ({e}); the expect_halt step checks the halt")
+            return status
+        left = _await_left_status(client, app, status, timeout=min(60.0, budget), poll=poll)
+        if left is not None:
+            say(f"recover: START accepted; app is now {left}")
+            status = left
+    else:
+        say(f"recover: app is {status}; not starting it (expecting a halt)")
+    return status
+
+
 def restore(client, ctx, app: str, mode: str, timeout: int, settle: float = 0.0,
             expect_running: bool = True, run=None, report=None, progress=None,
-            poll: float = 2.0, at_running=None, record=None) -> str:
+            poll: float = 2.0, at_running=None, record=None, expect_halt: bool = False) -> str:
     """Bring `app` back to RUNNING after `interrupt`, then pause `settle` seconds.
+
+    With `expect_halt` (manifest `recover:` + `expect_halt: true`) the app is started as usual
+    but RUNNING is not awaited and there is no settle: the restart is expected to halt it, and
+    the caller's expect_halt step asserts that (_restore_expecting_halt).
 
     `at_running`, when given, is called once the app is RUNNING and before the settle (the
     checkpoint_history `predates` read, which must come before the restored app checkpoints).
@@ -442,6 +480,9 @@ def restore(client, ctx, app: str, mode: str, timeout: int, settle: float = 0.0,
         status = await_stopped(client, app, mode, budget, poll=poll, record=record, report=report)
         _say(f"recover: app is {status}; expect_running is false, not starting it")
         return status
+
+    if expect_halt:
+        return _restore_expecting_halt(client, app, budget, poll=poll, say=_say)
 
     # An app under RECOVERY may restart itself once its node is back, so a START would race
     # with the platform. Ask first, and only start from a state where starting is meaningful.

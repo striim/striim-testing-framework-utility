@@ -258,6 +258,13 @@ the last release; the release makes it that version's entry.
 
 **New**
 
+- **A live case may assert that the restart after `recover:` halts the app.** `recover:` now
+  combines with `expect_halt: true` and a required `expect_halt_contains`: the app is interrupted
+  while RUNNING, restarted without waiting for RUNNING, and must then reach a terminal status
+  whose reason, logged after the interruption, contains the substrings. A halt before the
+  interruption fails the case. `times` above 1, `expect_running`, `settle`, `sentinel`, `node`,
+  `post_recover` inputs and `action:` are refused in this combination. Before, `recover` and
+  `expect_halt` were refused together.
 - **Integration events may carry `java.time` values.** An `Instant` is written as epoch millis
   (as a Joda `DateTime` already was) and a `LocalDate` as `yyyy-MM-dd`; before, the write failed.
 - **A reader case may assert `expect_error` instead of `data`.** `source:` with `assert.expect_error`
