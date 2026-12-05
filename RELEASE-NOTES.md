@@ -20,6 +20,10 @@ the last release; the release makes it that version's entry.
   Before, it passed with `halt reason not checked (native mode)`. This failure is not an
   assertion record, so an `xfail` on the `halt` tier does not absorb it. Native mode is
   unchanged: the case passes without the check, and its record says so.
+- **A server log that restarted during the case is read up to its last 2 MB, not 20 KB.** When the
+  log is shorter than the case's start mark (it rotated, or a `recover: mode: kill` restarted the
+  node), everything in it was written during the case. The 20 KB tail lost a halt reason that sat
+  behind the node's start-up output and the crash's stack traces.
 - **Operator and UDF jars are rebuilt when anything they are built from changes, in both
   engines.** That is: the module's source, its `pom.xml`, the parent pom it declares, every
   source root the pom adds (`FieldCommon`, `OpenProcessorCommon`), or a deleted source file.

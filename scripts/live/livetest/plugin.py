@@ -1034,12 +1034,15 @@ def _node_log_marks(ctx, run=None) -> dict:
     return marks
 
 
-def _node_log_since(ctx, marks: dict, run=None, nbytes: int = 20000, errors: list | None = None) -> str:
+def _node_log_since(ctx, marks: dict, run=None, nbytes: int = 2_000_000, errors: list | None = None) -> str:
     """Each app node's server log from `marks` onward.
 
-    A node without a mark is not read: its tail would include earlier cases' text. Falls back
-    to the fixed tail when the log is now SHORTER than the mark -- it rotated or was truncated
-    mid-test, so everything in it was written after the mark. A node that could not be read
+    A node without a mark is not read: its tail would include earlier cases' text. Reads the
+    last `nbytes` when the log is now SHORTER than the mark -- it rotated, was truncated, or the
+    node restarted (recover: mode: kill) mid-test, so everything in it was written after the
+    mark. The bound is generous: after a restart the halt reason sits behind the node's start-up
+    output and the crash's stack traces, which a 20 KB tail lost (field BigtableCdcReader
+    retention-restart-halts, 2026-12-05); records are still filtered to `${NS}`. A node that could not be read
     contributes nothing; when `errors` is given, why is appended to it, one entry per node.
     Nodes are joined by NODE_LOG_BOUNDARY, so a log record never runs from one node's text into
     the next.
