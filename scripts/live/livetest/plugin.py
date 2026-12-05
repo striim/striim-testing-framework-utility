@@ -30,13 +30,14 @@ from livetest.assertions.file import assert_file, parse_file_specs
 from livetest import exactdata as _slt_exact, inputs as _slt_inputs   # C8
 from livetest.assertions.gcs import assert_gcs, parse_gcs_specs
 from livetest.assertions.bigtable import assert_bigtable, parse_bigtable_specs
+from livetest.assertions.kafka_equal import assert_kafka_equal, parse_kafka_equal_specs
 from livetest.assertions.json import assert_json, parse_json_specs
 from livetest.assertions.monitor import assert_monitor, parse_monitor_specs
 from livetest.assertions.checkpoint_history import (
     CheckpointWitness, assert_checkpoint_history, assert_checkpoint_predates,
     parse_checkpoint_history_spec,
 )
-from livetest.assertions.jmx import JmxSpecError, assert_jmx, parse_jmx_specs, render_row_keys
+from livetest.assertions.jmx import JmxSpecError, assert_jmx, parse_jmx_specs, render_bean, render_row_keys
 from livetest.assertions.halt import (NODE_LOG_BOUNDARY, assert_halt, accept_expected_halt,
                                      skipped_by_startup_halt)
 from livetest import recovery
@@ -47,7 +48,8 @@ from livetest.striimfile import (
     read_server_files, clear_server_files, clear_server_dir, clear_op_checkpoints, ensure_server_dir,
     place_server_file,
 )
-from livetest.registry import load_service, unavailable as _registry_unavailable
+from livetest.registry import (load_service, teardown_order as _registry_teardown_order,
+                               unavailable as _registry_unavailable)
 from livetest import prestart as _prestart
 from livetest.services import (
     resolve, compose_down, ServiceError, DockerUnavailable, derive_per_test_base,
@@ -282,7 +284,7 @@ def _striim_dir():
 # bare fake config in seven hermetic tests, and marker registration is static configuration
 # anyway -- it does not belong in a hook.
 _SERVICE_MARKERS = ("postgres", "oracle", "mssql", "spanner", "bigtable", "gcs", "kafka", "mysql", "teradata",
-                    "vertica", "servicenow", "bigquery")
+                    "vertica", "vertica-eon", "minio", "servicenow", "bigquery")
 
 
 def _registered_markers(config) -> set:
@@ -1505,6 +1507,28 @@ def setup_bigtable_tables(specs, admins: dict, tokens: dict, ledger, test_name: 
     return made
 
 
+def setup_kafka_topics(specs, admins: dict, tokens: dict, ledger, test_name: str, report=None) -> list:
+    """`setup: kafka:` -- create each topic (partitions, replication, config) through the kafka
+    admin, acquired through the ownership ledger: a topic that already exists is refused, and the
+    ledger's cleanup deletes the topic or keeps it, with the case's other resources. Returns the
+    rendered topic names."""
+    made = []
+    for spec in specs:
+        topic = render(spec.topic, tokens)
+        if report is not None:
+            report(test_name, f"creating kafka topic {topic} ({spec.partitions} partition(s))")
+        admin = require_service_admin(admins, "kafka", test_name, "setup.kafka")["admin"]
+
+        def create(admin=admin, topic=topic, spec=spec):
+            admin.create_topic(topic, spec.partitions, spec.replication, config=spec.config)
+        try:
+            ledger.acquire_topic(admin, topic, create)
+        except Exception as e:  # noqa: BLE001 - reported as the case's failure
+            pytest.fail(f"{test_name}: setup kafka topic {topic!r} failed: {e}")
+        made.append(topic)
+    return made
+
+
 def admin_groups(admins: dict, specs: list, test_name: str, kind: str) -> list:
     """Group data/file specs by db and pair each with its admin; fail fast on an unrequired db."""
     out = []
@@ -2484,7 +2508,7 @@ class LiveItem(pytest.Item):
             pytest.skip(why)
         for _spec in m.action_specs:
             if _spec["type"] == "service_outage":
-                _c, _why = outage.container_for(_spec["service"])
+                _c, _why = outage.container_for(_spec["service"], member=_spec.get("member"))
                 if _c is None:
                     pytest.skip(_why)
         os.environ.setdefault("SLT_STRIIM_VIEW_HOST", ctx.view_host)
@@ -2763,21 +2787,22 @@ class LiveItem(pytest.Item):
                                                  "schema": None}
                     admins["teradata-admin"] = {"admin": TeradataAdmin(resolved.base, role="admin"),
                                                 "schema": None}
-                elif svc == "vertica":
+                elif svc in ("vertica", "vertica-eon"):
                     # Like teradata: qasource (source) + qatarget (target) users, each owning a
                     # same-named schema. The container's init.sql creates them; ensure_setup (as
                     # dbadmin) re-creates them if missing, once across xdist workers. Tables are
                     # ${TID}-prefixed + dropped per table at teardown (drop_test_tables).
+                    # vertica-eon's routes reach its primary node.
                     _vt = VerticaAdmin(resolved.base, role="source")
                     if _parallel(os.environ):
-                        ensure_provisioned_once("vertica-setup", _vt.ensure_setup)
+                        ensure_provisioned_once(f"{svc}-setup", _vt.ensure_setup)
                     else:
                         _vt.ensure_setup()
-                    admins["vertica-source"] = {"admin": _vt, "schema": None}
-                    admins["vertica-target"] = {"admin": VerticaAdmin(resolved.base, role="target"),
-                                                "schema": None}
-                    admins["vertica-admin"] = {"admin": VerticaAdmin(resolved.base, role="admin"),
+                    admins[f"{svc}-source"] = {"admin": _vt, "schema": None}
+                    admins[f"{svc}-target"] = {"admin": VerticaAdmin(resolved.base, role="target"),
                                                "schema": None}
+                    admins[f"{svc}-admin"] = {"admin": VerticaAdmin(resolved.base, role="admin"),
+                                              "schema": None}
                 elif svc == "bigtable":
                     for admin, key in _bigtable_admins(resolved.base):
                         admins[key] = {"admin": admin, "schema": None}
@@ -2893,6 +2918,8 @@ class LiveItem(pytest.Item):
 
             # `setup: bigtable:` tables, before the DDL and the deploy; the ledger's cleanup drops them.
             setup_bigtable_tables(m.bigtable_setup, admins, tokens, ledger, m.name, _report)
+            # `setup: kafka:` topics, likewise; the ledger's cleanup deletes them.
+            setup_kafka_topics(m.kafka_setup, admins, tokens, ledger, m.name, _report)
 
             # DDL always runs before deploy (reader/writer need the tables to exist).
             _report(m.name, "loading DDL")
@@ -3959,15 +3986,18 @@ class LiveItem(pytest.Item):
                             elif action_spec["type"] == "service_outage":
                                 _so_svc = action_spec["service"]
                                 _so_cycles = action_spec["cycles"]
-                                _so_c, _so_why = outage.container_for(_so_svc)
+                                _so_member = action_spec.get("member")
+                                _so_name = f"{_so_svc} {_so_member}" if _so_member else _so_svc
+                                _so_c, _so_why = outage.container_for(_so_svc, member=_so_member)
                                 if _so_c is None:
                                     # Checked before provisioning, so the environment changed.
                                     raise outage.OutageError(_so_why)
                                 _so_graceful, _so_restart = outage.hooks_for(
-                                    _so_svc, action_spec["signal"])
+                                    _so_svc, action_spec["signal"], member=_so_member)
                                 _so_ops = action_spec.get("concurrent", [])
                                 _so_halts = action_spec.get("halts")
-                                _report(m.name, f"action: service_outage {_so_svc} "
+                                _report(m.name, f"action: service_outage {_so_svc}"
+                                                f"{f' member {_so_member} ({_so_c})' if _so_member else ''} "
                                                 f"({_so_cycles} cycles, {action_spec['signal']}"
                                                 f"{', graceful_stop' if _so_graceful else ''}"
                                                 f"{', halts' if _so_halts else ''})")
@@ -3978,14 +4008,14 @@ class LiveItem(pytest.Item):
                                         _wait_hb(action_spec["delay_before"],
                                                  f"action: waiting to "
                                                  f"{'restart' if _so_restart else 'stop'} "
-                                                 f"{_so_svc}{_tag}")
+                                                 f"{_so_name}{_tag}")
                                         outage.cycle(
                                             _so_c, action_spec["signal"], action_spec["down_for"],
                                             action_spec["ready_timeout"],
                                             wait=lambda s, _t=_tag: _wait_hb(
-                                                s, f"action: {_so_svc} down, waiting to restart{_t}"),
+                                                s, f"action: {_so_name} down, waiting to restart{_t}"),
                                             report=lambda msg: _report(m.name, msg),
-                                            progress=_hb(f"action: {_so_svc} "
+                                            progress=_hb(f"action: {_so_name} "
                                                          f"{'restart' if _so_restart else 'stop/start'}"
                                                          f"{_tag}"),
                                             graceful=_so_graceful, restart=_so_restart,
@@ -3996,23 +4026,27 @@ class LiveItem(pytest.Item):
                                                     log_tail=lambda: _halt_log_tail(ctx, log_marks),
                                                     mode=ctx.mode,
                                                     report=lambda msg: _report(m.name, msg),
-                                                    progress=_hb(f"action: {_so_svc} down, "
+                                                    progress=_hb(f"action: {_so_name} down, "
                                                                  f"waiting for the app to halt"))))
                                         if _so_halts:
-                                            _report(m.name, f"action: {_so_svc} back; restarting "
+                                            _report(m.name, f"action: {_so_name} back; restarting "
                                                             f"app ({_so_halts['restart']})")
                                             outage.restart_halted(
                                                 client, app, _so_halts["restart"],
                                                 timeout=min(300, m.timeout),
                                                 report=lambda msg: _report(m.name, msg),
                                                 progress=_hb("action: waiting for app RUNNING"))
-                                        _report(m.name, f"action: {_so_svc} back{_tag}; "
+                                        _report(m.name, f"action: {_so_name} back{_tag}; "
                                                         f"watching app {action_spec['settle']:.0f}s")
                                         _st = outage.watch_app(client, app, action_spec["settle"],
                                                                report=lambda msg: _report(m.name, msg))
                                         _report(m.name, f"action: app {_st}{_tag}")
                                 finally:
-                                    _conc_problem = _stop_concurrent(_so_flag, _so_threads, down_service=_so_svc)
+                                    # A member outage leaves the service's routes up (vertica-eon's reach node 1), so their
+                                    # errors are not forgiven.
+                                    _conc_problem = _stop_concurrent(
+                                        _so_flag, _so_threads,
+                                        down_service=None if action_spec.get("member") else _so_svc)
                                 if _conc_problem:
                                     pytest.fail(f"{m.name}: action concurrent SQL: {_conc_problem}", pytrace=False)
                         ran = True
@@ -4161,6 +4195,16 @@ class LiveItem(pytest.Item):
                                 admin, group, timeout=m.timeout, status_probe=_terminal_probe,
                                 db=_spec_route(group[0]), progress=_hb("asserting bigtable"))
                         ran = True
+                    if m.assert_.get("kafka_equal"):
+                        # Two topics read whole, every partition, and compared byte for byte.
+                        _report(m.name, "asserting: kafka_equal")
+                        kspecs = [{**_ks, "left": render(_ks["left"], tokens), "right": render(_ks["right"], tokens)}
+                                  for _ks in parse_kafka_equal_specs(m.assert_["kafka_equal"])]
+                        kafka_entry = require_service_admin(admins, "kafka", m.name, "assert.kafka_equal")
+                        self._slt_records += assert_kafka_equal(
+                            kafka_entry["admin"], kspecs, timeout=m.timeout, status_probe=_terminal_probe,
+                            progress=_hb("asserting kafka_equal"))
+                        ran = True
                     if m.assert_.get("json"):
                         _report(m.name, "asserting: json")
                         jspecs = substitute_targets(parse_json_specs(m.assert_["json"]), tokens)
@@ -4195,14 +4239,14 @@ class LiveItem(pytest.Item):
                         ran = True
                     if m.assert_.get("jmx"):
                         # A plugin's MBean attributes, read from the stack's Prometheus JMX
-                        # exporters. `component` is token-rendered, then qualified by ${NS}.
+                        # exporters. A `component`, when given, is token-rendered, then qualified by ${NS}.
                         _report(m.name, "asserting: jmx")
                         if ctx.mode != "docker":
                             pytest.fail(f"{m.name}: assert.jmx reads the Docker stack's Prometheus JMX "
                                         f"exporters; a {ctx.mode} Striim has none")
                         xspecs = parse_jmx_specs(m.assert_["jmx"])
                         for _xs in xspecs:
-                            _xs["bean"]["component"] = render(_xs["bean"]["component"], tokens)
+                            render_bean(_xs, lambda v: render(v, tokens))
                             try:
                                 render_row_keys(_xs, lambda k: render(k, tokens))
                             except JmxSpecError as e:
@@ -4220,7 +4264,7 @@ class LiveItem(pytest.Item):
                     self._slt_records.extend(e.records)
                     raise
             if not ran:
-                pytest.fail(f"{m.name}: no supported assertion ran (supported: smoke, data, diff, file, gcs, json, bigtable, monitor, checkpoint_history, jmx)")
+                pytest.fail(f"{m.name}: no supported assertion ran (supported: smoke, data, diff, file, gcs, json, bigtable, kafka_equal, monitor, checkpoint_history, jmx)")
             succeeded = True
         finally:
             _tx_cleanup_error = None
@@ -4805,7 +4849,9 @@ def pytest_sessionfinish(session, exitstatus):
     if unaccounted:
         _slt_adopt_exclusive_stack(config)
     started = getattr(config, "_slt_started", set())
-    for defn in getattr(config, "_slt_defs", {}).values():
+    defs = getattr(config, "_slt_defs", {})
+    # A dependent before its dependency: vertica-eon's stop_db needs minio still up.
+    for defn in (defs[n] for n in _registry_teardown_order(list(defs))):
         if defn.container in started and defn.compose:
             try:
                 compose_down(defn)

@@ -117,7 +117,7 @@ def test_no_loops_is_no_problem(tmp_path):
 
 
 @pytest.mark.parametrize("phrase", ["_conc_problem = _stop_concurrent(_action_stop_flag, _action_threads)",
-                                    "_conc_problem = _stop_concurrent(_so_flag, _so_threads, down_service=_so_svc)"])
+                                    "_conc_problem = _stop_concurrent(\n"])
 def test_both_actions_fail_the_case_on_a_problem(phrase):
     from livetest import plugin
     src = inspect.getsource(plugin)
@@ -157,3 +157,11 @@ def test_a_route_named_for_a_required_service_belongs_to_it_not_to_its_family(tm
     problem = _run(tmp_path, ["postgres-source"], fail=lambda admin: next(flaky), down_service="orders-pg",
                    requires=("postgres", "orders-pg"))
     assert problem and "postgres-source" in problem
+
+
+def test_a_member_outage_forgives_no_route_errors():
+    # vertica-eon's routes reach node 1; stopping member `secondary` leaves them up, so a feed
+    # error on them is a real failure, not the outage.
+    from livetest import plugin
+    src = inspect.getsource(plugin)
+    assert 'down_service=None if action_spec.get("member") else _so_svc)' in src

@@ -75,8 +75,8 @@ def _run_sql_with_feed(self, sql):
 
 FakePgAdmin.run_sql = _run_sql_with_feed
 
-P.outage.container_for = lambda service, env=None: (f"slt-{service}", "")
-P.outage.hooks_for = lambda service, signal, env=None, services_dir=None: (None, None)
+P.outage.container_for = lambda service, env=None, member=None: (f"slt-{service}", "")
+P.outage.hooks_for = lambda service, signal, env=None, services_dir=None, member=None: (None, None)
 
 
 def _outage_cycle(container, signal, down_for, ready_timeout, wait, **kw):

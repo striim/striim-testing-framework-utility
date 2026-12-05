@@ -273,10 +273,55 @@ the last release; the release makes it that version's entry.
   (as a Joda `DateTime` already was) and a `LocalDate` as `yyyy-MM-dd`; before, the write failed.
 - **A reader case may assert `expect_error` instead of `data`.** `source:` with `assert.expect_error`
   drives the reader and asserts its refusal or halt.
+- **`setup: kafka:` creates topics before deploy.** Each entry is `{topic, partitions, replication,
+  config}`; the topic is owned by the run like a `setup: bigtable:` table: refused if it exists,
+  deleted at teardown, kept by `SLT_KEEP_RESOURCES`. Needs `requires: [kafka]`
+  ([docs/TEST-YAML.md](docs/TEST-YAML.md)).
+- **`assert: kafka_equal:` checks that two topics hold byte-identical records**: partition
+  placement, keys, values and headers, read to each partition's high watermark. A pair with fewer
+  than `min_records` records fails. Differences are recorded in `evidence.json`
+  ([docs/TEST-YAML.md](docs/TEST-YAML.md)).
+- **A progress trigger's read that times out is retried until the trigger's `timeout`.** A Striim
+  status read or a count that times out under load (a 1M-row load made `STATUS` miss its 5 s once)
+  no longer fails the case at once as `progress-read-error`; any other read error still does, and
+  the deadline error names the last timeout.
+- **`recover.trigger` `kind: target-count` reads Vertica tables.** `db` may be `vertica-source`,
+  `vertica-target`, `vertica-eon-source` or `vertica-eon-target`. For this, the ownership ledger
+  acquires the tables those routes' DDL files create (`vertica-table`, in the route's own schema):
+  a table that already exists and is not this attempt's is refused as `collision:vertica-table`,
+  a table in another schema is refused, and the attempt that created a table drops it with
+  `CASCADE` at cleanup. A prior attempt's table is never deleted (reset and replay report it as a
+  gap). Other objects such as views, and the `-admin` routes, stay verification gaps.
+- **`vertica-eon` and `minio` services.** `requires: [vertica-eon]` runs Vertica 25.3 Community
+  Edition in Eon mode on two nodes (a primary and a secondary subcluster), with its communal storage
+  in a test-only MinIO, which it starts first. Routes `vertica-eon-source`, `vertica-eon-target`
+  and `vertica-eon-admin`; tokens `VERTICA_EON_*` and `MINIO_*` ([docs/SERVICES.md](docs/SERVICES.md)).
+  A second stack running at once sets its own `SLT_VERTICA_EON_SUBNET`.
+- **`depends_on:` in a `service.yaml`** names services to bring up first, for a test that requires
+  it and for `python -m livetest.cli start <name>` ([docs/YOUR-OWN-SERVICES.md](docs/YOUR-OWN-SERVICES.md)).
+- **`service_outage` can stop one named container of a service.** A `service.yaml` may declare
+  `members:` (name to container); `member: <name>` on the action stops that container instead of
+  the service's own. `vertica-eon` declares `secondary`, so `member: secondary` stops node 2
+  ([docs/TEST-YAML.md](docs/TEST-YAML.md)).
+- **Integration-tier `vertica-eon` and `minio` services**, ported from the live tier: ports 15435,
+  15436 and 19100, database `intdb`, containers `int-vertica-eon-1`, `int-vertica-eon-2` and
+  `int-minio`. The integration tier now honours `depends_on`: `requires: [vertica-eon]` and
+  `python -m inttest.cli start vertica-eon` start `minio` first, and a session stops `vertica-eon`
+  before `minio` ([docs/SERVICES.md](docs/SERVICES.md)).
+- **`target.system_properties:` passes `-D` arguments to the integration driver JVM.** A mapping
+  of name to value, added after `-Duser.timezone` in name order. `file.encoding` and names
+  starting with `user.`, `java.`, `jdk.` or `sun.` are refused at load. Perf mode refuses the
+  key; use `performance.jvm.args`.
 - **`assert.junit:` runs a module's own JUnit tests in the integration tier**, against the services
   the case requires, and fails the case when a test fails, any test skips, or fewer than
   `min_tests` ran. Tests gated on a service variable such as `BIGTABLE_EMULATOR_HOST` skip in the
   unit tier; this is where they run.
+- **`assert.junit:` exports the `requires:` services' tokens to the test JVM.** Every `provides:`
+  token of each service the case requires (for `vertica`: `VERTICA_URL`, `VERTICA_TARGET_USER`,
+  `VERTICA_TARGET_PASSWORD`, ...) is set for the Maven run and restored afterwards. `TID` is not
+  exported.
+- **The stand-in `MonitorEvent.Type` has `name()`**, the platform's accessor. Code calling
+  `getType().name()` threw `NoSuchMethodError` under the stand-in. `getName()` stays.
 - **`service_outage` can test retry exhaustion.** `halts: {contains, timeout, restart}` waits for
   the app to halt with the given reason while the service is down, restores the service, restarts
   the app (`RESUME` by default, or `STOP`+`START`), and leaves the data to the case's assertions.
@@ -342,6 +387,11 @@ the last release; the release makes it that version's entry.
 
 **Checks and fixes**
 
+- The integration tier's platform stand-ins gain what a writer's restart filter calls:
+  `MutableStemma.DropDuplicatesStemmaProcessor.process` (the platform's duplicate test for a root
+  stemma), `Stemma.getParents` (none), `MultiMutableStemma.removeMutableStemma`, and
+  `Flow.getNodeManager().epochNumber` (the flow's start count, one per writer start). Before, a
+  writer calling them failed with a link error.
 - Reading your checkout's git state no longer leaves `.git/index.lock` behind. The engines' `git
   status` calls (case records, evidence, the perf report) pass `--no-optional-locks`, so they never
   write the index; before, a status killed by its timeout on a slow repository kept the lock and

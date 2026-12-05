@@ -137,9 +137,10 @@ assert:                                     # required
 ```
 
 Remaining optional keys: `password_properties:` (names `properties:` keys to wrap in `Password`),
-`requires:` (services: `postgres`, `mysql`, `mariadb`, `oracle`, `sqlserver`, `spanner`, `gcs`, `bigtable`, `vertica`, or a
-connection-only `teradata`/`servicenow`; see [SERVICES.md](SERVICES.md); a name no services root
-defines is refused at load), `ddl:`/`seed:`
+`requires:` (services: `postgres`, `mysql`, `mariadb`, `oracle`, `sqlserver`, `spanner`, `gcs`, `bigtable`, `vertica`,
+`vertica-eon`, `minio`, or a connection-only `teradata`/`servicenow`; see [SERVICES.md](SERVICES.md); a
+name no services root defines is refused at load; a service's `depends_on` is added before it, so
+`vertica-eon` brings `minio`), `ddl:`/`seed:`
 (a filename, or a `{file, db}` list — `db` defaults to `postgres-source`; other routes are
 `oracle-source`/`spanner-google`/`spanner-postgres`, …), `types:` (source schemas by `TableName`, for
 `TypeResolver`-consuming ops — see below), `source:` (drive the op as a reader — see below),
@@ -543,6 +544,8 @@ target:
   positions: true                     # optional, default true; false = the no-recovery path
   distribution_id: inttest            # optional
   timezone: Asia/Tokyo                # optional: run the driver JVM at this -Duser.timezone
+  system_properties:                  # optional: -D<name>=<value> on the driver JVM, sorted by name
+    vbw.test.failCopies: 2
 assert:
   target:                             # the database the writer wrote
     - query: >
@@ -649,6 +652,13 @@ assert:
   is the defect. It is a JVM argument, not an env var — a driver reads the default zone during its
   own class initialisation, so setting it later is already too late. An unknown zone is rejected at
   load, because the JVM would silently fall back to GMT and turn the case into a second UTC one.
+- **`system_properties:` sets the driver JVM's `-D` arguments**, for a writer whose test hooks are
+  system properties. Names match `[A-Za-z_][A-Za-z0-9_.-]*`; values are strings, integers or
+  booleans, passed as strings. Quote any value that is not a plain decimal or `true`/`false`:
+  YAML 1.1 reads unquoted `010`, `1:30`, `0x1F`, `on` and `yes` as other values. Refused:
+  `user.*` (for `user.timezone`, use `timezone:`), `file.encoding`, and any name starting with
+  `java.`, `jdk.` or `sun.`. Values are not token-rendered. Perf mode refuses the key; use
+  `performance.jvm.args`.
 - **`assert.restarts:`/`assert.replayed:` are what make a recovery case about recovery.** A
   `restart_after:` case writes the same rows and acks the same count as one with no restart, so
   those two numbers are the only thing that says the restart happened. They do **not** satisfy the
@@ -810,7 +820,11 @@ assert:
   runs `mvn -q test -Dtest=<tests> -Dsurefire.failIfNoSpecifiedTests=false` in the module's
   directory, under the module's build lock, with the build's environment (the release's variables,
   its JDK) on top of the engine's own. Service variables the engine exports, such as
-  `BIGTABLE_EMULATOR_HOST`, reach the test JVM. No `clean`. When releases share a series, the tests
+  `BIGTABLE_EMULATOR_HOST`, reach the test JVM, and so does every `provides:` token of each
+  `requires:` service (for `vertica`: `VERTICA_URL`, `VERTICA_TARGET_USER`,
+  `VERTICA_TARGET_PASSWORD`, `VERTICA_TARGET_SCHEMA`, ...). Those are set for the Maven run only;
+  earlier values are restored afterwards. Only `provides:` tokens are exported, not `TID`, so
+  under `SLT_PARALLEL` a suite must name its own tables uniquely. No `clean`. When releases share a series, the tests
   run in that release's build directory (`target/.releases/<version>`).
 - **What is read.** The `TEST-*.xml` reports this run wrote; earlier `TEST-*.xml` files in that
   reports directory are removed first.

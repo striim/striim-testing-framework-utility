@@ -20,6 +20,7 @@ Oracle-safe, collision-resistant hash in both tiers.
 """
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import hashlib
 import json
@@ -400,6 +401,26 @@ def _op_build_lock_path(op_jar_ref: str) -> Path:
         f".int-op-build-{opartifacts_mod.module_name(op_jar_ref)}.lock")
 
 
+@contextlib.contextmanager
+def _junit_service_env(requires):
+    """Each `requires:` service's `provides:` tokens in `os.environ` for the block (a later
+    service's token of the same name wins, as in `build_tokens`); every prior value or absence is
+    restored on exit, failure included. Values are secrets among others: never log them."""
+    exported: dict[str, str] = {}
+    for name in requires or []:
+        exported.update(tokens_mod.service_tokens(name))
+    saved = {k: os.environ.get(k) for k in exported}
+    try:
+        os.environ.update(exported)
+        yield
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
 def _session_lock_path() -> Path:
     # Prefix-scoped like every other state file here: INT_STACK_PREFIX is what separates
     # two DELIBERATE stacks, and those are exactly the concurrent sessions that are safe --
@@ -626,6 +647,23 @@ def _int_all_skipped_guard(session, exitstatus):
     return 1 if exitstatus == 0 else exitstatus
 
 
+def _teardown_order(started) -> list:
+    """`started` by name, except that a service goes before its `depends_on` (vertica-eon before
+    minio). Only the names given: never a dependency this session did not start."""
+    from . import services as _services
+    left = sorted(started)
+    try:
+        needs = {n: set(_services.with_dependencies([n])) - {n} for n in left}
+    except Exception:  # noqa: BLE001 - an unreadable definition must not stop the teardown
+        return left
+    out = []
+    while left:
+        name = next((n for n in left if not any(n in needs[m] for m in left if m != n)), left[0])
+        out.append(name)
+        left.remove(name)
+    return out
+
+
 def pytest_sessionfinish(session, exitstatus):
     """Tear down every service THIS host brought up -- but only from the xdist
     controller (workers each reach sessionfinish independently and must not race each
@@ -667,7 +705,7 @@ def pytest_sessionfinish(session, exitstatus):
                 print(f"[integration] left running (SLT_INFRA_OWNERSHIP=shared): {', '.join(sorted(started))}")
         elif not paths_mod.flag("INT_KEEP_SERVICES"):
             failed = set()
-            for name in sorted(started):
+            for name in _teardown_order(started):
                 try:
                     _docker_mod.compose_down(name, lock)
                     # `down` is project-scoped: a same-named container of another compose project survives it
@@ -1198,6 +1236,18 @@ def _variant_workers(env) -> int:
     return int(raw)
 
 
+def _token_services(text: str, services) -> set:
+    """The services whose `${<SERVICE>_...}` tokens `text` names. Each token goes to the longest
+    matching service prefix, so `${VERTICA_EON_URL}` is vertica-eon's, not vertica's."""
+    prefixes = {svc.upper().replace("-", "_") + "_": svc for svc in services}
+    out = set()
+    for token in re.findall(r"\$\{([A-Z0-9_]+)", text):
+        hits = [p for p in prefixes if token.startswith(p)]
+        if hits:
+            out.add(prefixes[max(hits, key=len)])
+    return out
+
+
 def _variant_services(m, variant) -> set:
     """Every service one variant reaches (see `_variant_groups`), plus `ConfigFile` when the case
     has one."""
@@ -1205,8 +1255,7 @@ def _variant_services(m, variant) -> set:
     out |= {dbroutes_mod.parse_route(spec.db)[0] for spec in variant.ddl}
     # Case-level properties too: one every variant shares reaches that service from each.
     named = " ".join(str(v) for v in (*variant.tokens.values(), *m.properties.values()))
-    out |= {svc for svc in (*dbroutes_mod._PARAM_SPECS, *m.requires)
-            if "${" + svc.upper() + "_" in named}
+    out |= _token_services(named, (*dbroutes_mod._PARAM_SPECS, *m.requires))
     if "ConfigFile" in m.properties:
         out.add("ConfigFile")  # its contents are not scanned: every variant shares a group
     if m.target is not None:
@@ -2719,16 +2768,17 @@ class IntYamlItem(pytest.Item):
     def _run_junit(self, m) -> None:
         """`assert.junit:` -- run the module's JUnit tests matching `tests` with Maven, under the
         module's build lock, in this process's environment (so what `_export_bigtable_emulator` and
-        the other service steps exported reaches the test JVM). Fails the case when Maven fails, a
-        test is skipped, or fewer than `min_tests` ran. A missing build prerequisite skips with
-        the cause "build", as `_build_operator_jar` does."""
+        the other service steps exported reaches the test JVM), plus every `provides:` token of
+        each `requires:` service (`_junit_service_env`), such as VERTICA_URL. Fails the case when
+        Maven fails, a test is skipped, or fewer than `min_tests` ran. A missing build prerequisite
+        skips with the cause "build", as `_build_operator_jar` does."""
         spec = m.assert_.junit
         if not os.environ.get("STRIIM_HOME"):
             _env_skip("build", f"{m.name}: STRIIM_HOME is not set -- running {m.module_ref!r}'s "
                                f"JUnit tests needs a Striim install to build against")
         release = releases_mod.resolve_release(os.environ)
         try:
-            with FileLock(str(_op_build_lock_path(m.module_ref))):
+            with FileLock(str(_op_build_lock_path(m.module_ref))), _junit_service_env(m.requires):
                 result = opartifacts_mod.run_module_tests(m.module_ref, release, spec.tests)
         except opartifacts_mod.OpModuleMissing as e:
             pytest.fail(f"{m.name}: {e}", pytrace=False)

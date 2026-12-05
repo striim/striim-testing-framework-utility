@@ -858,3 +858,17 @@ def test_requires_accepts_a_service_a_services_root_defines(tmp_path, monkeypatc
                         lambda: frozenset({"postgres", "my-cache"}))
     manifest_path, _ = _write(tmp_path, _requires_case("[my-cache]"))
     assert load_manifest(manifest_path).requires == ["my-cache"]
+
+
+def test_requires_brings_a_services_dependencies_first(tmp_path):
+    manifest_path, _ = _write(tmp_path, _requires_case("[postgres, vertica-eon]"))
+    assert load_manifest(manifest_path).requires == ["postgres", "minio", "vertica-eon"]
+
+
+def test_requires_refuses_services_that_depend_on_each_other(tmp_path, monkeypatch):
+    from inttest import services
+    monkeypatch.setattr(services, "supported_services", lambda: frozenset({"a", "b"}))
+    monkeypatch.setattr(services, "dependencies", lambda name: {"a": ["b"], "b": ["a"]}[name])
+    manifest_path, _ = _write(tmp_path, _requires_case("[a]"))
+    with pytest.raises(ManifestError, match="depend on each other: a -> b -> a"):
+        load_manifest(manifest_path)

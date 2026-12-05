@@ -23,9 +23,9 @@ A test is a folder containing a `test.yaml` (this schema) plus whatever it refer
 | `kafka_cleanup_topics` | list[string] | no | `[]` | extra Kafka topics the test's **app** creates that the framework didn't derive itself — e.g. a persisted stream's derived `<ns>_<streamName>` data topic and its `<topic>_CHECKPOINT` companion. Each entry is `${...}`-token-rendered (embed `${NS}`/`${TID}` for per-test uniqueness) and appended to the same per-test topic delete that already removes the derived `${KAFKA_SRC_TOPIC}`/`${KAFKA_TGT_TOPIC}` at teardown; a delete that fails fails the case's cleanup. Requires `kafka` in `requires` (loader fails loud otherwise). Absent/empty (every test that doesn't set it) is a strict no-op |
 | `ddl` | string \| list | no | none | schema setup, run once before seed/deploy. Plain string (or a bare list item) → the default `postgres-source` route. List form — entries in the same style `upload:`/`server_files:` use: `- file: <name>` plus an optional `db: <route>` (default `postgres-source`), applied in order. Routes are `<svc>-source`/`<svc>-target` (fixed `qasource`/`qatarget` schemas) plus the emulator routes (`spanner-*`, `gcs`, `kafka`) — see `SERVICES.md`. **Deprecated** (still parses, warns naming the file): the route-keyed entry `{source_db\|target_db: <route>, file: <name>}` — the route value already carries the direction; write `db:` |
 | `seed` | string \| list | no | none | data setup, same shape/back-compat as `ddl`, plus two per-entry keys `ddl` does not take: **`when`** (`pre_deploy` (default) \| `post_start` \| `post_recover`) and **`after`** — see below |
-| `setup` | mapping | no | none | tables the case creates before its DDL and deploy: `bigtable:` (a list of `{table, families, gc, seed, db}`), dropped at teardown unless kept — see the `setup` section |
+| `setup` | mapping | no | none | tables and topics the case creates before its DDL and deploy: `bigtable:` (a list of `{table, families, gc, seed, db}`) and `kafka:` (a list of `{topic, partitions, replication, config}`), dropped at teardown unless kept — see the `setup` section |
 | `action` | list | no | `[]` | app lifecycle operations run in order after every `post_start` seed and before every assertion tier. Five types: **`stop_start_cycle`** (`cycles`, default 1; `delay_before_stop`, default 3 s; `stop_duration`, default 2 s; each STOP must leave the app DEPLOYED, STOPPED or CREATED within half the case `timeout` (at least 120 s) or the case fails, `stop_duration` counts from then, and each cycle writes a `recovery` record of the status it settled on; optional `concurrent:` SQL loops on background threads, each `{db, file, loop_interval}` with `loop_interval` (default 1 s) the pause between iterations: `db` must be a route of a `requires:` service, and the case fails if a loop never succeeds or any of its statements errors); **`drop_recreate_app`** (`app` — token-rendered so a multi-app manifest names just the piece it rebuilds; `delay_before_stop`, `recreate_wait`, `seed`, and `capture`/`stopped_seed`/`tokens`, see [below](#action-drop_recreate_app--rebuild-the-app-from-its-tql)) which STOPs, `DROP APPLICATION … FORCE`s via `StriimClient._force_drop`, then rebuilds the app from its own `CREATE OR REPLACE APPLICATION … END` block in the rendered TQL and waits for RUNNING; **`service_outage`** (see [below](#action-service_outage--take-a-required-service-down-mid-run)) which stops a required service's container mid-run and starts it again; **`capture`** ([below](#action-capture--read-a-value-into-a-token)), which reads a `DESCRIBE` or `MON` field into a token; and **`alter_recompile`** ([below](#action-alter_recompile--replace-components-in-place)), the in-place `ALTER APPLICATION … RECOMPILE` upgrade. Gallery: `framework-action`, `framework-drop-recreate` |
-| `assert` | mapping | **yes** | — | at least one tier (`smoke`, `data`, `diff`, `file`, `gcs`, `json`, `bigtable`, `monitor`, `checkpoint_history`, `jmx`, `placement`) — see below |
+| `assert` | mapping | **yes** | — | at least one tier (`smoke`, `data`, `diff`, `file`, `gcs`, `json`, `bigtable`, `kafka_equal`, `monitor`, `checkpoint_history`, `jmx`, `placement`) — see below |
 | `example` | string | no | none | app directory, relative to the project root (`SLT_PROJECT_ROOT`, this clone when unset), with or without an OP/UDF. When set, `tql`/`ddl`/`seed`/`upload` are read from THERE; only `expected/*.csv` and entries marked [`local: true`](#local-true--test-only-files-beside-an-example) stay test-local. Absent → everything is relative to the test dir (self-contained regression style) |
 | `op` | mapping \| list | no | none | build + upload OpenProcessor jar(s), registered via `LOAD OPEN PROCESSOR` — single mapping or a list, see below |
 | `udf` | mapping \| list | no | none | build + upload UDF jar(s), registered via a global `LOAD` (`client.load_jar`) — single mapping or a list, see below |
@@ -35,7 +35,7 @@ A test is a folder containing a `test.yaml` (this schema) plus whatever it refer
 | `tags` | list[string] | no | `[]` | free-form labels (e.g. `[op, oracle, p1]`). `striim-test run` does not select by tag. In a direct pytest run of the engine, `-k p1` uses case-insensitive substring matching against paths, tags and markers, while `-m tag_p1` selects the exact tag marker (case is preserved). Markers are registered automatically as `tag_<name>`, replacing each character outside ASCII letters, digits and `_` with `_` (e.g. `slow-path` becomes `tag_slow_path`); tags that sanitise to the same name share a marker |
 | `disabled` | string \| bool | no | — | truthy => the test **skips** before any provisioning (collected + reported as skipped, never run). Use a non-empty string as the reason (e.g. `disabled: "top-level JSON_ARRAY writes {}; issue 123"`). For known-bug / quarantine repros that shouldn't fail CI. Force-run a disabled test with env `SLT_RUN_DISABLED=1` (e.g. to check whether the underlying bug is fixed). |
 | `disabled_parallel` | string \| bool | no | — | same shape and skip point as `disabled`, but only takes effect when the run is concurrent (an xdist worker or `SLT_PARALLEL=1`) -- a serial run ignores it entirely. NOT for a test that races or collides with a sibling -- that's an isolation bug, fix the tokenization. NOT for a plain "table name too long" failure either -- shorten the name first (an Oracle table stays under Oracle's identifier-length budget once `${TID_ORACLE}` is prepended; see `_tid_oracle`'s docstring in `scripts/live/livetest/plugin.py`). Also required for a shared-node fault case that must be excluded from concurrent selection; this is a skip rule, not a lock. Otherwise only for a defect genuinely triggered by parallel-run token substitution that isn't fixable by renaming, with a linked ticket ref as the reason string. Also force-run-able with `SLT_RUN_DISABLED=1`. |
-| `xfail` | string \| dict | no | — | the test is **expected to fail on its assertion** — a committed defect repro that asserts the CORRECT behaviour. String form is the reason; dict form `{reason, strict, tiers, releases}`. `strict: true` (default `false`) turns an unexpected pass into a failure. **`tiers`** names which `assert:` tiers the failure may come from (`data`, `diff`, `file`, `gcs`, `json`, `bigtable`, `monitor`, `halt`, `checkpoint_history`, `jmx`; default all of them; **never `smoke`**): only an assertion failure on a named tier is reported XFAIL — a deploy error, a provisioning timeout, an app that never reached RUNNING, a failure on an unnamed tier, or a spec problem is reported as a **real failure**, exactly as it would be without the marker. Before this narrowing an xfail said green for a TQL typo. Run with `--runxfail` to see every outcome as it is. See the section below. |
+| `xfail` | string \| dict | no | — | the test is **expected to fail on its assertion** — a committed defect repro that asserts the CORRECT behaviour. String form is the reason; dict form `{reason, strict, tiers, releases}`. `strict: true` (default `false`) turns an unexpected pass into a failure. **`tiers`** names which `assert:` tiers the failure may come from (`data`, `diff`, `file`, `gcs`, `json`, `bigtable`, `kafka_equal`, `monitor`, `halt`, `checkpoint_history`, `jmx`; default all of them; **never `smoke`**): only an assertion failure on a named tier is reported XFAIL — a deploy error, a provisioning timeout, an app that never reached RUNNING, a failure on an unnamed tier, or a spec problem is reported as a **real failure**, exactly as it would be without the marker. Before this narrowing an xfail said green for a TQL typo. Run with `--runxfail` to see every outcome as it is. See the section below. |
 | `expect_halt` | bool | no | `false` | `true` => the app is expected to reach a terminal status (HALT/CRASH/TERMINATED/DEPLOY_FAILED) instead of RUNNING -- a raise-path test. This can be satisfied at any phase: a synchronous failure during DEPLOY/START itself (the TQL-import call raises before the app is even running), the app never reaching RUNNING during startup, or a later terminal transition while the app is running (polled the same way as any other `assert:` tier). Alone, `expect_halt: true` satisfies the manifest's "at least one assertion" requirement -- no `assert:` block is needed. To also pin *why* it halted, add `expect_halt_contains`. A DEPLOY/START failure skips everything the case declares to run after start: `post_start` seeds, generate specs and server files, `lifecycle:`, and every `assert:` tier. If the case declares any of these, a DEPLOY/START failure fails the case and names them, unless `expect_halt_contains` matches the failure text. Set `expect_halt_contains` when a startup refusal is the expected outcome. The passing record then lists what was skipped. `expect_halt: true` without `expect_halt_contains` is deprecated: it loads with a warning, which `striim-test doctor` shows, and becomes an error in a later release. With `recover:`, the halt must follow the restore and `expect_halt_contains` is required ([A restart that must halt](#a-restart-that-must-halt-expect_halt)). Worked case: [19-expect-halt](../samples/live/19-expect-halt/README.md). |
 | `expect_halt_contains` | string \| list[string] | no | — | narrows `expect_halt` from "any terminal status for any reason" to "a halt whose reason names these substrings". A list means **ALL** substrings must be present (AND), not any-of — pick the one substring that's stable across Striim versions if the phrasing varies. Requires `expect_halt: true` (set alone it would be a silent no-op, and is rejected at load). Where the reason text comes from depends on the phase: a synchronous DEPLOY/START failure matches against the raised import error, which is always available; a **polled** terminal transition matches against the app-node server-log tail, which only exists in **docker** mode — on native single-node the test still PASSES but its record detail says `halt reason not checked (native mode)`, so grep `.slt.json` for that string if you need to know whether the reason was actually verified. In docker mode a log that cannot be read, or that has no text since the case deployed, FAILS the case, and the failure says why. It is a failure, not an assertion record, so an `xfail` on the `halt` tier does not absorb it. On the polled/docker path only the server-log text written since this case deployed is searched (a node whose log size could not be read at deploy is not searched; if no node can be read, the halt fails), and only in log records that name this case's namespace (`${NS}`). A record is a line that starts with a timestamp (`YYYY-MM-DD HH:MM:SS`) plus every line after it up to the next such line, so a stack trace belongs to the line that began it. Each app node's log is split separately: a record never continues from one node's log into another's, and lines before a node's first timestamped line are a record of their own. Each substring may come from a different record of this namespace. A sibling test's identical error text, in a record naming its own namespace, does not count. Pick a substring unique to your scenario, not a generic phrase. |
 | `recover` | mapping | no | — | interrupt the app after `post_start` work begins and before every assertion, restore it, then assert -- so the assertions describe what SURVIVED the interruption. See **`recover:`** below. Requires an assertion beyond `smoke` (which only re-checks RUNNING, something the phase already waits for), unless `expect_halt: true` asserts that the restart halts the app ([A restart that must halt](#a-restart-that-must-halt-expect_halt)). |
@@ -964,7 +964,7 @@ Trigger kinds:
 
 | kind | Fields and condition |
 |---|---|
-| `target-count` | `db`, `table`, integer `above`, `below`; count must be strictly between both bounds. Postgres and both Spanner dialects. |
+| `target-count` | `db`, `table`, integer `above`, `below`; count must be strictly between both bounds. Postgres, both Spanner dialects and Vertica (`vertica-[eon-]source\|target`; `table` is `${TID}name` or `<route schema>.${TID}name`). |
 | `checkpoint` | optional `field` (default serialNo), optional integer `above`; maximum history field must advance past above. Without above, the baseline is read before post-start input, using the existing checkpoint-history reader. Missing fields fail. |
 | `kafka-end` | `topic`, integer `partition`, integer `above`; fresh topic end offset must exceed above. |
 | `kafka-consumer` | same plus `group`; committed consumer offset must exceed above. A group without a committed offset has not passed the barrier. |
@@ -1043,6 +1043,7 @@ action:
 | key | meaning |
 |---|---|
 | `service` | the `requires:` service whose container is stopped (with `RESTART`: whose server restarts in place) |
+| `member` | a container the service declares under `members:` in its service.yaml (see `YOUR-OWN-SERVICES.md`), stopped and started in place of the service's `container`. The manifest fails to load when the service does not declare it, and with `signal: RESTART`. With `TERM` it is a plain `docker stop`: the service's `graceful_stop` is for its own container. `vertica-eon` declares `secondary`, its node 2: `{type: service_outage, service: vertica-eon, member: secondary}` |
 | `cycles` | stop/start repetitions (with `RESTART`: restarts) |
 | `delay_before`, `down_for`, `ready_timeout`, `settle` | durations (`3`, `"500ms"`, `"2m"`); `0` is legal |
 | `signal` | `KILL`: `docker kill -s KILL`, no shutdown at all. `TERM`: graceful stop via `docker stop`, which sends the image's stop signal and KILLs after the grace period. The postgres image's stop signal is SIGINT, a fast shutdown that sends `57P01` (admin_shutdown) to every session, so the app sees a different error than under `KILL`. A service whose PID 1 ignores that signal sets `graceful_stop` (see `YOUR-OWN-SERVICES.md`); `TERM` then runs it in the container and waits up to `graceful_stop_timeout` for the container to exit, and fails the test (after a KILL) if it does not. mssql sets it: its PID 1 is a bash wrapper, so `docker stop` would end in SIGKILL. `RESTART`: the container keeps running; the service's `restart_in_place` command (see `YOUR-OWN-SERVICES.md`) restarts the server inside it and returns once it is back, for a server whose container cannot be stopped without harm (the Teradata VM). The manifest fails to load if the service has no `restart_in_place`, and refuses `down_for` and `ready_timeout`. A hook that fails or does not return within `restart_in_place_timeout` fails the test and leaves the container running: it is never KILLed. `PAUSE`: `docker pause` freezes every process in the container and keeps its state; the run confirms the container is paused (not that it stopped), and the restore is `docker unpause`. Nothing shuts down and no connection is reset, so the app sees the service hang rather than go away |
@@ -1696,7 +1697,7 @@ object with the same name that the run did not create is left alone and fails th
 (`collision:<kind>:<name>`). Tables on other database engines are not tracked and are reported as unverified.
 With `--keep-resources` nothing is removed. Replay can remove the saved Postgres/file
 resources; it refuses prior-attempt Spanner/Kafka entries without incarnation proof.
-See [the exact-name cleanup guidance](TROUBLESHOOTING.md#prior-attempt-spanner-or-kafka-resources).
+See [the exact-name cleanup guidance](TROUBLESHOOTING.md#prior-attempt-spanner-vertica-or-kafka-resources).
 
 ### Sentinel output references
 
@@ -1859,8 +1860,8 @@ seeding before its reader starts and failing for a reason the manifest does not 
 The same rule applies to `assert:` tier names in live and integration cases alike. In a live
 case it also applies inside `op:`/`udf:` entries, `ddl:`, `seed:`, `server_files:` and
 `generate:` entries, `action:` entries (including `stop_start_cycle` and its `concurrent:`
-loops), `setup: bigtable:` entries, and every `data`, `diff`, `file`, `gcs`, `json` and `bigtable`
-assertion spec. Those specs are also
+loops), `setup: bigtable:` and `setup: kafka:` entries, and every `data`, `diff`, `file`, `gcs`, `json`,
+`bigtable` and `kafka_equal` assertion spec. Those specs are also
 checked for their required keys at load (a `data` spec with no `min_rows`/`rows`/`match`, say,
 or a typed `exact` spec without the `target`, `path` or `source`/`target` its reader reads),
 so `striim-test doctor --case` reports a misspelt `multset:` or `macth:` instead of the run
@@ -2272,7 +2273,7 @@ it: writing `<absent>` in a `data:` golden raises a `DataSpecError` when the tie
 column and pointing here, rather than failing as a value mismatch after the full assertion
 timeout.
 
-### `setup` — tables the case creates
+### `setup` — tables and topics the case creates
 
 <!-- snippet: fragment -->
 ```yaml
@@ -2295,6 +2296,23 @@ family one rule: `num_versions`, `age_millis`, `age_seconds` or `age_days`, a wh
 Seed keys and values are UTF-8 text, or `0x<hex>` for bytes; only `table` is token-rendered. Needs
 the `bigtable` service in `requires:`.
 
+<!-- snippet: fragment -->
+```yaml
+requires: [kafka]
+setup:
+  kafka:
+    - topic: ${TID}orders            # letters, digits, . _ - or ${TOKEN}s
+      partitions: 4                  # optional, default 1
+      replication: 1                 # optional, default 1
+      config: {retention.ms: "-1"}   # optional; names and values are strings
+```
+
+`setup: kafka:` creates each topic through the kafka admin, the same way: before `ddl:` and deploy,
+as a resource of the ownership ledger, refused if it already exists, deleted at teardown, kept by
+`SLT_KEEP_RESOURCES` or `SLT_KEEP_RESOURCES_ON_ERROR`. The case continues once the topic's metadata
+shows the requested partitions. `topic` must contain `${TID}` and is token-rendered. Needs the
+`kafka` service in `requires:`.
+
 ### `bigtable` — Bigtable table comparison
 
 <!-- snippet: fragment -->
@@ -2314,6 +2332,14 @@ component's name). Every other cell still needs its exact hex, lowercase, and th
 names must match exactly. `table` is token-rendered; `expected` is not. The specs are checked at
 load (keys, table name, route, row shape).
 
+An expected row may also carry `times: {"<fam>:<qual>": <microseconds>}`: the time of each named cell
+(the newest cell's timestamp, microseconds since the epoch) must equal the value given. Cells it does
+not name are compared by value only. Each name must be one of the row's `cells`. The integration
+tier's `assert.target` on a `bigtable-*` route accepts the same `times` in its `expected/*.json` rows and
+refuses a malformed map the same way, when the assertion runs. Only a time the writer sets can be
+asserted (a server-assigned time is not known in advance); the emulator keeps millisecond granularity,
+so such a time is a multiple of 1000.
+
 Each spec reads its table whole (`CellsColumnLimitFilter(num_cells=1)`, the newest cell per column)
 and compares the row list to `expected`, polling until it matches or `timeout:` elapses. `expected`
 is `[{"row": "<hex key>", "cells": {"<fam>:<qual>": "<hex value>"}}]`, the same shape as the
@@ -2321,6 +2347,36 @@ integration tier's `assert.target` on a `bigtable-*` route. Needs the `bigtable`
 `requires:`. A missing table or a changed cell fails with the rows actually read. The tier polls
 until the table matches, so an `expected` the table passes through on its way (an empty table, a
 partial write) can match early; assert the final state.
+
+### `kafka_equal` — two topics hold byte-identical records
+
+<!-- snippet: fragment -->
+```yaml
+requires: [kafka]
+assert:
+  kafka_equal:
+    - left: ${TID}stock              # token-rendered topic names
+      right: ${TID}custom
+      compare: [partition, key, value, headers]   # optional, default all four
+      headers: ordered               # optional: ordered (default) or unordered
+      min_records: 100               # optional, default 1
+      timeout: 120                   # optional, default the case's timeout
+```
+
+Both topics are read whole: every partition, from its earliest offset up to the high watermark
+captured at read time. With `partition` in `compare`, the topics must have the same partition count,
+each partition holds the same number of records, and record i of the left topic's partition p is
+compared with record i of the right topic's partition p. Without `partition`, each topic's records
+are compared as a multiset. A record's key bytes, value bytes and headers (name and value bytes, in
+order, or as a multiset with `headers: unordered`) are compared as `compare` lists them. Timestamps
+are never compared. A pair with fewer than `min_records` records on either side fails, so two empty
+topics never pass.
+
+The tier reads again until the pair is equal or `timeout` elapses. A pair that is still being
+written can match early on a common prefix; set `min_records` to the count you expect. Each pair
+writes one `kafka_equal` record to `evidence.json` `assertions`: `actual.rows` holds a row per
+partition with both sides' counts, then up to 20 differing records with their partition, offsets and
+both sides' key, value and headers as escaped text. Needs the `kafka` service in `requires:`.
 
 ### `gcs` — GCS object content assertions
 <!-- snippet: fragment -->
@@ -2504,7 +2560,7 @@ exactly one `seed:` entry with that file and `when: post_start`. The mapping tak
 ```yaml
 assert:
   jmx:
-    - bean: {domain: com.example.cache, type: MyCacheOp, component: ProductEnrich}   # all three required
+    - bean: {domain: com.example.cache, type: MyCacheOp, component: ProductEnrich}   # component optional (below)
       attributes:                    # this, rows:, or both
         Hits: 3                      # number: exact
         Misses: {min: 1, max: 2}     # bounds: either or both, inclusive
@@ -2513,7 +2569,8 @@ assert:
         HitsByTable:
           "${NS}.${TID}orders": 2      # keys are token-rendered; same value forms
 ```
-Selects `<domain>:type=<type>,name="<NS>.<component>"`. `domain` is the MBean domain your OP
+Selects `<domain>:type=<type>,name="<NS>.<component>"`; without `component`, the bean
+`<domain>:type=<type>`, one per JVM, as a UDF registers it (FieldCommon `UdfJmx`). `domain` is the MBean domain your OP
 registers its bean under; it has no default, and a spec without it is refused at load.
 `component` is the TQL component name, token-rendered and qualified by the test's namespace; a
 name containing a dot is used as is. `rows:` asserts entries of an MXBean `Map` attribute, which
@@ -2524,7 +2581,7 @@ and polls until every attribute matches or `timeout` expires. A spec with no pos
 (only `max` bounds, zeros and `false`) already matches before the OP has done anything, so it is
 read again until `timeout` and fails as soon as it stops matching. Fails if the bean is on no JVM
 (listing unreachable endpoints and the exporter lines seen for that domain, such as
-`com_example_cache_*`) or on more than one: each JVM's bean counts only its own events, so the tier needs the OP to run on exactly one node. A
+`com_example_cache_*`) or on more than one: each JVM's bean counts only its own events, so the tier needs the OP or UDF to run on exactly one node. A
 deploy that places an instance on every node of a multi-node group (a `cluster` topology) exports
 one bean per node and cannot be asserted as one value.
 Refused at load: string values (the exporter drops String attributes) and clock attributes, any

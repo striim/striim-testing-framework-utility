@@ -15,6 +15,11 @@ computed name or an unresolved intent:
   case's own views and foreign keys are gone before what they read. Anything else that still depends
   on an owned relation makes Postgres refuse the drop: the relation is left in place and the cleanup
   fails as ``not-owned-dependent``, naming the dependent.
+* **Vertica.** Tables a ``vertica-source|target`` or ``vertica-eon-source|target`` DDL file creates are
+  acquired like Postgres tables, in the route's own schema only (``vertica-table``), and dropped with
+  ``CASCADE`` (their projections). Only the attempt that created them deletes them; reset and replay
+  leave a prior attempt's table as a gap.
+  The admin routes own no tables and stay gaps.
 * **Unsupported kinds are never deleted.** Tables of other engines, Kafka topics, GCS buckets and OP
   uploads cannot be acquired by the ledger (unsupported resource type): they are left in place and recorded as
   verification gaps, so such a run never qualifies.
@@ -63,6 +68,7 @@ from livetest import dockercmd, runident, stack
 
 LEDGER_VERSION = 2
 PG_ROUTES = ("postgres-source", "postgres-target")
+VERTICA_ROUTES = ("vertica-source", "vertica-target", "vertica-eon-source", "vertica-eon-target")
 FAULT_ENV = "SLT_LIFECYCLE_FAULT"
 OWNED_ROOT = "/opt/striim/slt-runs/"
 DOCKER_HOME = "/opt/striim"
@@ -78,7 +84,7 @@ UNSUPPORTED_KINDS = ("engine-tables", "topic", "bucket", "upload")   # not acqui
 FILE_KINDS = ("file-output", "server-file", "owned-dir")
 # Views before tables, and within each kind the reverse of creation order: a view or foreign key can
 # only name a relation that already existed, so every owned dependent is dropped before what it reads.
-CLEANUP_ORDER = ("oracle-trigger", "namespace", "deployment-group", "pg-view", "pg-table", "bigquery-table", "bigquery-dataset", "pg-slot", "pg-function", "spanner-table", "bigtable-table", "kafka-topic", "engine-tables", "topic", "bucket", "file-output",
+CLEANUP_ORDER = ("oracle-trigger", "namespace", "deployment-group", "pg-view", "pg-table", "bigquery-table", "bigquery-dataset", "pg-slot", "pg-function", "spanner-table", "vertica-table", "bigtable-table", "kafka-topic", "engine-tables", "topic", "bucket", "file-output",
                  "server-file", "owned-dir", "upload")
 FAULT_ALIASES = {"table": "pg-table", "slot": "pg-slot", "dir": "owned-dir", "file": "file-output"}
 DOCKER_TIMEOUT_S = 60.0         # every docker command is killed after this
@@ -90,6 +96,10 @@ _CREATE_TABLE = re.compile(r'\bCREATE\s+(?:UNLOGGED\s+)?TABLE\s+(?:IF\s+NOT\s+EX
 _CREATE_VIEW = re.compile(r'\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:RECURSIVE\s+)?(MATERIALIZED\s+)?VIEW\s+'
                           r'(?:IF\s+NOT\s+EXISTS\s+)?((?:"?[A-Za-z_][A-Za-z0-9_]*"?\.)?"?[A-Za-z_][A-Za-z0-9_]*"?)', re.I)
 _CREATE_SLOT = re.compile(r"pg_create_logical_replication_slot\s*\(\s*'([A-Za-z_][A-Za-z0-9_]*)'", re.I)
+# Matched at the start of a statement (comments already stripped), so a literal or GRANT CREATE is not one.
+_CREATE_VERTICA_TABLE = re.compile(r'CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?'
+                                   r'((?:"?[A-Za-z_][A-Za-z0-9_$]*"?\.){0,2}"?[A-Za-z_][A-Za-z0-9_$]*"?)', re.I)
+_CREATE_ANY = re.compile(r"CREATE\s", re.I)
 _UNSUPPORTED = re.compile(r"\bCREATE\s+(PUBLICATION|SCHEMA)\b", re.I)
 _SAFE_PATH = re.compile(r"^[A-Za-z0-9_./-]+\Z")
 _IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\Z")
@@ -199,6 +209,29 @@ def _table_name(admin, raw: str) -> str:
 def _quoted(name: str) -> str:
     schema, table = name.split(".", 1)
     return f'"{schema}"."{table}"'
+
+
+def vertica_table_name(admin, raw: str) -> str:
+    """``schema.table``, lowercase (Vertica names are case-insensitive), in the route's own schema;
+    a table in any other schema is refused."""
+    from livetest.verticaadmin import _IDENT as _VIDENT
+    schema = admin._schema()
+    parts = raw.replace('"', "").split(".")
+    if len(parts) > 2:
+        raise OwnershipError(f"unsupported-resource: vertica table {raw!r}: name it <schema>.<table> or <table>, "
+                             f"not database-qualified")
+    if len(parts) == 1:
+        parts = [schema, parts[0]]
+    if len(parts) != 2 or not all(_VIDENT.match(p) for p in parts):
+        raise OwnershipError(f"unsafe vertica table name {raw!r}")
+    if parts[0].lower() != schema.lower():
+        raise OwnershipError(f"unsupported-resource: vertica table {raw!r} is outside the route's schema {schema}")
+    return ".".join(parts).lower()
+
+
+def vertica_tables_present(admin) -> set:
+    schema = admin._schema().lower()
+    return {f"{schema}.{t.lower()}" for t in admin._list_tables()}
 
 
 def pg_tables_present(catalog, names) -> set:
@@ -365,7 +398,7 @@ def snapshot_targets(admins, ctx, nodes=None, env=None) -> dict:
             rec["role"] = getattr(admin, "role", "source")
             rec["systemIdentifier"] = pg_system_identifier(make_catalog(admin))
             routes[route] = rec
-        elif (route.startswith(("spanner-", "bigtable-")) or route == "kafka") and isinstance(dsn, dict):
+        elif (route.startswith(("spanner-", "bigtable-", "vertica-")) or route == "kafka") and isinstance(dsn, dict):
             routes[route] = {k: v for k, v in dsn.items() if "password" not in k}
     striim = None
     if ctx is not None:
@@ -498,7 +531,7 @@ class Ledger:
         """Witness ownership: a confirmed resource of this attempt on ``db``, or a normalized path
         inside a confirmed owned directory of this attempt."""
         mine = self.ident.attempt
-        if kind in ("pg-table", "pg-slot", "bigquery-table"):
+        if kind in ("pg-table", "pg-slot", "bigquery-table", "vertica-table"):
             return any(e["kind"] == kind and e["name"] == name and e.get("db") == db and e["attempt"] == mine
                        and e["state"] == "confirmed" for e in self.entries)
         if kind in ("spanner-table", "bigtable-table", "topic"):
@@ -553,7 +586,7 @@ class Ledger:
             cur = (now.get("routes") or {}).get(entry.get("db"))
             if not was or not cur or was != cur:
                 return "BigQuery endpoint/project/dataset binding changed or unreadable"
-        elif kind in ("spanner-table", "bigtable-table", "kafka-topic"):
+        elif kind in ("spanner-table", "bigtable-table", "kafka-topic", "vertica-table"):
             # These backends expose no immutable incarnation id. Never replay a prior
             # attempt's delete using only a matching endpoint configuration.
             if entry["attempt"] != self.ident.attempt:
@@ -727,6 +760,9 @@ class Ledger:
                         else:
                             self._drop_entry(entry)
                 continue
+            if db in VERTICA_ROUTES:
+                self._vertica_ddl(sql, db, fname, admins, run_one)
+                continue
             if db not in PG_ROUTES:
                 self.gaps.append(f"engine-tables {db}: the tables of {fname} are not acquired and never deleted "
                                  f"for this resource type (no bounded catalog for this engine); left in place")
@@ -772,6 +808,36 @@ class Ledger:
                             self._drop_entry(e)
                 except Exception as exc:    # noqa: BLE001 - never mask the file's own exception
                     self.gaps.append(f"{db}: could not confirm objects of {fname} from the catalog: {exc}")
+
+    def _vertica_ddl(self, sql, db, fname, admins, run_one):
+        admin = _lifecycle._admin(admins, db)
+        from livetest.sqlutil import split_sql_statements
+        statements = split_sql_statements(sql)      # as run_sql splits it, comments dropped
+        raw = [m[1] for m in map(_CREATE_VERTICA_TABLE.match, statements) if m]
+        tables = list(dict.fromkeys(vertica_table_name(admin, t) for t in raw))
+        if sum(1 for st in statements if _CREATE_ANY.match(st)) > len(raw):
+            self.gaps.append(f"vertica-objects {db}: what {fname} creates other than tables is not acquired and "
+                             f"never deleted by the ledger; left in place")
+        # A table an earlier file of this attempt created is still ours (DROP + CREATE again).
+        ours = {t for t in tables if self.find("vertica-table", t, db, attempt=self.ident.attempt, states=("confirmed",))}
+        present = vertica_tables_present(admin)
+        for t in tables:
+            if t in present and t not in ours:
+                raise OwnershipError(f"collision:vertica-table:{t} already exists before {fname} runs and is not "
+                                     f"recorded in this attempt's ledger; refused, the table is left untouched")
+        intents = [self.add("vertica-table", t, db) for t in tables if t not in ours]
+        try:
+            run_one(db, fname)
+        finally:
+            try:
+                now = vertica_tables_present(admin)
+                for e in intents:
+                    if e["name"] in now:
+                        self._set(e, "confirmed")
+                    else:
+                        self._drop_entry(e)
+            except Exception as exc:    # noqa: BLE001 - never mask the file's own exception
+                self.gaps.append(f"{db}: could not confirm tables of {fname} from the catalog: {exc}")
 
     def _bigquery_ddl(self, sql, db, fname, admins, tokens, record=None):
         from livetest.sqlutil import split_bigquery_statements
@@ -940,6 +1006,11 @@ class Ledger:
             _lifecycle._admin(admins, db).drop_owned_table(name)
         elif kind == "kafka-topic":
             _lifecycle._admin(admins, db).delete_topic(name)
+        elif kind == "vertica-table":
+            admin = _lifecycle._admin(admins, db)
+            if vertica_table_name(admin, name) != name:
+                raise OwnershipError(f"vertica-table {name} is not in the route's schema; not deleted")
+            admin._drop([name.split(".", 1)[1]])   # DROP TABLE IF EXISTS <schema>.<table> CASCADE
         elif kind in ("pg-table", "pg-view"):
             what = "TABLE" if kind == "pg-table" else "MATERIALIZED VIEW" if entry.get("materialized") else "VIEW"
             try:
@@ -1002,6 +1073,8 @@ class Ledger:
             return name not in _lifecycle._admin(admins, db).list_owned_tables()
         if kind == "kafka-topic":
             return not _lifecycle._admin(admins, db).topic_exists(name)
+        if kind == "vertica-table":
+            return name not in vertica_tables_present(_lifecycle._admin(admins, db))
         if kind == "pg-table":
             return name not in pg_tables_present(make_catalog(_lifecycle._admin(admins, db)), [name])
         if kind == "pg-view":

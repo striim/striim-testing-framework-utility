@@ -194,6 +194,11 @@ live engine dir), persisted before any side effect.
 - **Spanner/Kafka.** Tables/topics are collision-checked, acquired fresh and confirmed
   before use, then deleted by exact owned name in the current attempt. Without an
   immutable incarnation identity, a prior-attempt replay cannot delete them.
+- **Vertica.** Tables a `vertica-[eon-]source|target` DDL file creates (`vertica-table`) are
+  acquired the Postgres way, in the route's own schema only; a later file of the same attempt may
+  re-create its own table. Only the attempt that created a table drops it (`CASCADE`); a prior
+  attempt's table is never deleted by reset or replay, only reported as a gap. Other created
+  objects (views) and the `-admin` routes stay gaps.
 - **Unsupported kinds.** Other engine tables, GCS buckets and OP uploads remain
   verification gaps; no computed-name or prefix drop is deletion authority. A case without the
   block still deletes them after the ledger cleanup, by this run's prefix (`teardown_unowned`);

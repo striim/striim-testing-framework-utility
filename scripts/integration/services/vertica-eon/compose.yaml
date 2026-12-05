@@ -1,0 +1,90 @@
+# Integration-tier Vertica Eon. Ported from scripts/live/services/vertica-eon, as services/vertica
+# was ported from the live tier's vertica.
+#
+# Differences from the live tier's copy:
+#   - Ports 15435 (node 1) and 15436 (node 2), MinIO on 19100, and subnet 172.16.240, so this
+#     stack and a live stack can run at once.
+#   - Database intdb and marker .int-init-done (images/vertica-eon), the names this tier uses.
+#
+# Parallel stacks: INT_STACK_PREFIX namespaces the project, the container names and the host
+# names. The catalog stores node IPs, so the nodes have static IPs on a /24 of their own:
+# INT_VERTICA_EON_SUBNET (its first three octets) must differ per stack running at once.
+name: ${INT_STACK_PREFIX:+${INT_STACK_PREFIX}-}int-vertica-eon
+
+x-vertica: &vertica
+  build:
+    context: ./images/vertica-eon
+    args:
+      BASE: ${INT_VERTICA_EON_BASE:-opentext/vertica-k8s:25.3.0-8-multiarch}
+  image: ${INT_STACK_PREFIX:+${INT_STACK_PREFIX}-}int-vertica-eon:25.3.0-8
+  cpus: ${INT_VERTICA_EON_CPUS:-1}
+  mem_limit: ${INT_VERTICA_EON_MEM_LIMIT:-2g}
+  ulimits:
+    nofile:
+      soft: 32768
+      hard: 32768
+  # stop_db on the primary takes ~10-30 s; Docker's default 10 s would kill it mid-stop.
+  stop_grace_period: 90s
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
+  volumes:
+    - int-vertica-eon-shared:/shared
+  healthcheck:
+    # As services/vertica: the marker this boot wrote, then a qasource login on this node.
+    test: ["CMD-SHELL", "test -f /data/.int-init-done && /opt/vertica/bin/vsql -h 127.0.0.1 -U qasource -w striim -d intdb -c 'SELECT 1'"]
+    interval: 2s
+    timeout: 5s
+    # First boot (create_db, add_subcluster) takes about 60 s.
+    retries: 300
+
+x-env: &env
+  EON_PRIMARY_HOST: ${INT_STACK_PREFIX:+${INT_STACK_PREFIX}-}int-vertica-eon-1
+  EON_SECONDARY_HOST: ${INT_STACK_PREFIX:+${INT_STACK_PREFIX}-}int-vertica-eon-2
+  EON_CERT_IPS: "${INT_VERTICA_EON_SUBNET:-172.16.240}.11 ${INT_VERTICA_EON_SUBNET:-172.16.240}.12"
+  EON_S3_ENDPOINT: host.docker.internal:${INT_MINIO_HOST_PORT:-19100}
+  EON_S3_BUCKET: vertica-eon
+  # minio/compose.yaml's MINIO_ROOT_USER and MINIO_ROOT_PASSWORD: change both.
+  EON_S3_ACCESS_KEY: minioadmin
+  EON_S3_SECRET_KEY: minioadmin-test
+
+services:
+  int-vertica-eon-2:
+    <<: *vertica
+    container_name: ${INT_STACK_PREFIX:+${INT_STACK_PREFIX}-}int-vertica-eon-2
+    hostname: ${INT_STACK_PREFIX:+${INT_STACK_PREFIX}-}int-vertica-eon-2
+    environment:
+      <<: *env
+      EON_ROLE: secondary
+    # Published on ${SLT_BIND_ADDRESS} and ${SLT_BIND_GATEWAY}, as every service (docs/SETTINGS.md).
+    ports:
+      - "${SLT_BIND_ADDRESS:-0.0.0.0}:${INT_VERTICA_EON_SECONDARY_HOST_PORT:-15436}:5433"
+      - "${SLT_BIND_GATEWAY:-${SLT_BIND_ADDRESS:-0.0.0.0}}:${INT_VERTICA_EON_SECONDARY_HOST_PORT:-15436}:5433"
+    networks:
+      int-vertica-eon-net:
+        ipv4_address: ${INT_VERTICA_EON_SUBNET:-172.16.240}.12
+
+  int-vertica-eon-1:
+    <<: *vertica
+    container_name: ${INT_STACK_PREFIX:+${INT_STACK_PREFIX}-}int-vertica-eon-1
+    hostname: ${INT_STACK_PREFIX:+${INT_STACK_PREFIX}-}int-vertica-eon-1
+    environment:
+      <<: *env
+      EON_ROLE: primary
+    # Node 2 starts first and stops last, so node 1's stop_db stops both cleanly.
+    depends_on: [int-vertica-eon-2]
+    ports:
+      - "${SLT_BIND_ADDRESS:-0.0.0.0}:${INT_VERTICA_EON_HOST_PORT:-15435}:5433"
+      - "${SLT_BIND_GATEWAY:-${SLT_BIND_ADDRESS:-0.0.0.0}}:${INT_VERTICA_EON_HOST_PORT:-15435}:5433"
+    networks:
+      int-vertica-eon-net:
+        ipv4_address: ${INT_VERTICA_EON_SUBNET:-172.16.240}.11
+
+volumes:
+  int-vertica-eon-shared:
+
+networks:
+  int-vertica-eon-net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: ${INT_VERTICA_EON_SUBNET:-172.16.240}.0/24
