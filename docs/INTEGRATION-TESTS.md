@@ -643,7 +643,8 @@ assert:
   rows at 2 are fed again and it must not write the STG row twice.
 - **`positions: false`** drives the no-recovery path, where every event arrives with a null
   position and the writer's `isRecoveryEnabled` is false (RECOVERY off). Not a curiosity — it is
-  the path a live app runs unless recovery is on.
+  the path a live app runs unless recovery is on. A perf `target:` case accepts it too
+  ([PERF_SPEC.md](internals/PERF_SPEC.md) §4, "Writers").
 - **`timezone:` is how a temporal defect becomes visible at all.** The live stack runs UTC, and a
   unit test with a mock `PreparedStatement` sees only what is handed to the driver — a
   `timestamptz` conversion happens *inside* it. Pair a case with its own twin at an offset zone and

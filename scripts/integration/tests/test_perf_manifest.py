@@ -17,7 +17,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from inttest import paths
+from inttest import paths, perf
 from inttest.manifest import FileSpec
 from inttest.perfmanifest import (
     PerfCorrectnessSpec,
@@ -1104,14 +1104,12 @@ def test_no_matrix_yields_one_run(tmp_path):
 
 
 # ---- target: keys perf mode cannot honour (PERF_SPEC.md §4 "Writers") -----------------------
-# PerformanceProcessor honours only target.distribution_id: it always attaches a position and
-# never restarts. A key asking for anything else would silently measure the recovery path with
-# no restart, so it is refused.
+# PerformanceProcessor honours target.distribution_id and target.positions and never restarts.
+# A key asking for a restart or mid-run SQL would be silently ignored, so it is refused.
 
 @pytest.mark.parametrize("target_extra, fragment", [
     ("  restart_after: 5\n", "'restart_after'"),
     ("  mid_run:\n    - {after: 1, db: postgres-target, sql: 'SELECT 1'}\n", "'mid_run'"),
-    ("  positions: false\n", "'positions: false'"),
 ])
 def test_perf_target_refuses_keys_perf_cannot_honour(tmp_path, target_extra, fragment):
     manifest_path, _ = _write(
@@ -1139,6 +1137,32 @@ def test_perf_target_input_is_optional_and_defaults_to_performance_input(tmp_pat
     m = load_perf_manifest(manifest_path)
     assert m.test_manifest.target is not None
     assert str(m.test_manifest.target.input).endswith("performance/events.json")
+
+
+def test_perf_target_positions_false_is_accepted_and_reaches_the_request(tmp_path):
+    """`positions: false` drives the no-recovery path in perf as in the regression tier."""
+    manifest_path, _ = _write(
+        tmp_path,
+        _REQUIRED_PREFIX + "target:\n  input: performance/events.json\n  positions: false\n"
+        + _PERF_BLOCK)
+    target = load_perf_manifest(manifest_path).test_manifest.target
+    assert target.positions is False
+    request = perf.build_perf_request(
+        op_jar=tmp_path / "op.jar", properties={}, input_file=tmp_path / "in.json",
+        result_file=tmp_path / "out.json", types=None, namespace="ns", source_name="src",
+        password_properties=None, run_size=1, warmup_runs=0, correctness_mode="disabled",
+        sample_indices=None, target=target)
+    assert request["target"]["positions"] is False
+
+
+def test_perf_target_positions_false_with_restart_after_is_still_refused(tmp_path):
+    manifest_path, _ = _write(
+        tmp_path,
+        _REQUIRED_PREFIX + "target:\n  input: performance/events.json\n  positions: false\n"
+        "  restart_after: 5\n" + _PERF_BLOCK)
+    with pytest.raises(PerfManifestError) as e:
+        load_perf_manifest(manifest_path)
+    assert "'restart_after'" in str(e.value)
 
 
 def test_perf_target_positions_true_and_distribution_id_still_accepted(tmp_path):
