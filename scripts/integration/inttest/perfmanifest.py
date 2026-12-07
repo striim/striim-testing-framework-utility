@@ -338,10 +338,10 @@ def _normalize_performance(raw, test_dir: Path, path, *, is_source: bool = False
 def _perf_target_block(raw: dict, path) -> dict:
     """The `target:` block as the shared normalizer should see it in perf mode.
 
-    Perf drives a writer through PerformanceProcessor, which honours only
-    `target.distribution_id`: it always attaches a position and never restarts. So a key that
-    asks for something else is refused here rather than silently measuring the recovery path
-    with no restart. `target.input` is not read in perf mode (the driver is fed
+    Perf drives a writer through PerformanceProcessor, which honours `target.distribution_id`
+    and `target.positions` (false drives the no-recovery path: null positions, RECOVERY off) and
+    never restarts. So a key that asks for a restart or mid-run SQL is refused here rather than
+    silently measuring without it. `target.input` is not read in perf mode (the driver is fed
     `performance.input`), so it is optional here; when absent the shared normalizer, which
     requires it, is handed `performance.input` instead."""
     target = raw.get("target")
@@ -356,13 +356,11 @@ def _perf_target_block(raw: dict, path) -> dict:
         refused.append("'restart_after' (perf never restarts the writer)")
     if "mid_run" in target:
         refused.append("'mid_run' (perf runs no SQL between events)")
-    if target.get("positions") is False:
-        refused.append("'positions: false' (perf always attaches a position)")
     if refused:
         raise manifest_mod.ManifestError(
             f"{path}: perf mode does not support {', '.join(refused)} in 'target:'. Only "
-            f"'distribution_id' changes what a perf target case measures; measure recovery in the "
-            f"regression tier instead")
+            f"'distribution_id' and 'positions' change what a perf target case measures; measure "
+            f"recovery in the regression tier instead")
     if "input" not in target:
         performance = raw.get("performance")
         perf_input = performance.get("input") if isinstance(performance, dict) else None

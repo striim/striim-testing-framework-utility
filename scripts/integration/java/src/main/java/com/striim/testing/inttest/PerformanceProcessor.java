@@ -203,6 +203,7 @@ public final class PerformanceProcessor {
             // only in what a window costs -- which is the flush, not the accepts.
             core = TargetPerfCore.build(new File(request.opJar), request.properties, request.types,
                     request.passwordProperties, request.target.distributionId,
+                    request.target.withPositions(),
                     IntegrationProcessor.waEventsOnly(templates, "a target: perf case"));
         } else if (request.udf == null) {
             core = OperatorCore.build(new File(request.opJar), request.properties, request.types, templates,

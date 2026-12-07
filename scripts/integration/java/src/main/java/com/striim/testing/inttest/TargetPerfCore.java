@@ -20,19 +20,25 @@ import com.webaction.uuid.UUID;
  * it is what a writer is. What the tier measures instead is <b>input events through a window that
  * ends in a flush</b> — see {@link EventDriver#endOfWindow()} and §64.3.</p>
  *
- * <p><b>Positions are attached</b>, one per event, exactly as {@code IntegrationProcessor} does:
- * without them the writer takes its no-recovery path, which acks differently and skips the
- * checkpoint write — so measuring without positions would measure a configuration nobody runs.</p>
+ * <p><b>Positions are attached</b> by default, one per event, exactly as {@code IntegrationProcessor}
+ * does, so the writer takes its recovery path (checkpoint write, position acks). With
+ * {@code target.positions: false} every event arrives with a null position and the writer is told
+ * RECOVERY is off, as the regression tier's no-recovery path does: that measures an app deployed
+ * without RECOVERY. The ack count still accumulates through count-only acks, so the window's
+ * write evidence is read the same way.</p>
  */
 final class TargetPerfCore implements EventDriver {
 
     private final TargetCore core;
     private final String distributionId;
+    private final boolean positions;
     private long ordinal;
 
-    private TargetPerfCore(final TargetCore core, final String distributionId) {
+    private TargetPerfCore(final TargetCore core, final String distributionId,
+                           final boolean positions) {
         this.core = core;
         this.distributionId = distributionId;
+        this.positions = positions;
     }
 
     /**
@@ -40,11 +46,14 @@ final class TargetPerfCore implements EventDriver {
      * @param properties         its property map, already token-substituted
      * @param types              the source-schema map, as the request carries it
      * @param passwordProperties property keys to wrap in the mock {@code Password}
+     * @param positions          attach a position per event and enable RECOVERY; false drives
+     *                           the no-recovery path (null positions, RECOVERY off)
      */
     static TargetPerfCore build(final File opJar, final Map<String, Object> properties,
                                 final Map<String, Object> types,
                                 final List<String> passwordProperties,
                                 final String distributionId,
+                                final boolean positions,
                                 final List<WAEvent> templates) throws Exception {
         final String distribution = distributionId == null ? "perftest" : distributionId;
         final SourceTypes sourceTypes = SourceTypes.from(types);
@@ -54,16 +63,17 @@ final class TargetPerfCore implements EventDriver {
         // the events never having been told which source type they are.
         sourceTypes.stamp(templates);
         final TargetCore core = TargetCore.build(opJar, properties, passwordProperties,
-                distribution, sourceTypes, true);
-        return new TargetPerfCore(core, distribution);
+                distribution, sourceTypes, positions);
+        return new TargetPerfCore(core, distribution, positions);
     }
 
     @Override
     public List<WAEvent> processEvent(final Event event) throws Exception {
         ordinal++;
-        core.accept(EventDriver.requireWAEvent(event, "a target: case"),
-                new com.webaction.recovery.ImmutableStemma(
-                POSITION_COMPONENT, distributionId, new OrdinalPosition(ordinal)));
+        core.accept(EventDriver.requireWAEvent(event, "a target: case"), positions
+                ? new com.webaction.recovery.ImmutableStemma(
+                        POSITION_COMPONENT, distributionId, new OrdinalPosition(ordinal))
+                : null);
         // A target emits nothing. Returning an immutable empty list rather than null keeps the
         // perf loop's `emitted.size()` arithmetic identical for every driver.
         return List.of();
