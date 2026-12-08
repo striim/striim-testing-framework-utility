@@ -172,3 +172,27 @@ def test_kafka_topic_created_later_is_polled_not_failed(tmp_path, lifecycle):
     else:
         assert run()[0]["status"] == "passed"
         assert len(calls) == 2
+
+
+def test_kafka_topic_that_never_appears_fails_as_not_readable(tmp_path):
+    from livetest import inputs
+    from livetest.assertions import NotYetReadable
+    from livetest.manifest import load_manifest
+    import yaml
+    (tmp_path / "app.tql").write_text("-- test app\n")
+    (tmp_path / "expected").mkdir()
+    (tmp_path / "expected/rows.csv").write_text("value.id\n1\n")
+    spec = {"target": "rows", "db": "kafka", "project": "kafka_record", "keys": ["value.id"],
+            "match": "expected/rows.csv", "exact": {"columns": {"value.id": "integer"}}}
+    path = tmp_path / "test.yaml"
+    path.write_text(yaml.safe_dump({"name": "topic-never", "tql": "app.tql", "requires": ["kafka"],
+                                    "exact": {"version": 1}, "assert": {"data": [spec]}}))
+    m = load_manifest(path)
+    m.timeout = 0.05
+
+    def select_records(*a, **kw):
+        raise NotYetReadable("topic rows does not exist")
+    with pytest.raises(AssertionFailed, match=r"not readable within .*exact-topic-missing"):
+        exactdata.assert_exact_data({"kafka": {"admin": SimpleNamespace(select_records=select_records)}},
+            exactdata.partition(m.assert_["data"], m, "data")[1], m, tokens={}, owned=lambda *a: True,
+            lifecycle=False, inputs=inputs.snapshot(m, path), poll=0.01)

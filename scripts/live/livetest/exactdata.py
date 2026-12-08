@@ -357,7 +357,9 @@ def _drive(kind: str, prepared: list, m, *, lifecycle: bool, collector, status_p
             break
         clock.sleep(max(0.01, min(poll, deadline - clock.monotonic())))
     for p in pending:                   # legacy: still unequal at the deadline, the last attempt stands
-        p.result = (False, f"not equal within {m.timeout}s: " + p.result[1], *p.result[2:])
+        unread = isinstance(p.result[2], dict) and p.result[2].get("error")
+        p.result = (False, f"{'not readable' if unread else 'not equal'} within {m.timeout}s: " + p.result[1],
+                    *p.result[2:])
     prepared.sort(key=lambda p: p.index)
     if collector is not None:
         collector.extend(p.result[2] for p in prepared)

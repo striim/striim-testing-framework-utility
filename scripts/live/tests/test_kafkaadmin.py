@@ -373,7 +373,7 @@ def test_strict_metadata_errors_are_not_an_empty_snapshot():
         admin.select_records("slt_tgt", strict=True)
 
 
-@pytest.mark.parametrize("absent", ["no entry", "unknown topic"])
+@pytest.mark.parametrize("absent", ["no entry", "unknown topic", "local unknown topic", "no leader yet"])
 def test_strict_read_of_a_topic_not_created_yet_is_not_yet_readable(absent):
     # A topic the app creates on its first record: re-read until the timeout, never an empty snapshot.
     from confluent_kafka import KafkaError
@@ -381,7 +381,9 @@ def test_strict_read_of_a_topic_not_created_yet_is_not_yet_readable(absent):
 
     class Unknown:
         def code(self):
-            return KafkaError.UNKNOWN_TOPIC_OR_PART
+            return {"unknown topic": KafkaError.UNKNOWN_TOPIC_OR_PART,
+                    "local unknown topic": KafkaError._UNKNOWN_TOPIC,
+                    "no leader yet": KafkaError.LEADER_NOT_AVAILABLE}[absent]
 
     class Consumer(_FakeConsumer):
         def list_topics(self, *a, **kw):
