@@ -178,3 +178,24 @@ def test_plugin_watches_the_post_recover_settle_and_the_gap_between_cycles():
     assert "time.sleep(min(2.0, _wait - _el))" not in block      # the blind gap loop is gone
     # restore() records what expect_running: false found
     assert "record=self._slt_records.append" in block[block.index("recovery.restore("):]
+
+
+def test_plugin_wires_recover_with_expect_halt():
+    # No hermetic fixture runs the phase; this pins the wiring that recovery.py's tests exercise.
+    import re
+    from pathlib import Path
+    import livetest
+    block = _recover_block()
+    # A halt before the interruption fails the case: every asserted app must be RUNNING then.
+    before = block[block.index("def _before_fault("):block.index("def _issue_interrupt(")]
+    assert re.search(r"if _rc\.get\(\"expect_halt\"\):\s+recovery\.require_running_before_interrupt\(\s*"
+                     r"client, dict\.fromkeys\(\[_rc_app, \*smoke_apps\]\)\)", before)
+    # The halt reason is read from the node log written after the interruption.
+    issue = block[block.index("def _issue_interrupt("):]
+    assert re.match(r"def _issue_interrupt\(\):\s+nonlocal log_marks\s+if _rc\.get\(\"expect_halt\"\):"
+                    r"(\s+#.*)*\s+log_marks = _node_log_marks\(ctx\)", issue)
+    # The restore starts the app without awaiting RUNNING.
+    assert "expect_halt=_rc.get(\"expect_halt\", False)" in block[block.index("recovery.restore("):]
+    # A deploy/startup refusal is not the expected halt under `recover:`.
+    src = (Path(livetest.__file__).parent / "plugin.py").read_text()
+    assert "accept_expected_halt(m.expect_halt and not m.recover, exc," in src

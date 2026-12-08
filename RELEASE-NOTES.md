@@ -20,6 +20,10 @@ the last release; the release makes it that version's entry.
   Before, it passed with `halt reason not checked (native mode)`. This failure is not an
   assertion record, so an `xfail` on the `halt` tier does not absorb it. Native mode is
   unchanged: the case passes without the check, and its record says so.
+- **A server log that restarted during the case is read up to its last 2 MB, not 20 KB.** When the
+  log is shorter than the case's start mark (it rotated, or a `recover: mode: kill` restarted the
+  node), everything in it was written during the case. The 20 KB tail lost a halt reason that sat
+  behind the node's start-up output and the crash's stack traces.
 - **Operator and UDF jars are rebuilt when anything they are built from changes, in both
   engines.** That is: the module's source, its `pom.xml`, the parent pom it declares, every
   source root the pom adds (`FieldCommon`, `OpenProcessorCommon`), or a deleted source file.
@@ -258,6 +262,17 @@ the last release; the release makes it that version's entry.
 
 **New**
 
+- **A live case may assert that the restart after `recover:` halts the app.** `recover:` now
+  combines with `expect_halt: true` and a required `expect_halt_contains`: the app is interrupted
+  while RUNNING, restarted without waiting for RUNNING, and must then reach a terminal status
+  whose reason, logged after the interruption, contains the substrings. A halt before the
+  interruption fails the case. `times` above 1, `expect_running`, `settle`, `sentinel`, `node`,
+  `post_recover` inputs and `action:` are refused in this combination. Before, `recover` and
+  `expect_halt` were refused together.
+- **Integration events may carry `java.time` values.** An `Instant` is written as epoch millis
+  (as a Joda `DateTime` already was) and a `LocalDate` as `yyyy-MM-dd`; before, the write failed.
+- **A reader case may assert `expect_error` instead of `data`.** `source:` with `assert.expect_error`
+  drives the reader and asserts its refusal or halt.
 - **A strict Kafka `data` read waits for a topic the app creates.** A `project: kafka_record` exact
   read of a topic that does not exist yet (one the app creates on its first record) is re-read until
   the timeout instead of failing at once; a lifecycle case still fails it, as `exact-topic-missing`.

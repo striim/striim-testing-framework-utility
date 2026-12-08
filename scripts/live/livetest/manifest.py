@@ -874,6 +874,31 @@ def _normalize_recover(raw, path) -> dict | None:
     return result
 
 
+def _check_recover_halt(raw: dict, recover: dict, contains: tuple, path) -> None:
+    """`recover:` with `expect_halt: true`: the app must halt because of the restart. The restore
+    does not wait for RUNNING, so every key that assumes the app comes back is refused."""
+    why = "with 'expect_halt: true' the restored app is expected to halt, not to run"
+    if not contains:
+        raise ManifestError(
+            f"{path}: 'recover' with 'expect_halt: true' requires 'expect_halt_contains' -- "
+            f"without it a halt for any reason would pass")
+    if recover["times"] != 1:
+        raise ManifestError(
+            f"{path}: 'recover.times: {recover['times']}' cannot be combined with 'expect_halt: "
+            f"true' -- {why}, so there is no second cycle to interrupt")
+    rec_raw = raw.get("recover") or {}
+    refused = [f"recover.{k}" for k in ("expect_running", "settle", "sentinel", "node") if k in rec_raw]
+    if any(w == "post_recover" for _db, _f, w, _a in
+           _normalize_file_specs(raw.get("seed"), "seed", path, allow_when=True)):
+        refused.append("a 'when: post_recover' seed")
+    if raw.get("action"):
+        refused.append("'action'")
+    if refused:
+        raise ManifestError(
+            f"{path}: 'recover' with 'expect_halt: true' cannot be combined with "
+            f"{', '.join(refused)} -- {why}")
+
+
 def _extract_persistent_streams(tql_content: str) -> list[str]:
     """Extract persistent stream names from TQL via CREATE STREAM ... PERSIST USING pattern.
 
@@ -1399,14 +1424,13 @@ def load_manifest(path: Path) -> TestManifest:
         raise ManifestError(
             f"{path}: a 'seed' entry has 'when: post_recover' but "
             f"'recover.expect_running' is false")
-    # Mutually exclusive, and rejected rather than ordered: `expect_halt` asserts the app
-    # reaches a TERMINAL status and stays there, while `recover` asserts it comes back to
-    # RUNNING. There is no consistent reading of a manifest asking for both, and picking one
-    # silently would make the other key a no-op.
+    # `recover` + `expect_halt`: the restart is what halts the app (a resume the source refuses).
+    # The interruption runs as usual on a RUNNING app; the restore starts the app but does not
+    # wait for RUNNING, and the expect_halt step then requires a terminal status whose reason,
+    # logged after the interruption, contains expect_halt_contains.
     if recover and expect_halt:
-        raise ManifestError(
-            f"{path}: 'recover' and 'expect_halt' are mutually exclusive -- one expects the "
-            f"app to return to RUNNING, the other expects it to stay terminal")
+        _check_recover_halt(raw, recover, expect_halt_contains, path)
+        recover["expect_halt"] = True
 
     assert_ = raw.get("assert")
     # `expect_halt: true` is itself an assertion (the app must reach a terminal HALT), so a
@@ -1478,7 +1502,7 @@ def load_manifest(path: Path) -> TestManifest:
     # A recover phase whose result nothing inspects proves nothing: the app was interrupted
     # and restarted, and no claim was made about what survived. `smoke: true` alone does not
     # count -- it only re-asserts RUNNING, which `recover` already waits for.
-    if recover and not (set(assert_ or {}) - {"smoke"}):
+    if recover and not expect_halt and not (set(assert_ or {}) - {"smoke"}):
         raise ManifestError(
             f"{path}: 'recover' requires an assertion beyond 'smoke' -- the point of the "
             f"phase is what survived the interruption, and smoke only re-checks RUNNING")
@@ -1916,6 +1940,11 @@ def load_manifest(path: Path) -> TestManifest:
             recover=bool(recover), lifecycle=raw.get("lifecycle") is not None)
     except ValueError as e:
         raise ManifestError(str(e)) from None
+    if recover and recover.get("expect_halt") and any(
+            s["when"] == "post_recover" for s in transaction_steps):
+        raise ManifestError(
+            f"{path}: 'recover' with 'expect_halt: true' cannot be combined with a "
+            f"'when: post_recover' transaction step -- the restored app is expected to halt")
     # C7.2: the lifecycle block is validated at load, before any
     # provisioning (and offline through `striim-test validate`).
     from livetest import lifecycle as _slt_lifecycle

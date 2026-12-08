@@ -47,8 +47,9 @@ def test_reads_forward_from_the_mark_not_a_fixed_tail():
     for cmd in cmds:
         # 1-based offset: mark+1 is the first byte written after the mark.
         assert "tail -c +1001" in cmd, cmd
-        # ...and it must still degrade to a bounded tail if the log rotated under us.
-        assert "tail -c 20000" in cmd, cmd
+        # ...and it must still degrade to a bounded tail if the log rotated under us (or the node
+        # restarted): bounded, but large enough to hold a restart's start-up and stack traces.
+        assert "tail -c 2000000" in cmd, cmd
 
 
 def test_a_node_without_a_mark_is_not_read():

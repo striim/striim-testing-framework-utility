@@ -107,12 +107,68 @@ def test_recover_rejects_settle_without_expect_running(tmp_path):
             "recover:\n  mode: stop\n  settle: 10\n  expect_running: false\n")))
 
 
-def test_recover_and_expect_halt_are_mutually_exclusive(tmp_path):
-    with pytest.raises(ManifestError, match="mutually exclusive"):
+_HALT = ("name: rec\ntql: app.tql\nexpect_halt: true\n"
+         "expect_halt_contains: retention\n")
+
+
+def test_recover_with_expect_halt_marks_the_recover_block(tmp_path):
+    # The halt is the assertion: no `assert:` is needed, and the restore will not await RUNNING.
+    m = load_manifest(_write(tmp_path, _HALT + "recover:\n  mode: kill\n"))
+    assert m.expect_halt and m.expect_halt_contains == ("retention",)
+    assert m.recover["expect_halt"] is True and m.recover["times"] == 1
+
+
+def test_recover_without_expect_halt_has_no_expect_halt_key(tmp_path):
+    m = load_manifest(_write(tmp_path, _BASE + "recover:\n  mode: kill\n"))
+    assert "expect_halt" not in m.recover
+
+
+def test_recover_with_expect_halt_requires_expect_halt_contains(tmp_path):
+    with pytest.raises(ManifestError, match="requires 'expect_halt_contains'"):
         load_manifest(_write(tmp_path,
             "name: rec\ntql: app.tql\nexpect_halt: true\n"
             "recover:\n  mode: stop\n"
             "assert:\n  data:\n    - target: t\n      min_rows: 1\n"))
+
+
+def test_recover_with_expect_halt_refuses_times_above_one(tmp_path):
+    with pytest.raises(ManifestError, match="'recover.times: 2' cannot be combined with 'expect_halt"):
+        load_manifest(_write(tmp_path, _HALT + "recover:\n  mode: kill\n  times: 2\n"))
+
+
+@pytest.mark.parametrize("extra, named", [
+    ("  expect_running: true\n", "recover.expect_running"),
+    ("  expect_running: false\n", "recover.expect_running"),
+    ("  settle: 10\n", "recover.settle"),
+    ("  sentinel: true\n", "recover.sentinel"),
+    ("  node: primary\n", "recover.node"),
+])
+def test_recover_with_expect_halt_refuses_keys_that_assume_running(tmp_path, extra, named):
+    with pytest.raises(ManifestError, match=f"cannot be combined with {named}"):
+        load_manifest(_write(tmp_path, _HALT + "recover:\n  mode: stop\n" + extra))
+
+
+def test_recover_with_expect_halt_refuses_a_post_recover_seed(tmp_path):
+    with pytest.raises(ManifestError, match="'when: post_recover' seed"):
+        load_manifest(_write(tmp_path, _HALT + "recover:\n  mode: stop\n"
+                             "seed:\n  - db: pg\n    file: s.sql\n    when: post_recover\n"))
+
+
+def test_recover_with_expect_halt_refuses_an_action(tmp_path):
+    with pytest.raises(ManifestError, match="cannot be combined with 'action'"):
+        load_manifest(_write(tmp_path, _HALT + "recover:\n  mode: stop\n"
+                             "action:\n  - type: stop_start_cycle\n    cycles: 1\n"))
+
+
+def test_recover_with_expect_halt_refuses_checkpoint_history_predates():
+    # `predates` reads the history the moment the app is RUNNING again, which never comes.
+    from livetest.assertions.checkpoint_history import (CheckpointHistorySpecError,
+                                                        check_predates_manifest)
+    with pytest.raises(CheckpointHistorySpecError, match="no expect_halt"):
+        check_predates_manifest({"predates": "seed.sql"},
+                                {"mode": "stop", "times": 1, "expect_running": True,
+                                 "expect_halt": True},
+                                [("postgres-source", "seed.sql", "post_start", 0)])
 
 
 def test_recover_requires_an_assertion_beyond_smoke(tmp_path):
@@ -398,6 +454,60 @@ def test_restore_raises_if_app_leaves_running_during_settle():
     c = StubClient(statuses=["RUNNING", "HALT"])
     with pytest.raises(RecoveryError, match="left RUNNING during the post-recovery settle"):
         recovery.restore(c, Ctx("native"), "NS.App", "stop", timeout=30, settle=1)
+
+
+# --- restore() under `recover:` + `expect_halt` ------------------------------------------
+
+@pytest.mark.parametrize("left_in", ["STOPPED", "DEPLOYED", "CRASH", "HALT"])
+def test_restore_expecting_halt_starts_the_app_and_does_not_await_running(left_in):
+    # A kill very likely leaves CRASH or HALT; the restart must replace it, so it is STARTed.
+    c = StubClient(statuses=[left_in, "HALT"])
+    c.strict_await = True
+    status = recovery.restore(c, Ctx("native"), "NS.App", "stop", timeout=30, settle=20,
+                              expect_halt=True)
+    assert c.started == ["NS.App"] and c.awaited == []
+    assert status == "HALT"
+
+
+def test_restore_expecting_halt_does_not_start_a_running_or_healing_app():
+    for st in ("RUNNING", "RECOVERING_SOURCES"):
+        c = StubClient(statuses=[st])
+        assert recovery.restore(c, Ctx("native"), "NS.App", "stop", timeout=30,
+                                expect_halt=True) == st
+        assert c.started == [] and c.awaited == []
+
+
+def test_restore_expecting_halt_reports_a_refused_start_instead_of_raising():
+    # The refusal may be the expected halt; the expect_halt step checks status and reason.
+    class _Refuses(StubClient):
+        def start_app(self, app):
+            raise RuntimeError("START APPLICATION NS.App failed: checkpoint too old")
+    said = []
+    c = _Refuses(statuses=["STOPPED"])
+    assert recovery.restore(c, Ctx("native"), "NS.App", "stop", timeout=30, expect_halt=True,
+                            report=said.append) == "STOPPED"
+    assert any("START was refused" in s and "checkpoint too old" in s for s in said)
+
+
+def test_restore_expecting_halt_kill_restarts_the_nodes_first(monkeypatch):
+    from livetest import striim_provision
+    calls = []
+    monkeypatch.setattr(recovery.stack, "app_nodes", lambda: ["n1"])
+    monkeypatch.setattr(striim_provision, "restart_app_nodes",
+                        lambda client, run=None, timeout=0: calls.append("restart"))
+    c = StubClient(statuses=["CRASH", "HALT"])
+    recovery.restore(c, Ctx("docker"), "NS.App", "kill", timeout=30, expect_halt=True)
+    assert calls == ["restart"] and c.started == ["NS.App"]
+
+
+def test_require_running_before_interrupt_passes_running_apps():
+    recovery.require_running_before_interrupt(StubClient(statuses=["RUNNING"]), ["NS.A", "NS.B"])
+
+
+@pytest.mark.parametrize("status", ["HALT", "CRASH", "STOPPED"])
+def test_require_running_before_interrupt_fails_a_halt_before_the_interruption(status):
+    with pytest.raises(RecoveryError, match=f"NS.App was {status} before the interruption"):
+        recovery.require_running_before_interrupt(StubClient(statuses=[status]), ["NS.App"])
 
 
 # --- server_files `load:` -------------------------------------------------------------
