@@ -1446,7 +1446,7 @@ existing parsing and comparison behavior.
   Missing paths stay absent; null stays null. Every decoded Avro frame is counted.
   `order: sequence` follows consumed record order and needs no `order_by`; use one partition
   when the test requires a single total order. Wire bytes and decoded rows are bounded.
-  An incomplete captured Kafka snapshot fails rather than returning a matching subset. Each partition is bounded by its captured high offset; later messages cannot hide unread captured rows. Missing or erroneous topic metadata is a read failure.
+  An incomplete captured Kafka snapshot fails rather than returning a matching subset. Each partition is bounded by its captured high offset; later messages cannot hide unread captured rows. A topic that does not exist yet (one the app creates on its first record), or has no leader yet, is re-read until the timeout, then fails (`exact-topic-missing`); a lifecycle case, read once after completion, fails at once. Other erroneous topic metadata is a read failure.
   Other routes are refused at load (`exact-route-unsupported`).
 - `file`: Docker mode only; the file is read from the cluster's nodes. No matching output file fails
   (`exact-file-missing`), even with a header-only golden. With `order: sequence` the
