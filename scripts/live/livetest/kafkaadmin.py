@@ -516,11 +516,15 @@ class KafkaAdmin:
                 return min(10, left)
             md = c.list_topics(_check_topic(topic), timeout=budget() if strict else 10)
             t = md.topics.get(topic)
-            if t is None or t.error is not None:
-                if strict:
-                    raise RuntimeError("kafka_record topic metadata unavailable")
+            code = getattr(getattr(t, "error", None), "code", None)
+            missing = t is None or (callable(code) and code() == KafkaError.UNKNOWN_TOPIC_OR_PART)
+            if missing or not strict and t.error is not None:
+                # A topic the app creates on its first record does not exist until then, in both
+                # modes: the assertion re-reads until the case's timeout.
                 from livetest.assertions import NotYetReadable
                 raise NotYetReadable(f"topic {topic} does not exist")
+            if t.error is not None:
+                raise RuntimeError(f"kafka_record topic metadata unavailable: {t.error}")
             # Assign each partition at its LOW watermark and count (hi - lo). Cleared
             # topics start at 0, but a reused/live broker may have a non-zero low
             # (retention/compaction) — assuming 0 would over-count and wait out the

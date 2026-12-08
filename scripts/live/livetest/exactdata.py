@@ -32,7 +32,7 @@ from livetest import canon, dockercmd
 from livetest.bigqueryadmin import BigQueryError
 from livetest import lifecycle as _lifecycle
 from livetest import ownership as _ownership
-from livetest.assertions import AssertionFailed
+from livetest.assertions import AssertionFailed, NotYetReadable
 from livetest.assertions import file as _file
 from livetest.resultschema import build_assertion_result
 from livetest.striimfile import _output_names
@@ -454,8 +454,12 @@ def assert_exact_data(admins: dict, exact_specs: list, m, *, tokens: dict, owned
                                                                    f"attempt; nothing was read")
                 if kafka:
                     options = {"strict_json": True, "payload": spec.get("payload", "avro")} if decl.strict_json else {}
-                    records = admin.select_records(table_sql, poll_budget=remaining, strict=True,
-                                                   max_rows=max_rows, max_bytes=max_bytes, **options)
+                    try:
+                        records = admin.select_records(table_sql, poll_budget=remaining, strict=True,
+                                                       max_rows=max_rows, max_bytes=max_bytes, **options)
+                    except NotYetReadable as e:
+                        # A topic the app creates on its first record: a legacy case polls again.
+                        raise ExactNotYet("exact-topic-missing", f"{table_sql}: {e}") from None
                     actual = project_records(records, spec["keys"])
                 else:
                     actual = _read_route(admin, route, table_sql, decl, max_rows, max_bytes, remaining)

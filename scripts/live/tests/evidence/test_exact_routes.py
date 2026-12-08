@@ -131,3 +131,44 @@ def test_spanner_bytes_use_the_installed_clients_native_decoder():
     admin = SpannerAdmin({}, database=SimpleNamespace(snapshot=lambda: snap))
     assert exactdata.read_spanner(admin, "rows", None, 3, 1000, 2) == [
         {"payload": bytes.fromhex("deadbeef")}, {"payload": None}, {"payload": b""}]
+
+
+@pytest.mark.parametrize("lifecycle", [False, True])
+def test_kafka_topic_created_later_is_polled_not_failed(tmp_path, lifecycle):
+    # A topic the app creates on its first record does not exist when the assertion starts: a legacy
+    # case reads again until the timeout; a lifecycle case (read once, after completion) fails.
+    from livetest import inputs
+    from livetest.assertions import NotYetReadable
+    from livetest.manifest import load_manifest
+    import yaml
+    (tmp_path / "app.tql").write_text("-- test app\n")
+    (tmp_path / "expected").mkdir()
+    (tmp_path / "expected/rows.csv").write_text("value.id\n1\n")
+    spec = {"target": "rows", "db": "kafka", "project": "kafka_record", "keys": ["value.id"],
+            "match": "expected/rows.csv", "exact": {"columns": {"value.id": "integer"}}}
+    raw = {"name": "topic-later", "tql": "app.tql", "requires": ["kafka"], "exact": {"version": 1},
+           "assert": {"data": [spec]}}
+    path = tmp_path / "test.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    m = load_manifest(path)
+    m.timeout = 5
+    calls = []
+
+    def select_records(*a, **kw):
+        calls.append(1)
+        if len(calls) == 1:
+            raise NotYetReadable("topic rows does not exist")
+        return [{"value": {"id": 1}}]
+    admin = SimpleNamespace(select_records=select_records)
+
+    def run():
+        return exactdata.assert_exact_data({"kafka": {"admin": admin}},
+            exactdata.partition(m.assert_["data"], m, "data")[1], m, tokens={},
+            owned=lambda *a: True, lifecycle=lifecycle, inputs=inputs.snapshot(m, path), poll=0.01)
+    if lifecycle:
+        with pytest.raises(AssertionFailed, match="exact-topic-missing"):
+            run()
+        assert len(calls) == 1
+    else:
+        assert run()[0]["status"] == "passed"
+        assert len(calls) == 2

@@ -362,15 +362,36 @@ def test_delete_topic_is_a_noop_when_absent(monkeypatch):
     admin.delete_topic("slt_missing_src")   # must not raise
 
 
-@pytest.mark.parametrize("missing", [True, False])
-def test_strict_metadata_errors_are_not_an_empty_snapshot(missing):
+def test_strict_metadata_errors_are_not_an_empty_snapshot():
     class Consumer(_FakeConsumer):
         def list_topics(self, *a, **kw):
             part = _FakePart([0])
             part.error = "metadata unavailable"
-            return type("MD", (), {"topics": {} if missing else {"slt_tgt": part}})()
+            return type("MD", (), {"topics": {"slt_tgt": part}})()
     admin = KafkaAdmin({}, consumer_factory=lambda g: Consumer("slt_tgt", []))
     with pytest.raises(RuntimeError, match="kafka_record.*metadata"):
+        admin.select_records("slt_tgt", strict=True)
+
+
+@pytest.mark.parametrize("absent", ["no entry", "unknown topic"])
+def test_strict_read_of_a_topic_not_created_yet_is_not_yet_readable(absent):
+    # A topic the app creates on its first record: re-read until the timeout, never an empty snapshot.
+    from confluent_kafka import KafkaError
+    from livetest.assertions import NotYetReadable
+
+    class Unknown:
+        def code(self):
+            return KafkaError.UNKNOWN_TOPIC_OR_PART
+
+    class Consumer(_FakeConsumer):
+        def list_topics(self, *a, **kw):
+            if absent == "no entry":
+                return type("MD", (), {"topics": {}})()
+            part = _FakePart([0])
+            part.error = Unknown()
+            return type("MD", (), {"topics": {"slt_tgt": part}})()
+    admin = KafkaAdmin({}, consumer_factory=lambda g: Consumer("slt_tgt", []))
+    with pytest.raises(NotYetReadable):
         admin.select_records("slt_tgt", strict=True)
 
 
