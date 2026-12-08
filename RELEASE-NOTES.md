@@ -273,6 +273,10 @@ the last release; the release makes it that version's entry.
   (as a Joda `DateTime` already was) and a `LocalDate` as `yyyy-MM-dd`; before, the write failed.
 - **A reader case may assert `expect_error` instead of `data`.** `source:` with `assert.expect_error`
   drives the reader and asserts its refusal or halt.
+- **A strict Kafka `data` read waits for a topic the app creates.** A `project: kafka_record` exact
+  read of a topic that does not exist yet (one the app creates on its first record) is re-read until
+  the timeout instead of failing at once; a lifecycle case still fails it, as `exact-topic-missing`.
+  Other topic metadata errors still fail the read ([docs/TEST-YAML.md](docs/TEST-YAML.md)).
 - **`setup: kafka:` creates topics before deploy.** Each entry is `{topic, partitions, replication,
   config}`; the topic is owned by the run like a `setup: bigtable:` table: refused if it exists,
   deleted at teardown, kept by `SLT_KEEP_RESOURCES`. Needs `requires: [kafka]`
