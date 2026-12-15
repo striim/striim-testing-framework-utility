@@ -275,7 +275,7 @@ def drive(op_jar, properties: dict, input_events, types: dict | None = None,
           password_properties: list[str] | None = None, *,
           udf=None, source=None, target=None, on_source_started=None, on_mid_run=None,
           java: str | None = None, timeout: int = 120, cwd=None, log_sink: list | None = None,
-          jmx=None, jmx_sink: list | None = None):
+          jmx=None, jmx_sink: list | None = None, app=None):
     """Drive `op_jar` with `input_events`, returning the emitted WAEvent-JSON dicts -- or, for
     a `target:` case, the run report (see `target` below), since a target emits nothing.
 
@@ -321,6 +321,10 @@ def drive(op_jar, properties: dict, input_events, types: dict | None = None,
     the writer acked and the position it reports durable -- because a target's other output,
     the database it wrote, is asserted by the caller against the database itself.
 
+    `app`, when given (a `manifest.AppSpec`), drives `op_jar`'s Open Processor App (Java-side
+    `AppCore`) instead of its core: started as the platform starts it, fed `input_events` as one
+    batch, held for `app.await_log`, closed. The return value is an `AppReport` dict.
+
     `on_source_started` is called ONCE, after the reader's first tick, while the subprocess is
     blocked waiting for it -- the hook a `seed_when: post_start` case needs. A change stream only
     captures commits made after its start timestamp, so a streaming case has to commit its data
@@ -365,6 +369,9 @@ def drive(op_jar, properties: dict, input_events, types: dict | None = None,
             "target": manifest_mod.target_to_wire(target),
             "errorFile": str(error_file),
         }
+        if app is not None:
+            # Only when asked, like `jmx`: every other request stays byte-identical.
+            request["app"] = manifest_mod.app_to_wire(app)
         jmx_file = tempdir / "jmx.json"
         if jmx is not None:
             # Only when asked: every other request stays byte-identical to what it was.
@@ -455,6 +462,7 @@ def drive(op_jar, properties: dict, input_events, types: dict | None = None,
                 "error": f"IntegrationProcessor exited 0 but wrote no JMX snapshot ({jmx_file})"})
 
         # Emitted events keep their decimals exact for waevent.compare; a target's report is counts.
-        return json.loads(output_file.read_text(), parse_float=(float if target is not None else Decimal))
+        report = target is not None or app is not None
+        return json.loads(output_file.read_text(), parse_float=(float if report else Decimal))
     finally:
         shutil.rmtree(tempdir, ignore_errors=True)

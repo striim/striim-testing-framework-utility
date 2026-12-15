@@ -358,6 +358,8 @@ def _perf_target_block(raw: dict, path) -> dict:
         refused.append("'mid_run' (perf runs no SQL between events)")
     if "background_failure" in target:
         refused.append("'background_failure' (perf asserts no application-manager report)")
+    if "failed_stop_after" in target:
+        refused.append("'failed_stop_after' (perf never stops the writer)")
     if refused:
         raise manifest_mod.ManifestError(
             f"{path}: perf mode does not support {', '.join(refused)} in 'target:'. Only "
@@ -406,6 +408,10 @@ def load_perf_manifest(path) -> PerfManifest:
             f"{path}: top-level 'timeout' is not read in a perf case -- a measured iteration is "
             f"bounded by 'performance.timeout' (default {DEFAULT_TIMEOUT} s); move it there")
     _reject_unknown_keys(raw, {"performance"} | _TEST_MANIFEST_KEYS, "top level", path)
+    if "app" in raw:
+        raise PerfManifestError(
+            f"{path}: perf mode does not drive an Open Processor's App ('app:'); it measures the "
+            f"core. Drop the block, or move the case to the regression tier")
 
     perf_dir = path.parent
     try:

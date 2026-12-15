@@ -56,6 +56,7 @@ DEFAULT_TIMEOUT = 120
 _TEST_MANIFEST_KEYS = frozenset({
     "name", "op", "udf", "properties", "password_properties", "purpose", "requires", "ddl",
     "seed", "timeout", "disabled", "types", "source", "target", "variants", "matrix", "setup",
+    "app",
 })
 
 #: `seed:` runs before the reader is driven (the default) or after its source has started.
@@ -221,6 +222,10 @@ class AssertSpec:
     # {"exception": ..., "message": ...} entries, one per report, in order. `[]` asserts NONE.
     # Present means the harness models the application manager for this case.
     app_manager: list | None = None
+    # How many times the writer cleared the stop flag a `target.failed_stop_after:` left set
+    # (its restart in place, R17 path B).
+    restarts_in_place: int | None = None
+    sent: int | None = None                           # `app:` case: events the App sent
     jmx: JmxSpec | None = None                        # MBean attributes after the drive
     junit: JunitSpec | None = None                    # the module's JUnit tests, run against the services
 
@@ -316,9 +321,31 @@ class TargetSpec:
     timezone: str | None = None
     system_properties: tuple[tuple[str, str], ...] = ()   # (name, value), sorted by name
     background_failure: tuple["BackgroundFailureStep", ...] = ()   # injected, by ordinal
+    #: Ordinals after which a STOP fails elsewhere and the application is RESUMEd with the writer
+    #: left running (R17 path B); ascending. None never does.
+    failed_stop_after: tuple[int, ...] | None = None
     #: Model the application manager (accept and record `notifyAppMgr`). Set by `load_manifest`
     #: from `assert.app_manager:`, not written by the author.
     app_manager: bool = False
+
+
+@dataclass(frozen=True)
+class AppSpec:
+    """Normalized `app:` block: drive an Open Processor's App (the class the jar's manifest names)
+    as the platform's `OpenProcessor` does -- `setOpenProcessor`, `init`, `start`, the input as one
+    batch through `run()`, then `close()` -- rather than its core.
+
+    `await_log` holds the started App until its standard output or error carries that text (up to
+    `await_seconds`), for what the App does on its own clock: the `EnableMetrics` MON line is first
+    logged on its schedule's first tick, 15 s after the start.
+    """
+    input: str | None = None
+    input_path: Path | None = None
+    await_log: str | None = None
+    await_seconds: int = 30
+
+
+_APP_KEYS = {"input", "await_log", "await_seconds"}
 
 
 #: `target.background_failure[].via` values: the sink's `newThread`, or its `guard` on an executor.
@@ -442,6 +469,7 @@ class TestManifest:
     udf: object = None                          # UdfSpec | None
     source: object = None                       # SourceSpec | None; set => drive `op` as a reader
     target: object = None                       # TargetSpec | None; set => drive `op` as a target
+    app: object = None                          # AppSpec | None; set => drive `op`'s App
     matrix: dict = field(default_factory=dict)  # property name -> the values to cross-product
     variants: list = field(default_factory=list) # list[Variant]; the CONNECTION axis
     bigtable_setup: list = field(default_factory=list)  # list[BigtableSetup]; `setup: bigtable:`
@@ -633,7 +661,7 @@ _DATA_ASSERTION_KEYS = {"input", "match", "ignore_fields", "project", "sort_by"}
 _SOURCE_KEYS = {"max_ticks", "expect_events", "seed_when"}
 
 _TARGET_KEYS = {"input", "restart_after", "positions", "distribution_id", "timezone",
-                "mid_run", "system_properties", "background_failure"}
+                "mid_run", "system_properties", "background_failure", "failed_stop_after"}
 
 _SYSTEM_PROPERTY_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]*")
 
@@ -668,7 +696,7 @@ def _normalize_field_paths(item: dict, key: str, idx: int, path) -> tuple:
 
 _ASSERT_TIERS = {"smoke", "data", "gcs_objects", "target", "expect_error", "expect_log", "monitor",
                  "jmx", "acked", "restarts", "replayed", "exception_store", "app_manager",
-                 "junit"}
+                 "restarts_in_place", "sent", "junit"}
 
 
 _TOO_BROAD = {"error", "exception", "failed", "failure"}
@@ -695,7 +723,7 @@ _TOKEN_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 
 def _normalize_assert(raw, test_dir: Path, path, *, is_source: bool = False,
-                      is_target: bool = False) -> AssertSpec:
+                      is_target: bool = False, is_app: bool = False) -> AssertSpec:
     if not isinstance(raw, dict) or not raw:
         raise ManifestError(f"{path}: 'assert' is required and must be a non-empty mapping")
     # A misspelled tier would otherwise check nothing and still pass.
@@ -986,12 +1014,21 @@ def _normalize_assert(raw, test_dir: Path, path, *, is_source: bool = False,
     replayed = _normalize_target_count(raw, "replayed", is_target, path)
     exception_store = _normalize_exception_store(raw, is_target, path)
     app_manager = _normalize_app_manager(raw, is_target, path)
+    restarts_in_place = _normalize_target_count(raw, "restarts_in_place", is_target, path)
+    sent = raw.get("sent")
+    if sent is not None:
+        if not is_app:
+            raise ManifestError(
+                f"{path}: 'assert.sent' needs an 'app:' block -- it reads what the App sent")
+        if isinstance(sent, bool) or not isinstance(sent, int) or sent < 0:
+            raise ManifestError(
+                f"{path}: 'assert.sent' must be a non-negative integer event count, got {sent!r}")
 
     junit = _normalize_junit(raw.get("junit"), path)
 
     if (not data and not smoke and not target and acked is None
             and restarts is None and replayed is None and expect_error is None and not monitor
-            and junit is None):
+            and junit is None and restarts_in_place is None and sent is None):
         # ⚠ `expect_log` is DELIBERATELY not enough on its own, and this branch is where that is
         # decided. A log-only case proves the operator SAID something without proving it DID
         # anything -- and a warning is emitted on a run that otherwise succeeds, so "warned" only
@@ -1013,7 +1050,8 @@ def _normalize_assert(raw, test_dir: Path, path, *, is_source: bool = False,
     if expect_error is not None and (data or acked is not None or monitor
                                      or restarts is not None or replayed is not None
                                      or exception_store is not None or jmx is not None
-                                     or app_manager is not None):
+                                     or app_manager is not None or restarts_in_place is not None
+                                     or sent is not None):
         # A failed drive produces NO RUN REPORT -- driveTarget throws before writing one -- so
         # `acked`, `monitor`, `restarts` and `replayed` have nothing to read, and `data` is an
         # OpenProcessor's emitted events, which likewise do not exist.
@@ -1024,7 +1062,8 @@ def _normalize_assert(raw, test_dir: Path, path, *, is_source: bool = False,
         # Forbidding it made the most important assertion about a failure unwritable.
         raise ManifestError(
             f"{path}: 'assert.expect_error' cannot be combined with "
-            f"'data'/'acked'/'monitor'/'restarts'/'replayed'/'exception_store'/'app_manager'/'jmx' -- a failed drive writes no run "
+            f"'data'/'acked'/'monitor'/'restarts'/'replayed'/'exception_store'/'app_manager'/"
+            f"'restarts_in_place'/'sent'/'jmx' -- a failed drive writes no run "
             f"report, so there is nothing for those to read. 'assert.target:' IS allowed, and is "
             f"how a rollback is proved: query the table and the checkpoint row after the failure.")
 
@@ -1034,7 +1073,7 @@ def _normalize_assert(raw, test_dir: Path, path, *, is_source: bool = False,
             f"{path}: 'assert.expect_log' is never evaluated beside 'assert.expect_error' -- the "
             f"failure path does not check what the operator logged. Put the expected text in "
             f"'expect_error', or move 'expect_log' to a case whose run succeeds.")
-    if expect_log and not data and not is_target:
+    if expect_log and not data and not is_target and not is_app:
         # The log is read only from a drive: the `data:` drive or the `target:` drive. A
         # smoke-only op case never drives the operator, so the key would be declared and inert.
         raise ManifestError(
@@ -1045,7 +1084,8 @@ def _normalize_assert(raw, test_dir: Path, path, *, is_source: bool = False,
     return AssertSpec(data=data, smoke=smoke, gcs_objects=gcs_objects, target=target, acked=acked,
                       restarts=restarts, replayed=replayed, expect_error=expect_error,
                       expect_log=expect_log, monitor=monitor, exception_store=exception_store,
-                      app_manager=app_manager, jmx=jmx, junit=junit)
+                      app_manager=app_manager, restarts_in_place=restarts_in_place, sent=sent,
+                      jmx=jmx, junit=junit)
 
 
 _JUNIT_KEYS = {"tests", "min_tests"}
@@ -1941,8 +1981,11 @@ def _normalize_target(raw, test_dir: Path, path) -> TargetSpec | None:
 
     system_properties = _normalize_system_properties(raw.get("system_properties"), path)
     background_failure = _normalize_background_failure(raw.get("background_failure"), path)
+    failed_stop_after = _normalize_failed_stop_after(raw.get("failed_stop_after"), positions,
+                                                     restart_after, path)
 
     return TargetSpec(
+        failed_stop_after=failed_stop_after,
         background_failure=background_failure,
         timezone=timezone,
         system_properties=system_properties,
@@ -1985,6 +2028,80 @@ def _normalize_system_properties(raw, path) -> tuple:
                 f"boolean, got {value!r}")
         out.append((name, value))
     return tuple(sorted(out))
+
+
+def _normalize_failed_stop_after(raw, positions: bool, restart_after, path) -> tuple | None:
+    """`target.failed_stop_after:` -> ascending ordinals, or None. An int is a one-point list.
+    Whether each is within the input is checked by the driver, which reads it."""
+    if raw is None:
+        return None
+    points = raw if isinstance(raw, list) else [raw]
+    if not points:
+        raise ManifestError(
+            f"{path}: 'target.failed_stop_after' is an empty list. Omit the key, or name the "
+            f"event ordinal(s) after which a STOP fails and the application is RESUMEd.")
+    for point in points:
+        if isinstance(point, bool) or not isinstance(point, int) or point < 1:
+            raise ManifestError(
+                f"{path}: 'target.failed_stop_after' must be an event ordinal of at least 1, or a "
+                f"list of them, got {point!r}. It counts events the way 'restart_after' does.")
+    if len(set(points)) != len(points) or points != sorted(points):
+        raise ManifestError(
+            f"{path}: 'target.failed_stop_after' must be ascending without repeats, got {points}. "
+            f"The driver feeds events in order and fires each point once.")
+    if not positions:
+        raise ManifestError(
+            f"{path}: 'target.failed_stop_after' needs 'positions: true'. A writer tells a "
+            f"replay from new data by its position; with none the case proves nothing.")
+    both = sorted(set(points) & set(restart_after or ()))
+    if both:
+        raise ManifestError(
+            f"{path}: 'target.failed_stop_after' and 'target.restart_after' both name {both}: a "
+            f"failed STOP leaves the writer running and a restart closes it, so the two cannot "
+            f"happen at one point.")
+    return tuple(points)
+
+
+def _normalize_app(raw, test_dir: Path, path) -> AppSpec | None:
+    """The optional `app:` block (see AppSpec). An empty mapping (`app: {}`) is allowed: start,
+    close, nothing fed."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ManifestError(
+            f"{path}: 'app' must be a mapping (keys: {sorted(_APP_KEYS)}; {{}} for none), got "
+            f"{raw!r}")
+    unknown = sorted(set(raw) - _APP_KEYS)
+    if unknown:
+        raise ManifestError(
+            f"{path}: 'app' has unknown key(s) {unknown} (allowed: {sorted(_APP_KEYS)})")
+    input_file = raw.get("input")
+    if input_file is not None and (not isinstance(input_file, str) or not input_file):
+        raise ManifestError(
+            f"{path}: 'app.input' must be a non-empty WAEvent-JSON file path, got {input_file!r}")
+    await_log = raw.get("await_log")
+    if await_log is not None and (not isinstance(await_log, str) or not await_log.strip()):
+        raise ManifestError(
+            f"{path}: 'app.await_log' must be non-blank text the App prints, got {await_log!r}")
+    await_seconds = raw.get("await_seconds", 30)
+    if isinstance(await_seconds, bool) or not isinstance(await_seconds, int) or await_seconds < 1:
+        raise ManifestError(
+            f"{path}: 'app.await_seconds' must be an integer of at least 1, got {await_seconds!r}")
+    if "await_seconds" in raw and await_log is None:
+        raise ManifestError(
+            f"{path}: 'app.await_seconds' has no meaning without 'app.await_log'")
+    return AppSpec(input=input_file,
+                   input_path=(test_dir / input_file).resolve() if input_file else None,
+                   await_log=await_log, await_seconds=await_seconds)
+
+
+def app_to_wire(spec: AppSpec | None) -> dict | None:
+    """An `app:` block as the request JSON's `app` (Java `AppSpec`); the input travels as the
+    request's input file."""
+    if spec is None:
+        return None
+    return {"awaitLog": spec.await_log,
+            "awaitSeconds": spec.await_seconds if spec.await_log is not None else None}
 
 
 def _normalize_background_failure(raw, path) -> tuple:
@@ -2107,6 +2224,7 @@ def target_to_wire(spec: TargetSpec | None) -> dict | None:
             {"after": step.after, "via": step.via, "message": step.message}
             for step in spec.background_failure] or None,
         "appManager": spec.app_manager,
+        "failedStopAfter": list(spec.failed_stop_after) if spec.failed_stop_after else None,
     }
 
 
@@ -2209,8 +2327,30 @@ def load_manifest(path) -> TestManifest:
     matrix = _normalize_matrix(raw.get("matrix"), properties, path)
     variants = _normalize_variants(raw.get("variants"), test_dir, path)
     requires = _normalize_requires(raw.get("requires"), path)
+    app = _normalize_app(raw.get("app"), test_dir, path)
+    if app is not None and (source is not None or target is not None or udf is not None):
+        raise ManifestError(
+            f"{path}: 'app' cannot be combined with 'source', 'target' or 'udf' -- it drives an "
+            f"Open Processor's App, which none of those is")
     assert_ = _normalize_assert(raw.get("assert"), test_dir, path, is_source=source is not None,
-                                is_target=target is not None)
+                                is_target=target is not None, is_app=app is not None)
+    if assert_.restarts_in_place is not None and not target.failed_stop_after:
+        raise ManifestError(
+            f"{path}: 'assert.restarts_in_place' needs 'target.failed_stop_after' -- without a "
+            f"failed STOP nothing sets the flag a restart in place clears, and the count is 0 "
+            f"by construction")
+    if app is not None and app.await_log is not None:
+        timeout = _normalize_timeout(raw.get("timeout"), path)
+        if app.await_seconds >= timeout:
+            raise ManifestError(
+                f"{path}: 'app.await_seconds' ({app.await_seconds}) must be below the case's "
+                f"'timeout' ({timeout}) -- the drive would be killed before the wait could fail "
+                f"with its own message")
+    if app is not None and (assert_.data or assert_.jmx is not None):
+        raise ManifestError(
+            f"{path}: 'assert.data'/'assert.jmx' drive the operator's core; an 'app:' case drives "
+            f"its App. Assert what the App sent with 'assert.sent' and what it logged with "
+            f"'assert.expect_log'.")
     # `background_failure` fails a thread; only `app_manager` says whether the writer reported it.
     # Declaring the assertion is what makes the harness model the application manager.
     if target is not None and target.background_failure and assert_.app_manager is None:
@@ -2422,6 +2562,7 @@ def load_manifest(path) -> TestManifest:
         udf=udf,
         source=source,
         target=target,
+        app=app,
         matrix=matrix,
         variants=variants,
     )

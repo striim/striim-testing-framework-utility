@@ -2119,7 +2119,8 @@ class IntYamlItem(pytest.Item):
             # and exported above. Before any drive, and the only assertion of a case without one. ---
             if m.assert_.junit is not None:
                 self._run_junit(m)
-                if m.assert_.expect_error is None and m.target is None and not m.assert_.data:
+                if (m.assert_.expect_error is None and m.target is None and m.app is None
+                        and not m.assert_.data):
                     return
 
             # --- 6. Assertions. ---
@@ -2140,6 +2141,11 @@ class IntYamlItem(pytest.Item):
                 # Absent `matrix:` this is a single pass with no overrides -- the existing
                 # behaviour, expressed rather than special-cased.
                 self._drive_runs(m, tok, self._run_target_case)
+                return
+
+            # An Open Processor's App, driven as the platform drives it: its report and its log.
+            if m.app is not None:
+                self._drive_runs(m, tok, self._run_app_case)
                 return
 
             # assert.data drives IntegrationProcessor (SPEC §7) per {input, match} entry
@@ -2339,7 +2345,12 @@ class IntYamlItem(pytest.Item):
 
         # An op: case without target: has no input for the failure path (load refuses `data:`
         # beside expect_error), so only a refusal at construction or start can be asserted there.
-        raw_input = Path(m.target.input_path).read_text() if m.target is not None else "[]"
+        if m.target is not None:
+            raw_input = Path(m.target.input_path).read_text()
+        elif m.app is not None and m.app.input_path is not None:
+            raw_input = Path(m.app.input_path).read_text()
+        else:
+            raw_input = "[]"
         input_events = waevent_mod.load(tokens_mod.render(raw_input, tok))
 
         try:
@@ -2347,7 +2358,7 @@ class IntYamlItem(pytest.Item):
                 self.artifact.path, props, input_events, types=(m.types or None),
                 password_properties=(m.password_properties or None),
                 udf=m.udf, source=m.source, target=m.target, timeout=m.timeout, cwd=m.dir,
-                on_mid_run=self._mid_run_callback(m, tok, variant))
+                on_mid_run=self._mid_run_callback(m, tok, variant), app=m.app)
         except harness_mod.HarnessError as e:
             if "no `java` executable found" in str(e):
                 _env_skip("env", f"{m.name}: {e}")
@@ -2522,6 +2533,41 @@ class IntYamlItem(pytest.Item):
             f"{m.name}{at}: assert.expect_log did not find {missing!r} in what the operator "
             f"logged.\n--- last 1500 chars of the operator's output ---\n{tail}")
 
+    def _run_app_case(self, m, overrides: dict | None = None, variant=None) -> None:
+        """Drive an `app:` case: start the Open Processor's App as the platform does, feed it
+        `app.input` as one batch, hold it for `app.await_log`, close it; then assert what it sent
+        (`assert.sent`) and what it logged (`assert.expect_log`)."""
+        try:
+            harness_mod.ensure_harness_jar()
+        except harness_mod.HarnessError as e:
+            _env_skip("build", f"{m.name}: cannot build the inttest harness jar: {e}")
+
+        tok = self._variant_tokens(variant)
+        props = {k: tokens_mod.render(v, tok) for k, v in m.properties.items()}
+        props.update(overrides or {})
+        if "ConfigFile" in props:
+            props["ConfigFile"] = render_config_file(props["ConfigFile"], tok)
+        at = _run_label(variant, overrides)
+        raw_input = Path(m.app.input_path).read_text() if m.app.input_path is not None else "[]"
+        input_events = waevent_mod.load(tokens_mod.render(raw_input, tok))
+
+        log_sink: list = []
+        try:
+            report = harness_mod.drive(
+                self.artifact.path, props, input_events, types=(m.types or None),
+                password_properties=(m.password_properties or None),
+                timeout=m.timeout, cwd=m.dir, log_sink=log_sink, app=m.app)
+        except harness_mod.HarnessError as e:
+            if "no `java` executable found" in str(e):
+                _env_skip("env", f"{m.name}: {e}")
+            raise harness_mod.HarnessError(f"{m.name}{at}: {e}") from None
+
+        self._assert_expect_log(m, at, log_sink)
+        if m.assert_.sent is not None and report.get("eventsSent") != m.assert_.sent:
+            pytest.fail(
+                f"{m.name}{at}: assert.sent expected the App to send {m.assert_.sent} event(s) "
+                f"but it sent {report.get('eventsSent')}.\n  app report: {json.dumps(report)}")
+
     def _run_target_case(self, m, overrides: dict | None = None, variant=None) -> None:
         """Drive a `target:` case: feed the writer, then assert the database it wrote.
 
@@ -2589,7 +2635,9 @@ class IntYamlItem(pytest.Item):
         # restarting would otherwise report an ack mismatch, which points at the writer's ack path
         # rather than at the restart that never happened.
         for key, field, what in (("restarts", "restarts", "restart(s)"),
-                                 ("replayed", "eventsReplayed", "replayed event(s)")):
+                                 ("replayed", "eventsReplayed", "replayed event(s)"),
+                                 ("restarts_in_place", "restartsInPlace",
+                                  "restart(s) in place after a failed STOP")):
             expected = getattr(m.assert_, key)
             if expected is not None and report.get(field) != expected:
                 pytest.fail(

@@ -46,6 +46,7 @@ def drive(op_jar, props, events, **kwargs):
     config = props.get("ConfigFile")
     log("drive", props=props, events=events,
         target=kwargs.get("target") is not None,
+        app=(kwargs["app"].await_log if kwargs.get("app") is not None else None),
         has_log_sink=kwargs.get("log_sink") is not None,
         config_text=(Path(config).read_text() if config else None))
     for ordinal in SC.get("mid_run", []):
@@ -438,3 +439,54 @@ def test_a_variant_failure_names_the_variant(pytester, monkeypatch, tmp_path):
                                       {"errors": {"b": "exited 1 on oracle"}})
     assert outcome == "failure"
     assert "write [ora]: exited 1 on oracle" in message
+
+
+# --- target.failed_stop_after / assert.restarts_in_place ------------------------------------
+
+@pytest.mark.parametrize("in_place,passes", [(1, True), (0, False)])
+def test_restarts_in_place_decides(pytester, monkeypatch, tmp_path, in_place, passes):
+    _, outcome, message, events = run_case(
+        pytester, monkeypatch, tmp_path,
+        case("  acked: 1\n  restarts_in_place: 1",
+             target="target: {input: in.json, failed_stop_after: 1}"),
+        {"report": {**REPORT, "failedStops": 1, "restartsInPlace": in_place,
+                    "stopFlagSetAtEnd": in_place == 0}})
+    assert (outcome == "passed") is passes, message
+    if not passes:
+        assert "assert.restarts_in_place expected 1 restart(s) in place after a failed STOP" in message
+        assert '"stopFlagSetAtEnd": true' in message
+    assert drives(events)[0]["target"] is True
+
+
+# --- app: ------------------------------------------------------------------------------------
+
+def app_case(asserts: str, app: str = "app: {input: in.json, await_log: 'MON inttest'}") -> str:
+    return (f"name: app\npurpose: p\nop: {{jar: java/OpenProcessors/X}}\n"
+            f"properties: {{EnableMetrics: 'true'}}\n{app}\nassert:\n{asserts}\n")
+
+
+@pytest.mark.parametrize("sent,logged,passes,named", [
+    (1, "MON inttest.app.source: eventsIn=1", True, None),
+    (0, "MON inttest.app.source: eventsIn=1", False, "assert.sent expected the App to send 1"),
+    (1, "nothing", False, "eventsIn=1"),
+])
+def test_an_app_case_asserts_what_it_sent_and_logged(pytester, monkeypatch, tmp_path, sent, logged,
+                                                      passes, named):
+    _, outcome, message, events = run_case(
+        pytester, monkeypatch, tmp_path,
+        app_case("  sent: 1\n  expect_log: ['eventsIn=1']"),
+        {"report": {"eventsIn": 1, "eventsSent": sent, "awaitedMillis": 15000}, "logged": logged})
+    assert (outcome == "passed") is passes, message
+    if named:
+        assert named in message
+    [drive] = drives(events)
+    assert drive["app"] == "MON inttest" and drive["target"] is False
+    assert drive["events"] and drive["has_log_sink"] is True
+
+
+def test_an_app_case_without_input_feeds_nothing(pytester, monkeypatch, tmp_path):
+    _, outcome, message, events = run_case(
+        pytester, monkeypatch, tmp_path, app_case("  sent: 0", app="app: {}"),
+        {"report": {"eventsIn": 0, "eventsSent": 0, "awaitedMillis": 0}})
+    assert outcome == "passed", message
+    assert drives(events)[0]["events"] == []
