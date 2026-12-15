@@ -754,8 +754,8 @@ Only `name`, `flow`, `servers` and optional `add_after_deploy` are accepted.
 tokens, and agents cannot mix with app servers. Malformed declarations fail
 `invalid-deployment-group`; unreadable catalogs fail
 `deployment-group-catalog-unparseable`; existing names fail
-`collision:deployment-group`; changed membership fails
-`deployment-group-membership`; wrong initial owners fail
+`collision:deployment-group`; changed membership, or a group that does not list its
+named servers within 30 s (apart from the case timeout), fails `deployment-group-membership`; wrong initial owners fail
 `deployment-group-initial-placement`. The initial owner proof retries read errors
 under the case timeout and records its allowed/observed owners, last read error
 and bounded native replies as a `recovery` record with `phase: initial-placement`,
