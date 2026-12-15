@@ -23,9 +23,12 @@ import com.webaction.uuid.UUID;
  * before the component modelled anything, so no existing case's log or MBean changes. The
  * exception store records the component's name and type as null, which nothing asserts.</p>
  *
- * <p>The base's background-failure path reports through {@code notifyAppMgr}, which the stand-in
- * refuses (this tier has no application to halt); that path catches the refusal and logs it, as it
- * logged {@code notifyException}'s before.</p>
+ * <p>The base's background-failure path reports through {@code notifyAppMgr}. By default the
+ * stand-in refuses it (this tier has no application to halt); that path catches the refusal and
+ * logs it, as it logged {@code notifyException}'s before. A case that asserts
+ * {@code app_manager:} gets a component built with an {@link AppManagerRecord}: it accepts each
+ * report, as a deployed component's application manager does, and records it for the run report.
+ * The halt or crash the platform would then make is not modelled; the drive goes on.</p>
  */
 final class HarnessFlowComponent extends FlowComponent {
 
@@ -36,10 +39,39 @@ final class HarnessFlowComponent extends FlowComponent {
     /** The flow's start count, as the platform's NodeManager.epochNumber: each writer start is one. */
     private static final java.util.concurrent.atomic.AtomicLong STARTS = new java.util.concurrent.atomic.AtomicLong();
 
+    /** Where accepted reports go; null when the case does not model the application manager. */
+    private final AppManagerRecord appManager;
+
     HarnessFlowComponent() {
+        this(null);
+    }
+
+    /** @param appManager records {@code notifyAppMgr} reports; null refuses them, as before */
+    HarnessFlowComponent(final AppManagerRecord appManager) {
+        this.appManager = appManager;
         Flow flow = new Flow(application());
         flow.setNodeManager(new com.webaction.appmanager.NodeManager(STARTS.incrementAndGet()));
         setFlow(flow);
+    }
+
+    /**
+     * Records the report when the case models the application manager; otherwise refuses it, as
+     * {@link FlowComponent#notifyAppMgr} does in this tier. Like the real method, it tells no one
+     * when the component is in no flow.
+     *
+     * <p>Unlike the real method, a report whose cause chain holds an {@code InterruptedException}
+     * is recorded rather than dropped: the record shows what the component sent.</p>
+     */
+    @Override
+    public void notifyAppMgr(final Exception exception) {
+        if (appManager == null) {
+            super.notifyAppMgr(exception);
+            return;
+        }
+        if (getTopLevelFlow() == null) {
+            return;
+        }
+        appManager.record(exception);
     }
 
     /** An application, with an exception store, as {@code CREATE APPLICATION ... USE EXCEPTIONSTORE}. */

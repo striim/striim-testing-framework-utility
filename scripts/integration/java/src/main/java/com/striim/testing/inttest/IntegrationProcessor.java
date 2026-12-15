@@ -256,7 +256,8 @@ public final class IntegrationProcessor {
 
         String distributionId = target.distributionId == null ? "inttest" : target.distributionId;
         TargetCore core = TargetCore.build(targetJar, properties, passwordProperties, distributionId,
-                sourceTypes, target.withPositions());
+                sourceTypes, target.withPositions(),
+                target.modelsAppManager() ? new AppManagerRecord() : null);
         TargetReport report = new TargetReport();
         try {
             int next = 0;
@@ -264,6 +265,8 @@ public final class IntegrationProcessor {
             Map<com.webaction.uuid.UUID, Long> durable = Map.of();
             final java.util.Set<Integer> fired = new java.util.HashSet<>();
             final java.util.Set<Integer> midRunFired = new java.util.HashSet<>();
+            // By entry, not by ordinal: two entries may share an ordinal, and each fires once.
+            final java.util.Set<Integer> injected = new java.util.HashSet<>();
             while (next < input.size()) {
                 int index = next;
                 boolean firstPass = index >= highWater;
@@ -298,6 +301,19 @@ public final class IntegrationProcessor {
                 if (target.midRunAfter != null && target.midRunAfter.contains(next)
                         && midRunFired.add(next)) {
                     awaitMidRunSql(target, next);
+                }
+
+                // After the mid-run SQL and before a restart at the same ordinal: "fail a
+                // background thread, then restart" is the shape that shows a new start reports a
+                // new failure, since a component reports once per start.
+                if (target.backgroundFailures != null) {
+                    for (int b = 0; b < target.backgroundFailures.size(); b++) {
+                        final BackgroundFailureSpec spec = target.backgroundFailures.get(b);
+                        if (spec.after == next && injected.add(b)) {
+                            core.injectBackgroundFailure(spec, next);
+                            report.backgroundFailuresInjected++;
+                        }
+                    }
                 }
 
                 if (target.restartAfter == null || !target.restartAfter.contains(next)
@@ -339,6 +355,7 @@ public final class IntegrationProcessor {
             // reading them earlier would report a PROCESSED of zero for a run that wrote
             // everything, which is precisely the misreading §43.24 is about.
             report.monitor = core.monitorEvents();
+            report.appManager = core.appManagerReports();
             // What the writer handed to the exception store, with each event named by
             // its ordinal in the input so a case can say which source events a skipped row
             // carried. Identity, not equality: the writer hands over the very objects it was fed.
@@ -406,6 +423,27 @@ public final class IntegrationProcessor {
                             + " between 1 and that count: the driver gates AFTER feeding that many,"
                             + " so an ordinal beyond the stream never fires and the SQL would"
                             + " silently never run.");
+                }
+            }
+        }
+        if (target.backgroundFailures != null && !target.backgroundFailures.isEmpty()) {
+            if (!target.modelsAppManager()) {
+                throw new IllegalArgumentException("target.background_failure needs the application"
+                        + " manager modelled (assert.app_manager): without it the stand-in refuses"
+                        + " the writer's report, and nothing would say whether one was made.");
+            }
+            for (final BackgroundFailureSpec spec : target.backgroundFailures) {
+                if (spec == null || spec.after < 1 || spec.after > input.size()) {
+                    throw new IllegalArgumentException("target.background_failure names ordinal "
+                            + (spec == null ? null : spec.after) + " but the case feeds "
+                            + input.size() + " event(s). It must be between 1 and that count.");
+                }
+                final String route = spec.route();
+                if (!BackgroundFailureSpec.VIA_THREAD.equals(route)
+                        && !BackgroundFailureSpec.VIA_EXECUTOR.equals(route)) {
+                    throw new IllegalArgumentException("target.background_failure via must be '"
+                            + BackgroundFailureSpec.VIA_THREAD + "' or '"
+                            + BackgroundFailureSpec.VIA_EXECUTOR + "', got '" + route + "'");
                 }
             }
         }

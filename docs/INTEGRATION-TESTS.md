@@ -546,6 +546,8 @@ target:
   timezone: Asia/Tokyo                # optional: run the driver JVM at this -Duser.timezone
   system_properties:                  # optional: -D<name>=<value> on the driver JVM, sorted by name
     vbw.test.failCopies: 2
+  background_failure:                 # optional: fail a background thread after event `after`
+    - {after: 4, via: thread, message: loader died}   # needs assert.app_manager
 assert:
   target:                             # the database the writer wrote
     - query: >
@@ -660,6 +662,10 @@ assert:
   `user.*` (for `user.timezone`, use `timezone:`), `file.encoding`, and any name starting with
   `java.`, `jdk.` or `sun.`. Values are not token-rendered. Perf mode refuses the key; use
   `performance.jvm.args`.
+- **`background_failure:` fails a background thread of the writer** after event `after` (counted
+  as `restart_after:` counts), through the writer's own background-failure sink, and needs
+  `assert.app_manager:` to read what the writer then reported. See
+  [`assert.app_manager:`](#assertapp_manager--what-a-target-told-the-application-manager).
 - **`assert.restarts:`/`assert.replayed:` are what make a recovery case about recovery.** A
   `restart_after:` case writes the same rows and acks the same count as one with no restart, so
   those two numbers are the only thing that says the restart happened. They do **not** satisfy the
@@ -729,7 +735,7 @@ assert:
   of those words, is refused at load, and any other token that renders it so fails the case before
   the drive.
 - **It cannot be combined with `data:`, `acked:`, `monitor:`, `restarts:`, `replayed:`,
-  `exception_store:` or `jmx:`.** A failed drive writes no run report and emits nothing, so those
+  `exception_store:`, `app_manager:` or `jmx:`.** A failed drive writes no run report and emits nothing, so those
   have nothing to read.
 - **An `op:` case without `target:` has no input on this path.** The operator is driven with no
   events, so only a refusal at construction or start can be asserted; a refusal that needs an
@@ -798,6 +804,56 @@ Needs a `target:` block. Each inner list is one notification the writer made, na
 their 1-based position in `target.input` (a skipped row carries every event that folded into it),
 in the order the writer made them. The list must equal what the writer handed over exactly; `[]`
 asserts that nothing reached the store.
+
+### `assert.app_manager:` — what a target told the application manager
+
+A component whose background thread cannot go on (a flush timer, a loader, a polling loop) must
+tell the platform, which halts or crashes the application. A failure it only logs leaves the
+application RUNNING over a component that has stopped part of its work. This assertion reads what
+the writer told the application manager (`FlowComponent.notifyAppMgr`); `target.background_failure:`
+makes a background thread fail.
+
+<!-- snippet: shape integration-tier test.yaml keys -->
+```yaml
+target:
+  input: input/customers.json
+  background_failure:
+    - {after: 2}                                  # via: thread, the default
+    - {after: 3, via: executor, message: loader died}
+assert:
+  target:
+    - query: SELECT CUSTOMER_ID FROM ${POSTGRES_TARGET_SCHEMA}.${TID}customers ORDER BY CUSTOMER_ID
+      match: expected/customers.json
+  app_manager:                                    # one entry per report, in order; [] = none
+    - {exception: BackgroundThreadFailure, message: 'InjectedBackgroundFailure'}
+```
+
+- **`assert.app_manager:` models the application manager.** Without it the harness refuses each
+  `notifyAppMgr` report (this tier has no application). With it, each report is accepted and
+  recorded, in order, across restarts. The halt the platform would then make is not modelled: the
+  drive goes on. Each entry gives `exception` (the reported class, full or simple name) and/or
+  `message` (a substring of its message). The list must match the reports exactly; `[]` asserts
+  there were none. Needs a `target:` block.
+- **`background_failure:` fails a thread through the writer's own sink.** The writer, or a class it
+  extends, must declare a no-argument `backgroundFailureSink()` method (any visibility) returning
+  the sink for the current start, with `newThread(String, Runnable)` and `guard(Runnable)`; field's
+  `AbstractWriterApp` has it. After event `after` the harness makes a thread with `newThread`
+  (`via: thread`) or wraps a task with `guard` and runs it on an executor (`via: executor`). Either
+  ends on `com.striim.testing.inttest.InjectedBackgroundFailure` (an `Error`) carrying `message`
+  (default: `background failure injected by the integration harness after event N`), on a thread
+  named `inttest-background-failure-N`. The harness waits for the thread to end, then feeds the next
+  event.
+- **Each entry fires once**, the first time the driver passes its ordinal; a restart that replays
+  past it does not fire it again. At an ordinal that also has `mid_run:` and `restart_after:`, the
+  order is the SQL, then the failure, then the restart. A component reports once per start, so a
+  failure after a restart is reported again.
+- **Refused:** `background_failure:` without `assert.app_manager:`, an `after` beyond the input,
+  a `via` other than `thread` or `executor`, a writer without the `Acknowledgeable` marker (the
+  harness gives only such a writer a flow component to report through), and a writer with no
+  `backgroundFailureSink()`. A perf case refuses `background_failure:`.
+- **What it does not cover:** a thread the writer makes without its sink (the harness cannot reach
+  it), an Open Processor's background thread (its report is made by the processor's App, which this
+  tier does not drive), and the platform's handling of the report (the live tier).
 
 ### `assert.junit:` — the module's JUnit tests, against the case's services
 

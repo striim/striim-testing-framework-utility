@@ -356,6 +356,8 @@ def _perf_target_block(raw: dict, path) -> dict:
         refused.append("'restart_after' (perf never restarts the writer)")
     if "mid_run" in target:
         refused.append("'mid_run' (perf runs no SQL between events)")
+    if "background_failure" in target:
+        refused.append("'background_failure' (perf asserts no application-manager report)")
     if refused:
         raise manifest_mod.ManifestError(
             f"{path}: perf mode does not support {', '.join(refused)} in 'target:'. Only "

@@ -258,6 +258,12 @@ the last release; the release makes it that version's entry.
 
 **New**
 
+- **An integration `target:` case can fail a background thread of the writer and assert the
+  report.** `target.background_failure: [{after, via, message}]` ends a thread made through the
+  writer's own background-failure sink (`backgroundFailureSink()`, as field's `AbstractWriterApp`
+  declares it) with an injected `Error`. `assert.app_manager:` lists what the writer told the
+  application manager (`notifyAppMgr`), which the harness now records for such a case instead of
+  refusing ([docs/INTEGRATION-TESTS.md](docs/INTEGRATION-TESTS.md)).
 - **A strict Kafka `data` read waits for a topic the app creates.** A `project: kafka_record` exact
   read of a topic that does not exist yet (one the app creates on its first record) is re-read until
   the timeout instead of failing at once; a lifecycle case still fails it, as `exact-topic-missing`.

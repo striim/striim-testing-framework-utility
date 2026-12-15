@@ -65,6 +65,25 @@ public final class TargetSpec {
     }
 
     /**
+     * Background failures to inject, each after an event ordinal. YAML author writes
+     * {@code background_failure: [{after: N, via: thread|executor, message: ...}]}. Each entry
+     * fires once, the first time the driver passes its ordinal; a restart that replays past it
+     * does not fire it again. Needs {@link #appManager}.
+     */
+    public java.util.List<BackgroundFailureSpec> backgroundFailures;
+
+    /**
+     * Model the application manager: each {@code notifyAppMgr} report is accepted and recorded in
+     * the run report rather than refused. Set when the case asserts {@code app_manager:}.
+     */
+    public Boolean appManager;
+
+    /** Whether the case models the application manager. */
+    public boolean modelsAppManager() {
+        return Boolean.TRUE.equals(appManager);
+    }
+
+    /**
      * The distribution key the platform would hand {@code init}. Optional; defaults to
      * {@code "inttest"}.
      */

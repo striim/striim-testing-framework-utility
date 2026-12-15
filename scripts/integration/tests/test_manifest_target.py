@@ -74,7 +74,8 @@ def test_target_to_wire_shape(tmp_path):
     # restartAfter is always a LIST on the wire, even for the bare-int spelling: the driver
     # then never has to branch on the two forms.
     assert wire == {"restartAfter": [2], "midRunAfter": None,
-                    "positions": True, "distributionId": "d1"}
+                    "positions": True, "distributionId": "d1",
+                    "backgroundFailures": None, "appManager": False}
 
 
 def test_restart_after_accepts_a_list_of_points(tmp_path):
@@ -1456,3 +1457,105 @@ assert:
   expect_log: 'set-based apply path backed out'
 """)
     assert load_manifest(path).assert_.expect_log == ["set-based apply path backed out"]
+
+
+# --- target.background_failure / assert.app_manager -----------------------------------------
+
+BACKGROUND = TARGET.replace(
+    "  input: input/events.json",
+    "  input: input/events.json\n"
+    "  background_failure:\n"
+    "    - {after: 2}\n"
+    "    - {after: 3, via: executor, message: loader died}") + """  app_manager:
+    - {exception: BackgroundThreadFailure, message: loader died}
+"""
+
+
+def test_background_failure_normalizes_and_models_the_application_manager(tmp_path):
+    path, _ = _write(tmp_path, BACKGROUND)
+    m = load_manifest(path)
+    assert [(s.after, s.via, s.message) for s in m.target.background_failure] == [
+        (2, "thread", None), (3, "executor", "loader died")]
+    assert m.assert_.app_manager == [{"exception": "BackgroundThreadFailure",
+                                      "message": "loader died"}]
+    assert m.target.app_manager is True
+    wire = target_to_wire(m.target)
+    assert wire["backgroundFailures"] == [
+        {"after": 2, "via": "thread", "message": None},
+        {"after": 3, "via": "executor", "message": "loader died"}]
+    assert wire["appManager"] is True
+
+
+def test_app_manager_alone_models_it_and_an_empty_list_asserts_no_report(tmp_path):
+    path, _ = _write(tmp_path, TARGET + "  app_manager: []\n")
+    m = load_manifest(path)
+    assert m.assert_.app_manager == []
+    assert m.target.app_manager is True
+    assert target_to_wire(m.target)["backgroundFailures"] is None
+
+
+def test_background_failure_without_app_manager_is_refused(tmp_path):
+    text = BACKGROUND.replace("  app_manager:\n    - {exception: BackgroundThreadFailure, "
+                              "message: loader died}\n", "")
+    path, _ = _write(tmp_path, text)
+    with pytest.raises(ManifestError, match="needs 'assert.app_manager:'"):
+        load_manifest(path)
+
+
+@pytest.mark.parametrize("entries,match", [
+    ("[{after: 0}]", "at least 1"),
+    ("[{after: true}]", "at least 1"),
+    ("[{after: 2, via: timer}]", "must be one of"),
+    ("[{after: 2, message: ''}]", "non-blank string"),
+    ("[{after: 2, wait: 1}]", "unknown key"),
+    ("[{after: 3}, {after: 2}]", "non-descending"),
+    ("[]", "non-empty list"),
+    ("{after: 2}", "non-empty list"),
+])
+def test_background_failure_rejects(tmp_path, entries, match):
+    text = TARGET.replace("  input: input/events.json",
+                          f"  input: input/events.json\n  background_failure: {entries}")
+    path, _ = _write(tmp_path, text + "  app_manager: []\n")
+    with pytest.raises(ManifestError, match=match):
+        load_manifest(path)
+
+
+@pytest.mark.parametrize("value,match", [
+    ("{exception: X}", "must be a list"),
+    ("[{}]", "must be a mapping"),
+    ("[{exception: X, text: y}]", "unknown key"),
+    ("[{message: ''}]", "non-blank string"),
+    ("[{message: Error}]", "too broad"),
+])
+def test_app_manager_rejects(tmp_path, value, match):
+    path, _ = _write(tmp_path, TARGET + f"  app_manager: {value}\n")
+    with pytest.raises(ManifestError, match=match):
+        load_manifest(path)
+
+
+def test_app_manager_needs_a_target(tmp_path):
+    path, _ = _write(tmp_path, """
+name: op-case
+op:
+  jar: java/OpenProcessors/ExampleTransformOp
+assert:
+  data:
+    - input: input/e.json
+      match: expected/e.json
+  app_manager: []
+""")
+    with pytest.raises(ManifestError, match="needs a 'target:' block"):
+        load_manifest(path)
+
+
+def test_app_manager_is_refused_beside_expect_error(tmp_path):
+    text = BASE + """
+target:
+  input: input/events.json
+assert:
+  expect_error: refused the start
+  app_manager: []
+"""
+    path, _ = _write(tmp_path, text)
+    with pytest.raises(ManifestError, match="cannot be combined"):
+        load_manifest(path)

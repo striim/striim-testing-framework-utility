@@ -14,6 +14,7 @@ a missing file is a runtime concern for the slice that actually opens it.
 """
 from __future__ import annotations
 
+import dataclasses
 import itertools
 import re
 from dataclasses import dataclass, field
@@ -216,6 +217,10 @@ class AssertSpec:
     # What the writer handed to the exception store: a list of lists of input ordinals,
     # one inner list per notification, in order. `[]` asserts NOTHING reached the store.
     exception_store: list | None = None
+    # What the writer told the application manager (`notifyAppMgr`): a list of
+    # {"exception": ..., "message": ...} entries, one per report, in order. `[]` asserts NONE.
+    # Present means the harness models the application manager for this case.
+    app_manager: list | None = None
     jmx: JmxSpec | None = None                        # MBean attributes after the drive
     junit: JunitSpec | None = None                    # the module's JUnit tests, run against the services
 
@@ -310,6 +315,33 @@ class TargetSpec:
     distribution_id: str | None = None
     timezone: str | None = None
     system_properties: tuple[tuple[str, str], ...] = ()   # (name, value), sorted by name
+    background_failure: tuple["BackgroundFailureStep", ...] = ()   # injected, by ordinal
+    #: Model the application manager (accept and record `notifyAppMgr`). Set by `load_manifest`
+    #: from `assert.app_manager:`, not written by the author.
+    app_manager: bool = False
+
+
+#: `target.background_failure[].via` values: the sink's `newThread`, or its `guard` on an executor.
+BACKGROUND_FAILURE_ROUTES = ("thread", "executor")
+
+
+@dataclass(frozen=True)
+class BackgroundFailureStep:
+    """One `target.background_failure:` entry -- fail a background thread of the writer after
+    event `after`, through the writer's own background-failure sink.
+
+    The harness asks the writer for its sink (`backgroundFailureSink()`, as field's
+    `AbstractWriterApp` declares it) and makes a thread with the sink's `newThread` (`via: thread`)
+    or wraps a task with its `guard` and runs it on an executor (`via: executor`). Either ends on
+    an `InjectedBackgroundFailure` (an `Error`) carrying `message`. What the writer then tells the
+    application manager is asserted with `assert.app_manager:`, which this key requires.
+
+    `after` counts events the way `restart_after:` does. Each entry fires once, the first time the
+    driver passes its ordinal; a restart that replays past it does not fire it again.
+    """
+    after: int
+    via: str = "thread"
+    message: str | None = None
 
 
 @dataclass(frozen=True)
@@ -601,7 +633,7 @@ _DATA_ASSERTION_KEYS = {"input", "match", "ignore_fields", "project", "sort_by"}
 _SOURCE_KEYS = {"max_ticks", "expect_events", "seed_when"}
 
 _TARGET_KEYS = {"input", "restart_after", "positions", "distribution_id", "timezone",
-                "mid_run", "system_properties"}
+                "mid_run", "system_properties", "background_failure"}
 
 _SYSTEM_PROPERTY_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]*")
 
@@ -635,7 +667,8 @@ def _normalize_field_paths(item: dict, key: str, idx: int, path) -> tuple:
 
 
 _ASSERT_TIERS = {"smoke", "data", "gcs_objects", "target", "expect_error", "expect_log", "monitor",
-                 "jmx", "acked", "restarts", "replayed", "exception_store", "junit"}
+                 "jmx", "acked", "restarts", "replayed", "exception_store", "app_manager",
+                 "junit"}
 
 
 _TOO_BROAD = {"error", "exception", "failed", "failure"}
@@ -952,6 +985,7 @@ def _normalize_assert(raw, test_dir: Path, path, *, is_source: bool = False,
     restarts = _normalize_target_count(raw, "restarts", is_target, path)
     replayed = _normalize_target_count(raw, "replayed", is_target, path)
     exception_store = _normalize_exception_store(raw, is_target, path)
+    app_manager = _normalize_app_manager(raw, is_target, path)
 
     junit = _normalize_junit(raw.get("junit"), path)
 
@@ -978,7 +1012,8 @@ def _normalize_assert(raw, test_dir: Path, path, *, is_source: bool = False,
 
     if expect_error is not None and (data or acked is not None or monitor
                                      or restarts is not None or replayed is not None
-                                     or exception_store is not None or jmx is not None):
+                                     or exception_store is not None or jmx is not None
+                                     or app_manager is not None):
         # A failed drive produces NO RUN REPORT -- driveTarget throws before writing one -- so
         # `acked`, `monitor`, `restarts` and `replayed` have nothing to read, and `data` is an
         # OpenProcessor's emitted events, which likewise do not exist.
@@ -989,7 +1024,7 @@ def _normalize_assert(raw, test_dir: Path, path, *, is_source: bool = False,
         # Forbidding it made the most important assertion about a failure unwritable.
         raise ManifestError(
             f"{path}: 'assert.expect_error' cannot be combined with "
-            f"'data'/'acked'/'monitor'/'restarts'/'replayed'/'exception_store'/'jmx' -- a failed drive writes no run "
+            f"'data'/'acked'/'monitor'/'restarts'/'replayed'/'exception_store'/'app_manager'/'jmx' -- a failed drive writes no run "
             f"report, so there is nothing for those to read. 'assert.target:' IS allowed, and is "
             f"how a rollback is proved: query the table and the checkpoint row after the failure.")
 
@@ -1010,7 +1045,7 @@ def _normalize_assert(raw, test_dir: Path, path, *, is_source: bool = False,
     return AssertSpec(data=data, smoke=smoke, gcs_objects=gcs_objects, target=target, acked=acked,
                       restarts=restarts, replayed=replayed, expect_error=expect_error,
                       expect_log=expect_log, monitor=monitor, exception_store=exception_store,
-                      jmx=jmx, junit=junit)
+                      app_manager=app_manager, jmx=jmx, junit=junit)
 
 
 _JUNIT_KEYS = {"tests", "min_tests"}
@@ -1133,6 +1168,54 @@ def _normalize_exception_store(raw, is_target: bool, path) -> list | None:
             f"{path}: 'assert.exception_store' must be a list of lists of 1-based input ordinals "
             f"-- one inner list per notification, e.g. [[2, 3], [5]] -- got {value!r}")
     return [list(n) for n in value]
+
+
+_APP_MANAGER_KEYS = {"exception", "message"}
+
+
+def _normalize_app_manager(raw, is_target: bool, path) -> list | None:
+    """`assert.app_manager:` -- what the writer told the application manager, one entry per report.
+
+    Each entry names the reported exception's class (`exception`: the simple or the full name)
+    and/or a substring of its message (`message`). The list must match the reports exactly, in
+    order; `[]` asserts the writer reported nothing. Declaring the key is what makes the harness
+    model the application manager: without it, the stand-in refuses every report.
+    """
+    value = raw.get("app_manager")
+    if value is None:
+        return None
+    if not is_target:
+        raise ManifestError(
+            f"{path}: 'assert.app_manager' needs a 'target:' block -- the harness models the "
+            f"application manager for a writer only")
+    if not isinstance(value, list):
+        raise ManifestError(
+            f"{path}: 'assert.app_manager' must be a list of {{exception, message}} entries, one "
+            f"per report ([] asserts none), got {value!r}")
+    out = []
+    for i, entry in enumerate(value):
+        if not isinstance(entry, dict) or not entry:
+            raise ManifestError(
+                f"{path}: 'assert.app_manager[{i}]' must be a mapping with 'exception' and/or "
+                f"'message', got {entry!r}")
+        unknown = sorted(set(entry) - _APP_MANAGER_KEYS)
+        if unknown:
+            raise ManifestError(
+                f"{path}: unknown key(s) {unknown} in 'assert.app_manager[{i}]'; allowed: "
+                f"{sorted(_APP_MANAGER_KEYS)}")
+        for key in sorted(entry):
+            text = entry[key]
+            if not isinstance(text, str) or not text.strip():
+                raise ManifestError(
+                    f"{path}: 'assert.app_manager[{i}].{key}' must be a non-blank string, got "
+                    f"{text!r}")
+        message = entry.get("message")
+        if message is not None and message.strip().lower() in _TOO_BROAD:
+            raise ManifestError(
+                f"{path}: 'assert.app_manager[{i}].message' is too broad: {message!r} matches "
+                f"almost any report. Quote enough of the message to name the failure.")
+        out.append({k: entry[k] for k in sorted(entry)})
+    return out
 
 
 def _normalize_target_count(raw, key: str, is_target: bool, path) -> int | None:
@@ -1857,8 +1940,10 @@ def _normalize_target(raw, test_dir: Path, path) -> TargetSpec | None:
                 f"would turn this into a second UTC case that passes and proves nothing.")
 
     system_properties = _normalize_system_properties(raw.get("system_properties"), path)
+    background_failure = _normalize_background_failure(raw.get("background_failure"), path)
 
     return TargetSpec(
+        background_failure=background_failure,
         timezone=timezone,
         system_properties=system_properties,
         input=input_file,
@@ -1900,6 +1985,50 @@ def _normalize_system_properties(raw, path) -> tuple:
                 f"boolean, got {value!r}")
         out.append((name, value))
     return tuple(sorted(out))
+
+
+def _normalize_background_failure(raw, path) -> tuple:
+    """`target.background_failure:` -> a tuple of BackgroundFailureStep, non-descending by
+    `after`. Whether `after` is within the input is checked by the driver, which reads it."""
+    if raw is None:
+        return ()
+    if not isinstance(raw, list) or not raw:
+        raise ManifestError(
+            f"{path}: 'target.background_failure' must be a non-empty list of "
+            f"{{after, via, message}} entries, got {raw!r}")
+    steps: list[BackgroundFailureStep] = []
+    for entry in raw:
+        if not isinstance(entry, dict):
+            raise ManifestError(
+                f"{path}: each 'target.background_failure' entry must be a mapping with 'after', "
+                f"got {entry!r}")
+        unknown = set(entry) - {"after", "via", "message"}
+        if unknown:
+            raise ManifestError(
+                f"{path}: unknown key(s) {sorted(unknown)} in a 'target.background_failure' "
+                f"entry; allowed: after, via, message")
+        after = entry.get("after")
+        if isinstance(after, bool) or not isinstance(after, int) or after < 1:
+            raise ManifestError(
+                f"{path}: 'target.background_failure[].after' must be an event ordinal of at "
+                f"least 1, got {after!r}. It counts events the way 'restart_after' does.")
+        via = entry.get("via", "thread")
+        if via not in BACKGROUND_FAILURE_ROUTES:
+            raise ManifestError(
+                f"{path}: 'target.background_failure[].via' must be one of "
+                f"{list(BACKGROUND_FAILURE_ROUTES)}, got {via!r}")
+        message = entry.get("message")
+        if message is not None and (not isinstance(message, str) or not message.strip()):
+            raise ManifestError(
+                f"{path}: 'target.background_failure[].message' must be a non-blank string, got "
+                f"{message!r}")
+        steps.append(BackgroundFailureStep(after=after, via=via, message=message))
+    ordinals = [step.after for step in steps]
+    if ordinals != sorted(ordinals):
+        raise ManifestError(
+            f"{path}: 'target.background_failure' must be non-descending by 'after', got "
+            f"{ordinals}. The driver feeds events in order and injects as it passes each point.")
+    return tuple(steps)
 
 
 def _normalize_mid_run(raw, test_dir: Path, path: Path) -> tuple:
@@ -1974,6 +2103,10 @@ def target_to_wire(spec: TargetSpec | None) -> dict | None:
         "midRunAfter": [step.after for step in spec.mid_run] or None,
         "positions": spec.positions,
         "distributionId": spec.distribution_id,
+        "backgroundFailures": [
+            {"after": step.after, "via": step.via, "message": step.message}
+            for step in spec.background_failure] or None,
+        "appManager": spec.app_manager,
     }
 
 
@@ -2078,6 +2211,15 @@ def load_manifest(path) -> TestManifest:
     requires = _normalize_requires(raw.get("requires"), path)
     assert_ = _normalize_assert(raw.get("assert"), test_dir, path, is_source=source is not None,
                                 is_target=target is not None)
+    # `background_failure` fails a thread; only `app_manager` says whether the writer reported it.
+    # Declaring the assertion is what makes the harness model the application manager.
+    if target is not None and target.background_failure and assert_.app_manager is None:
+        raise ManifestError(
+            f"{path}: 'target.background_failure' needs 'assert.app_manager:' -- it is what "
+            f"reads the report the injected failure should produce. Without it the stand-in "
+            f"refuses the report and the case would not show whether one was made.")
+    if target is not None and assert_.app_manager is not None:
+        target = dataclasses.replace(target, app_manager=True)
     if assert_.jmx is not None and udf is not None:
         raise ManifestError(
             f"{path}: 'assert.jmx' is supported for 'op:' cases only -- a UDF has no MBean")

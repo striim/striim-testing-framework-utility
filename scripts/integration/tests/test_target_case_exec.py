@@ -279,6 +279,27 @@ def test_the_exception_store_decides(pytester, monkeypatch, tmp_path, store, pas
         assert "assert.exception_store expected the writer to hand [[2, 3], [5]]" in message
 
 
+@pytest.mark.parametrize("reports,passes,named", [
+    ([{"exception": "com.x.BackgroundThreadFailure", "message": "ended: loader died"}], True, None),
+    ([{"exception": "com.x.Other", "message": "ended: loader died"}], False,
+     "report 1: exception 'com.x.Other', expected 'BackgroundThreadFailure'"),
+    ([{"exception": "com.x.BackgroundThreadFailure", "message": "ended"}], False,
+     "does not contain 'loader died'"),
+    ([], False, "expected 1 report(s), the writer made 0"),
+])
+def test_the_app_manager_reports_decide(pytester, monkeypatch, tmp_path, reports, passes, named):
+    _, outcome, message, events = run_case(
+        pytester, monkeypatch, tmp_path,
+        case("  acked: 1\n  app_manager:\n    - {exception: BackgroundThreadFailure, "
+             "message: loader died}",
+             target="target: {input: in.json, background_failure: [{after: 1}]}"),
+        {"report": {**REPORT, "appManager": reports, "backgroundFailuresInjected": 1}})
+    assert (outcome == "passed") is passes, message
+    if named:
+        assert "assert.app_manager differs" in message and named in message
+    assert drives(events)[0]["target"] is True
+
+
 # --- assert.monitor -------------------------------------------------------------------------
 
 
