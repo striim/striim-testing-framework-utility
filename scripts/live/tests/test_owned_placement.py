@@ -89,7 +89,7 @@ class LateClient(Client):
 def clock(monkeypatch):
     t = SimpleNamespace(now=0.0, slept=[])
     def sleep(s): t.slept.append(s); t.now += s
-    monkeypatch.setattr(ownership._await_members, "__kwdefaults__", {"now": lambda: t.now, "sleep": sleep})
+    monkeypatch.setattr(ownership._await_members, "__kwdefaults__", {"on_listed": None, "now": lambda: t.now, "sleep": sleep})
     return t
 
 
@@ -120,12 +120,50 @@ def test_an_unnamed_member_is_refused_without_waiting(tmp_path, clock, listed):
     assert clock.slept == []
 
 
-def test_a_group_that_vanishes_is_refused_without_waiting(tmp_path, clock):
-    l = ledger(tmp_path); c = Client(); name = l.ident.tid + "workers"
+def scripted(c, name, *reads):
+    """Catalog reads after the collision check: each a set of servers, or None for no such group."""
+    left = [None, *reads]
+    def read(timeout=None):
+        members = left.pop(0) if len(left) > 1 else left[0]
+        c.groups = {} if members is None else {name: set(members)}
+        return Client.list_deployment_groups(c, timeout)
+    c.list_deployment_groups = read
     c.deploy_tql = lambda text: None
+
+
+@pytest.mark.parametrize("reads", [(None, {"server_secondary"}), (None, set(), {"server_secondary"})])
+def test_a_group_listed_late_is_confirmed(tmp_path, clock, reads):
+    l = ledger(tmp_path); c = Client(); name = l.ident.tid + "workers"
+    scripted(c, name, *reads)
+    l.acquire_deployment_group(c, name, ["server_secondary"])
+    assert l.entries[0]["state"] == "confirmed"
+
+
+def test_a_group_never_listed_fails_at_the_deadline(tmp_path, clock):
+    l = ledger(tmp_path); c = Client(); name = l.ident.tid + "workers"
+    scripted(c, name, None)
     with pytest.raises(ownership.OwnershipError, match="no such group"):
         l.acquire_deployment_group(c, name, ["server_secondary"])
-    assert clock.slept == [] and l.entries[0]["state"] == "intended"
+    assert clock.now == ownership.GROUP_MEMBERS_TIMEOUT and l.entries[0]["state"] == "intended"
+
+
+@pytest.mark.parametrize("reads", [(set(), None), (None, set(), None)])
+def test_a_group_that_vanishes_is_refused(tmp_path, clock, reads):
+    l = ledger(tmp_path); c = Client(); name = l.ident.tid + "workers"
+    scripted(c, name, *reads)
+    with pytest.raises(ownership.OwnershipError, match="no such group"):
+        l.acquire_deployment_group(c, name, ["server_secondary"])
+    assert clock.now < 1 and l.entries[0]["state"] == "confirmed"
+
+
+def test_expansion_never_listed_fails_and_keeps_the_recorded_servers(tmp_path, clock):
+    l = ledger(tmp_path); c = LateClient(1); name = l.ident.tid + "workers"
+    l.acquire_deployment_group(c, name, ["server_secondary"])
+    c.late = 10**9; clock.now = 0.0
+    with pytest.raises(ownership.OwnershipError, match="survivor is not eligible"):
+        l.expand_deployment_group(c, name, ["server_primary"])
+    assert clock.now == ownership.GROUP_MEMBERS_TIMEOUT
+    assert l.entries[0]["servers"] == ["server_secondary"] and l.entries[0]["state"] == "confirmed"
 
 
 def test_unowned_expansion_and_changed_endpoint_are_refused(tmp_path):

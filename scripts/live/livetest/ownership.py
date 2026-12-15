@@ -304,16 +304,22 @@ GROUP_MEMBERS_TIMEOUT = 30.0
 GROUP_MEMBERS_POLL = 0.25
 
 
-def _await_members(client, name, expected, problem, *, now=time.monotonic, sleep=time.sleep) -> None:
-    """Wait until group ``name`` lists exactly ``expected``. Striim answers CREATE DG and ALTER DG
-    before ``actualServers`` holds the servers they named. Only members still missing are waited
-    for: a server nobody named, or a group that is gone, is refused at once."""
+def _await_members(client, name, expected, problem, *, on_listed=None, now=time.monotonic, sleep=time.sleep) -> None:
+    """Wait until group ``name`` lists exactly ``expected``. Striim can answer CREATE DG and ALTER DG
+    before the catalog shows their result. Only servers still missing are waited for: a server
+    outside ``expected`` is refused at once, and so is an absent group, unless ``on_listed`` is given
+    (a group just created, which may be listed late). ``on_listed`` is called at the first read that
+    lists the group; absent after that is refused."""
     deadline = now() + GROUP_MEMBERS_TIMEOUT
     while True:
         seen = deployment_groups(client).get(name)
+        if seen is not None and on_listed is not None:
+            on_listed()
+            on_listed = None
         if seen == expected:
             return
-        if seen is None or not seen < expected or now() >= deadline:
+        late = on_listed is not None if seen is None else seen < expected
+        if not late or now() >= deadline:
             raise OwnershipError(f"deployment-group-membership: {problem}: {name} lists "
                                  f"{'no such group' if seen is None else sorted(seen)}, expected {sorted(expected)}")
         sleep(GROUP_MEMBERS_POLL)
@@ -694,7 +700,9 @@ class Ledger:
                 if name in groups:
                     self._set(entry, "confirmed")
         if groups.get(name) != set(servers):
-            _await_members(client, name, set(servers), "initial members differ")
+            # The CREATE succeeded, so the group is this attempt's as soon as a read lists it.
+            _await_members(client, name, set(servers), "initial members differ",
+                           on_listed=None if name in groups else lambda: self._set(entry, "confirmed"))
         return entry
 
     def expand_deployment_group(self, client, name, servers):
