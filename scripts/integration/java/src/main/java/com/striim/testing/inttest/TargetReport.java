@@ -71,6 +71,29 @@ public final class TargetReport {
      */
     public List<ExceptionStoreEntry> exceptionStore = new ArrayList<>();
 
+    /**
+     * What the writer told the application manager ({@code FlowComponent.notifyAppMgr}), in order,
+     * across every restart. Filled only when the case models the application manager
+     * ({@code assert.app_manager:}); otherwise the stand-in refuses each report and this stays
+     * empty.
+     */
+    public List<AppManagerReport> appManager = new ArrayList<>();
+
+    /** How many {@code target.background_failure:} entries were injected. */
+    public int backgroundFailuresInjected;
+
+    /** One {@code notifyAppMgr} report, as the report carries it. */
+    public static final class AppManagerReport {
+        /** The reported exception's class name. */
+        public String exception;
+        /** Its message: the platform's exception event keeps the class name and the message. */
+        public String message;
+        /** {@code String.valueOf} its cause, or null. */
+        public String cause;
+        /** The thread that made the report. */
+        public String thread;
+    }
+
     /** One exception-store notification, as the report carries it. */
     public static final class ExceptionStoreEntry {
         public String reason;

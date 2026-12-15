@@ -2677,6 +2677,35 @@ class IntYamlItem(pytest.Item):
                     f"  A skipped row that never reaches the store is unrecoverable; a clean row "
                     f"that does is reported as a failure it did not have.")
 
+        if m.assert_.app_manager is not None:
+            self._assert_app_manager(m, at, report)
+
+
+    @staticmethod
+    def _assert_app_manager(m, at, report) -> None:
+        """`assert.app_manager:` against the run report's `appManager` (what the writer told the
+        application manager), entry by entry and in order: `exception` equals the reported class's
+        full or simple name, `message` is a substring of its message."""
+        expected = m.assert_.app_manager
+        got = report.get("appManager") or []
+        problems = []
+        if len(got) != len(expected):
+            problems.append(f"expected {len(expected)} report(s), the writer made {len(got)}")
+        for i, (want, made) in enumerate(zip(expected, got)):
+            name = made.get("exception") or ""
+            if "exception" in want and want["exception"] not in (name, name.rsplit(".", 1)[-1]):
+                problems.append(f"report {i + 1}: exception {name!r}, expected {want['exception']!r}")
+            if "message" in want and want["message"] not in (made.get("message") or ""):
+                problems.append(f"report {i + 1}: message {made.get('message')!r} does not contain "
+                                f"{want['message']!r}")
+        if problems:
+            pytest.fail(
+                f"{m.name}{at}: assert.app_manager differs from what the writer told the "
+                f"application manager:\n  " + "\n  ".join(problems)
+                + f"\n  reports: {json.dumps(got)}\n"
+                f"  injected background failures: {report.get('backgroundFailuresInjected')}\n"
+                f"  A background thread that ends without a report leaves the application RUNNING "
+                f"over a component that has stopped part of its work.")
 
     def _mid_run_callback(self, m, tok, variant=None):
         """The `mid_run:` SQL runner, or None when the case declares none.

@@ -147,7 +147,7 @@ def test_fold_names_is_in_the_diff_reference():
 def test_integration_assert_tiers_have_their_own_sections():
     from inttest import manifest as im
     guide = _doc("docs/INTEGRATION-TESTS.md")
-    for tier in ("expect_log", "monitor", "exception_store"):
+    for tier in ("expect_log", "monitor", "exception_store", "app_manager"):
         assert tier in im._ASSERT_TIERS
         assert re.search(rf"^### `assert\.{tier}:`", guide, re.M), tier
     log = " ".join(_section(guide, "### `assert.expect_log:`").split())
