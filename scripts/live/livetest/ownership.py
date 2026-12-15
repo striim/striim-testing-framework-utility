@@ -58,6 +58,7 @@ import posixpath
 import re
 import socket
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
@@ -296,6 +297,26 @@ def deployment_groups(client):
             raise OwnershipError("deployment-group-catalog-unparseable: missing server name")
         groups[group["name"]] = {s["name"] for s in servers}
     return groups
+
+
+# How long a group may take to list the members its CREATE or ALTER named.
+GROUP_MEMBERS_TIMEOUT = 30.0
+GROUP_MEMBERS_POLL = 0.25
+
+
+def _await_members(client, name, expected, problem, *, now=time.monotonic, sleep=time.sleep) -> None:
+    """Wait until group ``name`` lists exactly ``expected``. Striim answers CREATE DG and ALTER DG
+    before ``actualServers`` holds the servers they named. Only members still missing are waited
+    for: a server nobody named, or a group that is gone, is refused at once."""
+    deadline = now() + GROUP_MEMBERS_TIMEOUT
+    while True:
+        seen = deployment_groups(client).get(name)
+        if seen == expected:
+            return
+        if seen is None or not seen < expected or now() >= deadline:
+            raise OwnershipError(f"deployment-group-membership: {problem}: {name} lists "
+                                 f"{'no such group' if seen is None else sorted(seen)}, expected {sorted(expected)}")
+        sleep(GROUP_MEMBERS_POLL)
 
 
 def namespace_present(client, ns: str):
@@ -673,7 +694,7 @@ class Ledger:
                 if name in groups:
                     self._set(entry, "confirmed")
         if groups.get(name) != set(servers):
-            raise OwnershipError("deployment-group-membership: initial members differ")
+            _await_members(client, name, set(servers), "initial members differ")
         return entry
 
     def expand_deployment_group(self, client, name, servers):
@@ -690,8 +711,7 @@ class Ledger:
             members = ",".join('"' + n + '"' for n in servers)
             client.deploy_tql(f"USE Global; ALTER DG {name} ADD ({members});")
         expected = before | set(servers)
-        if deployment_groups(client).get(name) != expected:
-            raise OwnershipError("deployment-group-membership: survivor is not eligible")
+        _await_members(client, name, expected, "survivor is not eligible")
         entry["servers"] = sorted(expected)
         self.persist()
 

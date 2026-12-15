@@ -376,6 +376,11 @@ the last release; the release makes it that version's entry.
 
 **Checks and fixes**
 
+- **A `deployment_groups:` case no longer fails when Striim lists a new group's servers late.**
+  Striim can answer `CREATE DG` before the group lists the server it named, and the case failed
+  with `deployment-group-membership: initial members differ`. The framework now waits up to 30 s
+  for the named servers, after the create and after `add_after_deploy`. A server that was not
+  named still fails at once.
 - The integration tier's platform stand-ins gain what a writer's restart filter calls:
   `MutableStemma.DropDuplicatesStemmaProcessor.process` (the platform's duplicate test for a root
   stemma), `Stemma.getParents` (none), `MultiMutableStemma.removeMutableStemma`, and
