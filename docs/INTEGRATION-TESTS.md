@@ -144,7 +144,8 @@ name no services root defines is refused at load; a service's `depends_on` is ad
 (a filename, or a `{file, db}` list — `db` defaults to `postgres-source`; other routes are
 `oracle-source`/`spanner-google`/`spanner-postgres`, …), `types:` (source schemas by `TableName`, for
 `TypeResolver`-consuming ops — see below), `source:` (drive the op as a reader — see below),
-`target:` (drive it as a Striim Target — see below),
+`target:` (drive it as a Striim Target — see below), `app:` (drive an Open Processor's App rather
+than its core — see below),
 `timeout:` (seconds, default 120), `disabled:` (truthy => skip, use a
 string reason). `assert.smoke: true` substitutes for `assert.data` when the case only proves the
 operator constructs and runs. `matrix:` and `variants:` are described below.
@@ -509,6 +510,62 @@ that drains is caught by the existing emission-count stability check, naming the
 ran dry. `expect_events` is rejected in a perf case for the same reason: every replay must be
 exactly `max_ticks` ticks.
 
+## Driving an Open Processor's App (`app:`)
+
+An `op:` case with `assert.data` drives the operator's core (`Processor`). What the App does
+around the core is not reached that way: field's `AbstractConvertingOpenProcessorApp` reads
+`EnableMetrics`, counts what passes, and logs the MON line from its own schedule thread. The
+platform never polls an Open Processor, so that line is the only monitor output an OP has, and
+only a started App makes it. `app:` drives the App the jar's manifest names
+(`Striim-Service-Implementation`) as the platform's `OpenProcessor` does.
+
+<!-- snippet: shape integration-tier test.yaml keys -->
+```yaml
+name: referenceop-enable-metrics-line
+op:
+  jar: java/OpenProcessors/ReferenceOp
+types:
+  SRC.T: [ID, NAME]
+properties:
+  EnableMetrics: 'true'
+app:
+  input: input/events.json            # optional: fed as one batch
+  await_log: 'MON inttest.app.source' # optional: hold the started App until it prints this
+  await_seconds: 30                   # optional, default 30; below the case's timeout
+assert:
+  sent: 2                             # how many events the App sent
+  expect_log: ['eventsIn=2']
+```
+
+- **The sequence, as `OpenProcessor.start` and `receive` make it (5.4.0.6G, cfr):** the
+  no-argument constructor, `setOpenProcessor`, `init` with the case's `properties:`
+  (`password_properties:` wrapped; no reserved keys: the App adds those), `start()`; the input as
+  one batch (`setEvent`, `run()`); then, with `await_log`, the App is held until its standard
+  output or error carries the text; then `close()`. RECOVERY is off.
+- **The component** is named `inttest.source` and sits in the harness application `inttest.app`,
+  so the App's logger tag is `inttest.source` and field's MON line reads
+  `MON inttest.app.source: ...`. It refuses `notifyAppMgr`, as a writer's does without
+  `assert.app_manager:`.
+- **`await_log` is how a case waits for the App's own clock.** The `EnableMetrics` schedule ticks
+  first 15 s after the start, so a MON-line case takes about 15 s. The wait ends as soon as the
+  text appears; a miss fails the drive with `did not log '<text>' within N s`. The App's logger
+  must write to the console (`LogSink` blank or `stream`, the default): the wait and
+  `expect_log` read the driver's stdout and stderr.
+- **Assertions:** `sent:` (the events the App sent), `expect_log:`, `expect_error:` (a refused
+  start). `data:` and `jmx:` drive the core and are refused here; so are `source:`, `target:` and
+  `udf:` beside `app:`. A perf case refuses `app:`.
+- **What it does not model:** windows and enrichment (`getRemoved`, `lookup`, `lookupKey`),
+  RECOVERY positions on `send(Object)`, more than one batch, and what the platform does with what
+  the App sends. The platform classes the module itself uses must be on the harness's classpath
+  as for any case: the App's `buildProcessor` builds the production core, not the one
+  `IntegrationSeams` would build.
+- **Why not a reader:** a reader's MON line is made in its `publishMonitorEvents`, which the
+  platform's monitor poll calls. Starting a field reader the same way reaches platform classes
+  this tier does not ship in every reader's own `init` (2026-12-15: `BaseServer` for
+  PrePostProcess and MSJetTruncationHelper, `WAction` for ExceptionStoreReader, the compiler's
+  `Stmt` through `MdrTypeResolver` for GongReader, SpannerCdcReader and ZendeskSupportReader,
+  `MonitorCommandFormatter` for StriimWatcher), so no reader could be driven.
+
 ## Driving a Target (`target:`)
 
 An in-stream op is *fed* and emits events; a reader is *ticked* and emits events. **A target is fed
@@ -548,6 +605,7 @@ target:
     vbw.test.failCopies: 2
   background_failure:                 # optional: fail a background thread after event `after`
     - {after: 4, via: thread, message: loader died}   # needs assert.app_manager
+  failed_stop_after: 2                # optional: a STOP fails elsewhere, then RESUME (R17 path B)
 assert:
   target:                             # the database the writer wrote
     - query: >
@@ -558,6 +616,7 @@ assert:
   acked: 5                            # optional: how many events it acknowledged
   restarts: 1                         # optional: how many times the writer was restarted
   replayed: 3                         # optional: how many events were fed a second time
+  restarts_in_place: 1                # optional: needs failed_stop_after
 ```
 
 - **`target.input`, not `assert.data[].input`.** A target emits nothing, so there is no
@@ -666,6 +725,8 @@ assert:
   as `restart_after:` counts), through the writer's own background-failure sink, and needs
   `assert.app_manager:` to read what the writer then reported. See
   [`assert.app_manager:`](#assertapp_manager--what-a-target-told-the-application-manager).
+- **`failed_stop_after:` is a STOP that failed in another component, then RESUME**, with the writer
+  left running. See [`target.failed_stop_after:`](#targetfailed_stop_after--a-failed-stop-then-resume).
 - **`assert.restarts:`/`assert.replayed:` are what make a recovery case about recovery.** A
   `restart_after:` case writes the same rows and acks the same count as one with no restart, so
   those two numbers are the only thing that says the restart happened. They do **not** satisfy the
@@ -759,13 +820,14 @@ assert:
 ```
 
 - **Every entry must appear** in what the driver JVM printed (its stdout and stderr) on an
-  `assert.data` or `target:` drive. A miss fails the case and quotes the last 1500 characters of
+  `assert.data`, `target:` or `app:` drive. A miss fails the case and quotes the last 1500 characters of
   that output.
 - **Refused at load:** an empty list, an entry that is not a non-blank string, and an entry too broad
   to name a behaviour, since it matches almost any run (`warn`, `warning`, `error`, `info`, `log`,
   `the`, in any case).
 - **It cannot be the only assertion.** It proves what the operator said, not what it did; pair it
-  with `target:` or `acked:` so the warning is asserted on a run that is also shown to work.
+  with `target:` or `acked:` (an `app:` case: `sent:`) so the warning is asserted on a run that is
+  also shown to work.
 - **Beside `expect_error:` it is ignored**, with a warning at load: the failure path does not read
   the log.
 
@@ -852,8 +914,55 @@ assert:
   harness gives only such a writer a flow component to report through), and a writer with no
   `backgroundFailureSink()`. A perf case refuses `background_failure:`.
 - **What it does not cover:** a thread the writer makes without its sink (the harness cannot reach
-  it), an Open Processor's background thread (its report is made by the processor's App, which this
-  tier does not drive), and the platform's handling of the report (the live tier).
+  it), an Open Processor's background thread (its report is made by the processor's App, which a
+  `target:` case does not drive), and the platform's handling of the report (the live tier).
+
+### `target.failed_stop_after:` — a failed STOP, then RESUME
+
+A STOP that fails in another component (its `stop()` throws; `Flow.stopImpl` has no handler)
+reaches CRASH with the Target still running: never closed. RESUME runs the start again, but
+`Target.start()` returns at once because the Target is running, so the writer is not re-inited
+while the sources replay from the checkpoint into it (field's R17 path B). Only the writer can
+tell that replay from new data.
+
+<!-- snippet: shape integration-tier test.yaml keys -->
+```yaml
+target:
+  input: input/customers.json
+  failed_stop_after: 3                # an ordinal, or an ascending list of them
+assert:
+  target:
+    - query: SELECT CUSTOMER_ID FROM ${POSTGRES_TARGET_SCHEMA}.${TID}customers ORDER BY CUSTOMER_ID
+      match: expected/customers.json  # each row once
+  restarts_in_place: 1
+  expect_log: ['restarting in place, from the target']
+```
+
+- **What the harness does after event `N`**, modelled on 5.4.0.6G (cfr): it sets the application
+  flow's stop flag and leaves it set (`FlowComponent.stop()` sets it around `stopImpl()` and a
+  throwing `stopImpl()` skips the clear; nothing in the start clears it), and moves the flow's
+  start count (`NodeManager.epochNumber`), as RESUME's start does. The writer is not closed, not
+  re-inited and keeps its flow component. The source then replays from the writer's durable
+  position (`getEndpointCheckpoint()`): from the first event AT that position on its path, since
+  the Target's own duplicate filter is not rebuilt (its start returned at once). Events are fed
+  into the same instance, and the drive goes on to the end and the closing flush.
+- **The stop flag is the flow's.** As on the platform, the writer's component reads the flow's
+  flag (`isStopping()`) and `setIsStopping(false)` clears both its own and the flow's.
+- **`assert.restarts_in_place:` counts the writer's clears of that flag** (the run report's
+  `restartsInPlace`): the last step of field's restart in place (`WriterLifecycle.restartInPlace`,
+  `PlatformStopping.clear`). The harness cannot see the writer's own `close()` and `init`, so pair
+  the count with the writer's log line (`expect_log`) and with the rows (`assert.target:`). The
+  report also carries `failedStops` and `stopFlagSetAtEnd` (true when nothing cleared the flag).
+  The replayed events count in `assert.replayed:`; `assert.restarts:` stays 0.
+- **Each point fires once**; a later `restart_after:` (a normal STOP and START) gives the writer a
+  new flow component with a clear flag.
+- **Refused:** an ordinal below 1 or beyond the input, a repeated or descending list, the same
+  ordinal as `restart_after:`, `positions: false` (a writer tells a replay by its position), a
+  writer without the `Acknowledgeable` marker (no flow component, so no flag or start count), and
+  `assert.restarts_in_place:` without `failed_stop_after:`. A perf case refuses the key.
+- **What it does not model:** the platform `Target.receive`'s own handling while the flag is set
+  (it ignores the adapter's exceptions while stopping), the quiesce-phase paths to CRASH, and any
+  flush tick between the failed STOP and RESUME.
 
 ### `assert.junit:` — the module's JUnit tests, against the case's services
 

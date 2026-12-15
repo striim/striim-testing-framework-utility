@@ -258,6 +258,20 @@ the last release; the release makes it that version's entry.
 
 **New**
 
+- **An integration `target:` case can fail a STOP and RESUME with the writer left running.**
+  `target.failed_stop_after: N` (or a list) sets the application flow's stop flag and leaves it
+  set, moves the flow's start count, and replays from the writer's durable position into the same
+  writer instance, as a STOP that fails in another component and the RESUME after it do on
+  5.4.0.6G (field's R17 path B). `assert.restarts_in_place:` counts the writer's clears of that
+  flag (run report `restartsInPlace`, with `failedStops` and `stopFlagSetAtEnd`). The harness's
+  `FlowComponent` stand-in now reads and clears the flow's flag as the platform class does
+  ([docs/INTEGRATION-TESTS.md](docs/INTEGRATION-TESTS.md)).
+- **An integration case can drive an Open Processor's App.** `app: {input, await_log,
+  await_seconds}` starts the App the jar's manifest names as the platform's `OpenProcessor` does
+  (`setOpenProcessor`, `init`, `start`), feeds the input as one batch, holds it until its output
+  carries `await_log`, and closes it. `assert.sent:` counts what it sent; with `expect_log:` this
+  asserts an OP's `EnableMetrics` MON line, which only the App logs
+  ([docs/INTEGRATION-TESTS.md](docs/INTEGRATION-TESTS.md)).
 - **An integration `target:` case can fail a background thread of the writer and assert the
   report.** `target.background_failure: [{after, via, message}]` ends a thread made through the
   writer's own background-failure sink (`backgroundFailureSink()`, as field's `AbstractWriterApp`

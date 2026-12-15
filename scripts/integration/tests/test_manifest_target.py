@@ -75,7 +75,8 @@ def test_target_to_wire_shape(tmp_path):
     # then never has to branch on the two forms.
     assert wire == {"restartAfter": [2], "midRunAfter": None,
                     "positions": True, "distributionId": "d1",
-                    "backgroundFailures": None, "appManager": False}
+                    "backgroundFailures": None, "appManager": False,
+                    "failedStopAfter": None}
 
 
 def test_restart_after_accepts_a_list_of_points(tmp_path):
@@ -1557,5 +1558,64 @@ assert:
   app_manager: []
 """
     path, _ = _write(tmp_path, text)
+    with pytest.raises(ManifestError, match="cannot be combined"):
+        load_manifest(path)
+
+
+# --- target.failed_stop_after / assert.restarts_in_place ------------------------------------
+
+FAILED_STOP = TARGET.replace(
+    "  input: input/events.json",
+    "  input: input/events.json\n  failed_stop_after: 3") + "  restarts_in_place: 1\n"
+
+
+def test_failed_stop_after_normalizes_and_reaches_the_wire(tmp_path):
+    path, _ = _write(tmp_path, FAILED_STOP)
+    m = load_manifest(path)
+    assert m.target.failed_stop_after == (3,)
+    assert m.assert_.restarts_in_place == 1
+    assert target_to_wire(m.target)["failedStopAfter"] == [3]
+
+
+def test_failed_stop_after_takes_a_list_beside_restart_after(tmp_path):
+    path, _ = _write(tmp_path, TARGET.replace(
+        "  input: input/events.json",
+        "  input: input/events.json\n  failed_stop_after: [2, 5]\n  restart_after: 4"))
+    m = load_manifest(path)
+    assert m.target.failed_stop_after == (2, 5)
+    assert m.assert_.restarts_in_place is None
+
+
+@pytest.mark.parametrize("extra,match", [
+    ("failed_stop_after: 0", "at least 1"),
+    ("failed_stop_after: true", "at least 1"),
+    ("failed_stop_after: []", "empty list"),
+    ("failed_stop_after: [3, 2]", "ascending without repeats"),
+    ("failed_stop_after: [2, 2]", "ascending without repeats"),
+    ("failed_stop_after: 2\n  positions: false", "needs 'positions: true'"),
+    ("failed_stop_after: 2\n  restart_after: 2", "cannot happen at one point"),
+])
+def test_failed_stop_after_rejects(tmp_path, extra, match):
+    path, _ = _write(tmp_path, TARGET.replace(
+        "  input: input/events.json", f"  input: input/events.json\n  {extra}"))
+    with pytest.raises(ManifestError, match=match):
+        load_manifest(path)
+
+
+def test_restarts_in_place_needs_a_failed_stop(tmp_path):
+    path, _ = _write(tmp_path, TARGET + "  restarts_in_place: 0\n")
+    with pytest.raises(ManifestError, match="needs 'target.failed_stop_after'"):
+        load_manifest(path)
+
+
+def test_restarts_in_place_is_refused_beside_expect_error(tmp_path):
+    path, _ = _write(tmp_path, BASE + """
+target:
+  input: input/events.json
+  failed_stop_after: 1
+assert:
+  expect_error: refused the start
+  restarts_in_place: 0
+""")
     with pytest.raises(ManifestError, match="cannot be combined"):
         load_manifest(path)

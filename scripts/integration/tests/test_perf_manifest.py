@@ -1110,6 +1110,7 @@ def test_no_matrix_yields_one_run(tmp_path):
 @pytest.mark.parametrize("target_extra, fragment", [
     ("  restart_after: 5\n", "'restart_after'"),
     ("  mid_run:\n    - {after: 1, db: postgres-target, sql: 'SELECT 1'}\n", "'mid_run'"),
+    ("  failed_stop_after: 2\n", "'failed_stop_after'"),
 ])
 def test_perf_target_refuses_keys_perf_cannot_honour(tmp_path, target_extra, fragment):
     manifest_path, _ = _write(
@@ -1119,6 +1120,12 @@ def test_perf_target_refuses_keys_perf_cannot_honour(tmp_path, target_extra, fra
         load_perf_manifest(manifest_path)
     assert fragment in str(e.value)
     assert "perf mode does not support" in str(e.value)
+
+
+def test_perf_refuses_an_app_block(tmp_path):
+    manifest_path, _ = _write(tmp_path, _REQUIRED_PREFIX + "app: {}\n" + _PERF_BLOCK)
+    with pytest.raises(PerfManifestError, match="does not drive an Open Processor's App"):
+        load_perf_manifest(manifest_path)
 
 
 def test_perf_target_refuses_system_properties_and_points_to_jvm_args(tmp_path):

@@ -79,6 +79,19 @@ public final class TargetReport {
      */
     public List<AppManagerReport> appManager = new ArrayList<>();
 
+    /** How many {@code target.failed_stop_after:} points fired (a failed STOP, then RESUME). */
+    public int failedStops;
+
+    /**
+     * How many times the writer cleared the flow's stop flag a failed STOP left set: the last step
+     * of field's restart in place (R17 path B). A writer that clears the flag without restarting
+     * counts too; pair the count with the writer's own log line ({@code expect_log}).
+     */
+    public int restartsInPlace;
+
+    /** Whether the flow's stop flag was still set at the end of the run (a failed STOP nothing cleared). */
+    public boolean stopFlagSetAtEnd;
+
     /** How many {@code target.background_failure:} entries were injected. */
     public int backgroundFailuresInjected;
 

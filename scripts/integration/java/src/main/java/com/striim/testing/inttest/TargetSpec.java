@@ -84,6 +84,15 @@ public final class TargetSpec {
     }
 
     /**
+     * Event ordinals after which a STOP fails and the application is RESUMEd, with the writer left
+     * running. YAML author writes {@code failed_stop_after: N} or a list. At each, the flow's stop
+     * flag is set and left set, the flow's start count moves, and the source replays from the
+     * writer's durable position into the SAME writer instance: no {@code close()}, no
+     * {@code init}, no new flow component ({@link TargetCore#failStopAndResume}). Each fires once.
+     */
+    public java.util.List<Integer> failedStopAfter;
+
+    /**
      * The distribution key the platform would hand {@code init}. Optional; defaults to
      * {@code "inttest"}.
      */

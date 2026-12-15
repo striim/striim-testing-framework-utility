@@ -49,6 +49,10 @@ final class TargetCore implements TargetDriver {
 
     private Object instance;
     private boolean acknowledgeable;
+    /** The current start's flow component; null for a writer without the marker. */
+    private HarnessFlowComponent component;
+    /** Stop-flag clears counted by the components of earlier starts. */
+    private int earlierStopFlagClears;
     private Method publishMonitorEvents;
     private Method receive;
     private Method flush;
@@ -130,7 +134,7 @@ final class TargetCore implements TargetDriver {
      * writer, not the case. The registry is JVM-wide and REPLACED rather than merged, which is
      * what keeps a second case in the same JVM from inheriting the first one's schemas.</p>
      */
-    private static void registerSourceTypes(SourceTypes sourceTypes) {
+    static void registerSourceTypes(SourceTypes sourceTypes) {
         Map<com.webaction.uuid.UUID, java.lang.reflect.Field[]> fields = new LinkedHashMap<>();
         Map<com.webaction.uuid.UUID, Map<String, String>> aliases = new LinkedHashMap<>();
         if (sourceTypes != null) {
@@ -151,7 +155,7 @@ final class TargetCore implements TargetDriver {
      * is never given them, and handing them over here would let a writer read a key production
      * will not supply.</p>
      */
-    private static Map<String, Object> targetProperties(Map<String, Object> properties,
+    static Map<String, Object> targetProperties(Map<String, Object> properties,
             List<String> passwordProperties) {
         Map<String, Object> props = properties == null ? new HashMap<>() : new HashMap<>(properties);
         if (passwordProperties != null) {
@@ -179,11 +183,15 @@ final class TargetCore implements TargetDriver {
         }
 
         acknowledgeable = instance instanceof com.webaction.recovery.Acknowledgeable;
+        if (component != null) {
+            earlierStopFlagClears += component.stopFlagClears();
+            component = null;
+        }
         if (acknowledgeable) {
             ((com.webaction.proc.RetriableWriter) instance).setReceiptCallback(receipts);
             // A non-null handle is what makes the writer's exception-store route send.
-            ((com.webaction.proc.RetriableWriter) instance)
-                    .setFlowComponent(new HarnessFlowComponent(appManager));
+            component = new HarnessFlowComponent(appManager);
+            ((com.webaction.proc.RetriableWriter) instance).setFlowComponent(component);
         }
 
         if (instance instanceof com.webaction.proc.RetriableWriter writer) {
@@ -403,6 +411,36 @@ final class TargetCore implements TargetDriver {
             throw new IllegalStateException(sink.getClass().getName() + "." + name + " threw",
                     e.getCause() != null ? e.getCause() : e);
         }
+    }
+
+    /**
+     * A STOP that fails in another component, then RESUME ({@code target.failed_stop_after:}): the
+     * flow's stop flag is set and left set, and the flow's start count moves. The writer is not
+     * closed, not re-inited and keeps its flow component, as on the platform (see
+     * {@link HarnessFlowComponent}); the caller then replays into this same instance, and the
+     * writer must see the replay itself.
+     */
+    void failStopAndResume() {
+        if (instance == null) {
+            throw new IllegalStateException("the target is closed; failed_stop_after has nothing to stop");
+        }
+        if (component == null) {
+            throw new IllegalStateException("target.failed_stop_after needs a writer that implements"
+                    + " com.webaction.recovery.Acknowledgeable: the harness gives only such a writer a"
+                    + " flow component, and a writer with none has no stop flag or start count to read");
+        }
+        component.failStop();
+        component.resume();
+    }
+
+    /** How many times the writer cleared a stop flag a failed STOP left set, across every start. */
+    int stopFlagClears() {
+        return earlierStopFlagClears + (component == null ? 0 : component.stopFlagClears());
+    }
+
+    /** Whether the current flow's stop flag is set. */
+    boolean stopFlagSet() {
+        return component != null && component.isStopping();
     }
 
     /** What the writer told the application manager so far; empty when it is not modelled. */
