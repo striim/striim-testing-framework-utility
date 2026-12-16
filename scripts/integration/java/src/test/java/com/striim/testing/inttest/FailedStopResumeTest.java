@@ -77,6 +77,28 @@ class FailedStopResumeTest {
     }
 
     @Test
+    void aWriterThatClosesAndReInitsItselfIsReopened() throws Exception {
+        // Mode pathb-close restarts in place as field's AbstractWriterApp does: close(), then
+        // init(). RetriableWriter.init reopens the writer as the platform's does, so the events
+        // after the restart are applied; left closed, the writer would drop e3..e5.
+        Path log = tempDir.resolve("pathb-close.log");
+        TargetReport report = drive("PathBWriter", "pathb-close", log, failedStopAfter(3));
+        assertEquals(List.of("e1@1", "e2@2", "restart@2", "e3@3", "e4@4", "e5@5"),
+                Files.readAllLines(log));
+        assertEquals(1, report.restartsInPlace);
+        assertEquals("5", report.durablePosition);
+    }
+
+    @Test
+    void initInTheRetryLoopLeavesTheWriterClosed() throws Exception {
+        Path log = tempDir.resolve("retry.log");
+        TargetReport report = drive("PathBWriter", "pathb-close-retry", log, failedStopAfter(3));
+        assertEquals(List.of("e1@1", "e2@2", "restart@2"), Files.readAllLines(log),
+                "a reconnect's init (inRetryLoop) does not reopen a closed writer");
+        assertEquals(1, report.restartsInPlace);
+    }
+
+    @Test
     void theHarnessDoesNotRestartAWriterThatIgnoresTheReplay() throws Exception {
         Path log = tempDir.resolve("naive.log");
         TargetReport report = drive("PathBWriter", "naive", log, failedStopAfter(3));
@@ -284,7 +306,7 @@ class FailedStopResumeTest {
                         public void receive(int channel, Event event, ImmutableStemma position) throws Exception {
                             long at = ((OrdinalPosition) position.getLowSourcePosition()).ordinal();
                             Long now = epoch();
-                            if ("pathb".equals(mode)) {
+                            if (mode.startsWith("pathb")) {
                                 boolean replay = at < received
                                         || (at == received && receivedEpoch != null && !receivedEpoch.equals(now));
                                 if (stopping()) {
@@ -292,6 +314,10 @@ class FailedStopResumeTest {
                                 }
                                 if (replay && stopSeen && !stoppingAtStart && now != null && !now.equals(startEpoch)) {
                                     append("restart@" + at);
+                                    if (mode.startsWith("pathb-close")) {
+                                        close();
+                                        inRetryLoop = mode.endsWith("-retry");
+                                    }
                                     init(props, Map.of(), null, null);
                                     filter = durable == null ? -1
                                             : ((OrdinalPosition) durable.getLowSourcePosition()).ordinal();
@@ -310,6 +336,9 @@ class FailedStopResumeTest {
 
                         @Override
                         public void processEvent(int channel, Event event, ImmutableStemma position) throws Exception {
+                            if (isClosed) {
+                                return;   // as AbstractWriterApp: a closed writer applies nothing
+                            }
                             long at = ((OrdinalPosition) position.getLowSourcePosition()).ordinal();
                             pending.add(((WAEvent) event).metadata.get("id") + "@" + at);
                             pendingPath = position.toPaths().get(0);
@@ -338,7 +367,7 @@ class FailedStopResumeTest {
                                     StandardOpenOption.CREATE, StandardOpenOption.APPEND);
                         }
 
-                        @Override public void flush() throws Exception { apply(); }
+                        @Override public void flush() throws Exception { if (!isClosed) { apply(); } }
                         @Override public void processEvent(int channel, Event event) { }
                         @Override public Position getEndpointCheckpoint() {
                             return durable == null ? null : new Position(List.of(durable));

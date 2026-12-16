@@ -396,6 +396,10 @@ the last release; the release makes it that version's entry.
 
 **Checks and fixes**
 
+- **The integration `RetriableWriter` stand-in reopens the writer at `init`, as the platform's does.**
+  Outside the retry loop `init` now sets `isClosed = false` (5.4.0.6G does the same). A writer that
+  closes and re-inits itself after `target.failed_stop_after:` (field's restart in place, R17 path
+  B) was left closed, and every event after the restart was dropped.
 - **A `deployment_groups:` case no longer fails when Striim lists a new group's servers late.**
   Striim can answer `CREATE DG` before it lists the group or the server it named, and the case failed
   with `deployment-group-membership: initial members differ`. The framework now waits up to 30 s
