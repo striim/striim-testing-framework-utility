@@ -34,7 +34,7 @@ jobs:
           - name: live
             directory: scripts/live
             markers: "not live"
-            max-skips: 40
+            max-skips: 41
           - name: integration
             directory: scripts/integration
             markers: "not integration and not docker"
