@@ -399,7 +399,8 @@ the last release; the release makes it that version's entry.
 - **Live-tier Spanner DDL is retried when the emulator refuses a concurrent schema change.** Cases
   run in parallel (`-n`) failed at DDL setup with `FAILED_PRECONDITION ... a concurrent schema change
   operation or read-write transaction is already in progress`. That refusal is now retried with
-  backoff for up to 120 s; any other DDL error fails as before.
+  backoff for up to 120 s (30 s for teardown's drops), and the error then says how long it was
+  retried; any other DDL error fails as before.
 - **Evidence hashes the whole host name when it contains a secret.** On a host named after its user
   (`<user>'s-MacBook-Pro`), with the user name also a secret value, evidence showed
   `[redacted]'s-MacBook-Pro` instead of the host's hash, and the home prefix could stay unreplaced.

@@ -116,9 +116,30 @@ def test_run_sql_raises_the_refusal_once_the_retry_budget_is_spent(monkeypatch):
     monkeypatch.setattr(spanneradmin.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(spanneradmin.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s))
     db = _RefusingDatabase([FailedPrecondition(_REFUSAL)] * 1000)
-    with pytest.raises(FailedPrecondition, match="concurrent schema change"):
+    with pytest.raises(FailedPrecondition, match="concurrent schema change") as raised:
         _admin(db).run_sql("CREATE TABLE a (id STRING(1)) PRIMARY KEY (id);")
     assert spanneradmin.DDL_RETRY_BUDGET_S <= clock[0] < spanneradmin.DDL_RETRY_BUDGET_S + 4.0 and db.ddl == []
+    assert raised.value.__notes__ == [f"the emulator's concurrent schema change refusal was retried for "
+                                      f"{clock[0]:.1f}s (budget 120s)"]
+
+
+def test_teardown_drop_retries_the_refusal_on_the_shorter_teardown_budget(monkeypatch):
+    from google.api_core.exceptions import FailedPrecondition
+    from livetest import spanneradmin
+    slept = _no_sleep(monkeypatch)
+    db = _RefusingDatabase([FailedPrecondition(_REFUSAL)])
+    db.tables = {_INFO: (["table_name"], [["tabc_bug"]])}
+    _admin(db).drop_test_tables("tabc_")
+    assert db.ddl == ["DROP TABLE tabc_bug"] and slept == [0.25]       # retried, not left for the no-progress pass
+    clock = [0.0]
+    monkeypatch.setattr(spanneradmin.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(spanneradmin.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s))
+    db = _RefusingDatabase([FailedPrecondition(_REFUSAL)] * 1000)
+    with pytest.raises(FailedPrecondition) as raised:
+        _admin(db).drop_owned_table("tabc_bug")
+    budget = spanneradmin.TEARDOWN_DDL_RETRY_BUDGET_S
+    assert budget < spanneradmin.DDL_RETRY_BUDGET_S and budget <= clock[0] < budget + 4.0
+    assert "budget 30s" in raised.value.__notes__[0]
 
 def test_select_rows_str_coerces():
     db = _FakeDatabase({"emp": (["id", "msg"], [[1, "a"], [2, None]])})

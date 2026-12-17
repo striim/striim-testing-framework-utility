@@ -55,6 +55,7 @@ _CLIENTS: dict = {}
 # The emulator's refusal of a schema change while another, or a read-write transaction, is in progress.
 _CONCURRENT = "concurrent schema change operation or read-write transaction is already in progress"
 DDL_RETRY_BUDGET_S = 120.0
+TEARDOWN_DDL_RETRY_BUDGET_S = 30.0     # teardown's drops: shorter, so cleanup does not stall a run
 
 class SpannerAdmin:
     # assertions/diff.py: count_rows counts what select_rows returns, so a diff may count first.
@@ -135,21 +136,27 @@ class SpannerAdmin:
                     txn.execute_update(s)
             self._db().run_in_transaction(_txn)
 
-    def _update_ddl(self, ddl: list[str]) -> None:
+    def _update_ddl(self, ddl: list[str], budget_s: float = DDL_RETRY_BUDGET_S, timeout: float = 120) -> None:
         # The emulator runs one schema change or read-write transaction per database at a time and refuses
         # another with FAILED_PRECONDITION `... a concurrent schema change operation or read-write transaction
         # is already in progress`; parallel cases (pytest -n) setting up their DDL at once hit it. Only that
-        # refusal is retried, with backoff, for DDL_RETRY_BUDGET_S; anything else, or the budget spent, raises.
+        # refusal is retried, with backoff, for ``budget_s``; anything else raises at once, and the refusal raises
+        # once the budget is spent, with a note saying how long it was retried.
         # The emulator refuses the batch before applying any of it, so it is resent whole. Real Spanner queues
         # schema changes instead.
-        deadline = time.monotonic() + DDL_RETRY_BUDGET_S
+        started = time.monotonic()
+        deadline = started + budget_s
         delay = 0.25
         while True:
             try:
-                self._db().update_ddl(ddl).result(120)
+                self._db().update_ddl(ddl).result(timeout)
                 return
             except Exception as e:  # noqa: BLE001 -- narrowed to the refusal's text below
-                if _CONCURRENT not in str(e) or time.monotonic() >= deadline:
+                if _CONCURRENT not in str(e):
+                    raise
+                if time.monotonic() >= deadline:
+                    e.add_note(f"the emulator's concurrent schema change refusal was retried for "
+                               f"{time.monotonic() - started:.1f}s (budget {budget_s:g}s)")
                     raise
             time.sleep(delay)
             delay = min(delay * 2, 4.0)
@@ -188,7 +195,7 @@ class SpannerAdmin:
             if not _IDENT.match(name):
                 continue
             try:
-                self._db().update_ddl([f"DROP CHANGE STREAM {name}"]).result(120)
+                self._update_ddl([f"DROP CHANGE STREAM {name}"], TEARDOWN_DDL_RETRY_BUDGET_S)
             except Exception as e:  # noqa: BLE001 -- the rest are still tried; raised below
                 failed[name] = repr(e)
         if failed:
@@ -230,7 +237,7 @@ class SpannerAdmin:
             failed = []
             for t in remaining:
                 try:
-                    self._db().update_ddl([f"DROP TABLE {t}"]).result(120)
+                    self._update_ddl([f"DROP TABLE {t}"], TEARDOWN_DDL_RETRY_BUDGET_S)
                 except Exception:      # noqa: BLE001 -- dependency ordering; retried below
                     failed.append(t)
             if len(failed) == len(remaining):
@@ -272,7 +279,7 @@ class SpannerAdmin:
         return {r[0] for r in rows}
 
     def drop_owned_table(self, table):
-        self._db().update_ddl([f"DROP TABLE {_check_table(table)}"]).result(30)
+        self._update_ddl([f"DROP TABLE {_check_table(table)}"], TEARDOWN_DDL_RETRY_BUDGET_S, timeout=30)
 
     def count_rows(self, table: str) -> int:
         _, rows = self._query(f"SELECT count(*) FROM {_check_table(table)}")
