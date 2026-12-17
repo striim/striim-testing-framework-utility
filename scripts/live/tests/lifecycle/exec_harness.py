@@ -24,8 +24,9 @@ from tests import _hermetic_child  # noqa: E402
 RUN = "20260914T230000Z-abcd1234"
 
 CHILD_TIMEOUT_S = 180         # run_case's bound on the child pytest
-PROBE_FLOOR_S = CHILD_TIMEOUT_S - 30   # the fake probes' budget: below the child's bound, so a fake that hangs by
-                                       # mistake still ends as cancel-failed, not as a killed child
+PROBE_FLOOR_S = 60.0          # the fake probes' budget: far above any statement's time on a loaded host, and far
+                              # enough below the child's bound that a fake hanging by mistake usually ends as
+                              # cancel-failed rather than as a killed child
 
 CONFTEST = r'''
 import fnmatch, hashlib, json, os, re, threading
@@ -645,9 +646,9 @@ if not SC.get("hang_probe"):
     # hand the probe a few hundredths of a second; on a loaded host the statement takes longer
     # than that, "completes after the deadline", and the outcome is cancel-failed instead of
     # deadline. Only a hanging probe needs the real budget: every other one is joined until its
-    # statement returns, up to PROBE_FLOOR_S (30 s below the child's own timeout, so a fake that
-    # hangs by mistake still reports cancel-failed), so no outcome depends on how fast a statement
-    # or its cancellation runs. The deadline itself is unchanged, so the outcome still is.
+    # statement returns, up to PROBE_FLOOR_S (60 s, well below the child's own timeout, so a fake
+    # that hangs by mistake usually reports cancel-failed), so no outcome depends on how fast a
+    # statement or its cancellation runs. The deadline itself is unchanged, so the outcome still is.
     PROBE_FLOOR_S = float(os.environ["XTR_PROBE_FLOOR_S"])
     _real_probe_call = L.PgProbe._call
     L.PgProbe._call = lambda self, sql, params, remaining, fetch, read=None: _real_probe_call(

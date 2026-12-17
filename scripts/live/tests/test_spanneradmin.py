@@ -120,7 +120,7 @@ def test_run_sql_raises_the_refusal_once_the_retry_budget_is_spent(monkeypatch):
         _admin(db).run_sql("CREATE TABLE a (id STRING(1)) PRIMARY KEY (id);")
     assert spanneradmin.DDL_RETRY_BUDGET_S <= clock[0] < spanneradmin.DDL_RETRY_BUDGET_S + 4.0 and db.ddl == []
     assert raised.value.__notes__ == [f"the emulator's concurrent schema change refusal was retried for "
-                                      f"{clock[0]:.1f}s (budget 120s)"]
+                                      f"{clock[0]:.1f}s (budget 120.0s)"]
 
 
 def test_teardown_drop_retries_the_refusal_on_the_shorter_teardown_budget(monkeypatch):
@@ -139,7 +139,49 @@ def test_teardown_drop_retries_the_refusal_on_the_shorter_teardown_budget(monkey
         _admin(db).drop_owned_table("tabc_bug")
     budget = spanneradmin.TEARDOWN_DDL_RETRY_BUDGET_S
     assert budget < spanneradmin.DDL_RETRY_BUDGET_S and budget <= clock[0] < budget + 4.0
-    assert "budget 30s" in raised.value.__notes__[0]
+    assert "budget 30.0s" in raised.value.__notes__[0]
+
+
+class _TeardownDatabase(_FakeDatabase):
+    """Lists one stream and two tables; update_ddl raises each of ``errors`` in turn (forever if ``refuse``)."""
+    def __init__(self, errors=(), refuse=False):
+        super().__init__({"information_schema.change_streams": (["change_stream_name"], [["tabc_s1"]]),
+                          _INFO: (["table_name"], [["tabc_t1"], ["tabc_t2"]])})
+        self.errors, self.refuse = list(errors), refuse
+    def update_ddl(self, stmts):
+        from google.api_core.exceptions import FailedPrecondition
+        if self.refuse:
+            raise FailedPrecondition(_REFUSAL)
+        if self.errors:
+            raise self.errors.pop(0)
+        return super().update_ddl(stmts)
+
+
+def _fake_clock(monkeypatch):
+    from livetest import spanneradmin
+    clock = [0.0]
+    monkeypatch.setattr(spanneradmin.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(spanneradmin.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s))
+    return clock
+
+
+def test_teardown_under_a_persistent_refusal_ends_within_one_cleanup_op(monkeypatch):
+    """drop_test_tables runs inside one bounded call of ownership.CLEANUP_OP_S: its stream and table drops
+    share one deadline, so a refusal that never clears ends the whole teardown before that bound."""
+    from livetest import ownership, spanneradmin
+    clock = _fake_clock(monkeypatch)
+    db = _TeardownDatabase(refuse=True)
+    with pytest.raises(RuntimeError, match="could not drop change stream"):
+        _admin(db).drop_test_tables("tabc_")
+    assert clock[0] <= spanneradmin.TEARDOWN_DDL_DEADLINE_S < ownership.CLEANUP_OP_S and db.ddl == []
+
+
+def test_drop_test_change_streams_retries_the_refusal(monkeypatch):
+    from google.api_core.exceptions import FailedPrecondition
+    _fake_clock(monkeypatch)
+    db = _TeardownDatabase([FailedPrecondition(_REFUSAL), FailedPrecondition(_REFUSAL)])
+    _admin(db).drop_test_change_streams("tabc_")
+    assert db.ddl == ["DROP CHANGE STREAM tabc_s1"]
 
 def test_select_rows_str_coerces():
     db = _FakeDatabase({"emp": (["id", "msg"], [[1, "a"], [2, None]])})
