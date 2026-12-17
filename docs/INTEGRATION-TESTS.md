@@ -669,8 +669,7 @@ assert:
           - {row: "01", cells: {"emp:name": "ann"}}
   ```
 
-  `table` must contain `${TID}`, so parallel runs do not share a table (a serial run's `${TID}` is
-  empty, and the next case re-creates the table, dropping one a failed case kept). `families` maps each
+  `table` must contain `${TID}`, so no two runs share a table. `families` maps each
   family to null; `gc` gives a family one rule (`num_versions`, `age_millis`, `age_seconds` or
   `age_days`, a whole number above 0). Seed keys and values are UTF-8 text, or `0x<hex>` for bytes
   (unlike `match`, which is plain hex); only `table` is token-rendered. A `matrix:` case re-creates

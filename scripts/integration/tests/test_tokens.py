@@ -70,14 +70,15 @@ def test_render_no_tokens_passthrough():
 # ============================================================================
 
 
-def test_isolation_tokens_serial_are_empty():
-    tokens = isolation_tokens(parallel=False)
-    assert tokens["TID"] == ""
-    assert tokens["TID_ORACLE"] == ""
+def test_isolation_tokens_are_never_empty():
+    # A serial run is isolated too, as in the live tier (C7.5): an empty ${TID} made Postgres
+    # wipe both shared schemas and Oracle/Spanner teardown drop nothing.
+    tokens = isolation_tokens()
+    assert tokens["TID"] and tokens["TID_ORACLE"]
 
 
 def test_isolation_tokens_parallel_tid_is_lowercase_t_plus_hex_plus_underscore():
-    tokens = isolation_tokens(parallel=True)
+    tokens = isolation_tokens()
     tid = tokens["TID"]
     assert tid.endswith("_")
     body = tid[:-1]
@@ -88,7 +89,7 @@ def test_isolation_tokens_parallel_tid_is_lowercase_t_plus_hex_plus_underscore()
 
 
 def test_isolation_tokens_parallel_tid_oracle_is_uppercase_t_plus_hex_plus_underscore():
-    tokens = isolation_tokens(parallel=True)
+    tokens = isolation_tokens()
     tid_oracle = tokens["TID_ORACLE"]
     assert tid_oracle.endswith("_")
     body = tid_oracle[:-1]
@@ -102,7 +103,7 @@ def test_isolation_tokens_tid_and_tid_oracle_share_the_same_random_body():
     # Deliberate: one `secrets` call per isolation_tokens() call, not two
     # independent ones -- ${TID} and ${TID_ORACLE} are the SAME id, just cased
     # differently for each dialect's identifier convention.
-    tokens = isolation_tokens(parallel=True)
+    tokens = isolation_tokens()
     assert tokens["TID"][:-1] == "t" + tokens["TID_ORACLE"][:-1][1:].lower()
 
 
@@ -110,8 +111,8 @@ def test_isolation_tokens_fresh_every_call():
     # Deliberately NOT deterministic (unlike the pre-random-id design): isolation
     # only needs two calls to differ, not to reproduce a prior run's value --
     # see isolation_tokens' docstring.
-    a = isolation_tokens(parallel=True)
-    b = isolation_tokens(parallel=True)
+    a = isolation_tokens()
+    b = isolation_tokens()
     assert a != b
 
 
@@ -133,10 +134,11 @@ def test_build_tokens_no_requires_has_no_service_tokens(tmp_path):
     assert set(tokens) == {"TEST_DIR", "TID", "TID_ORACLE"}
 
 
-def test_build_tokens_serial_by_default(tmp_path):
-    tokens = build_tokens(tmp_path, [], env={})
-    assert tokens["TID"] == ""
-    assert tokens["TID_ORACLE"] == ""
+@pytest.mark.parametrize("parallel", [False, True])
+def test_build_tokens_tid_is_set_serial_or_parallel(tmp_path, parallel):
+    tokens = build_tokens(tmp_path, [], parallel=parallel, env={})
+    assert tokens["TID"].startswith("t") and tokens["TID"].endswith("_")
+    assert tokens["TID_ORACLE"] == tokens["TID"].upper()
 
 
 def test_build_tokens_parallel_flag_propagates(tmp_path):

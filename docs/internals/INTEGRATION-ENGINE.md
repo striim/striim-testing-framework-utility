@@ -47,6 +47,10 @@ All table names include tokens, allowing multiple tests to run in parallel witho
 - Postgres: `${PG_SOURCE_SCHEMA}.${TID}tablename` (e.g., `qasource.test_lookup_by_keycustomers`)
 - Oracle: `${ORACLE_SOURCE_SCHEMA}.${TID_ORACLE}TABLENAME` (e.g., `QASOURCE.T0A1B2C3CUSTOMERS`)
 
+In a `test.yaml` case both are one random id per case (`t<9 hex>_`, `T<9 HEX>_`), serial runs
+included. Setup and teardown drop only that prefix's Postgres, Oracle and Spanner tables; nothing
+drops the shared `qasource`/`qatarget` schemas.
+
 ### Cleanup
 
 After each test:
@@ -58,11 +62,9 @@ After each test:
   schema/user the way Postgres/Oracle have; the prefix is what keeps concurrent
   tests' tables apart). The YAML `requires:` pipeline instead drops this test's
   `${TID}`-prefixed tables imperatively (`IntYamlItem._teardown_db_isolation`, since
-  a raw `pytest.Item` gets no fixtures); a serial run (where `${TID}` is empty)
-  drops nothing there, so Spanner DDL fixtures authored for that pipeline must be
-  self-healing. With real Cloud Spanner (`INT_SPANNER_CREDENTIALS`, see SERVICES.md) a serial
-  run is refused, and `SpannerAdmin` refuses any statement or teardown prefix that is not this
-  test's `${TID}`. In both modes teardown also drops the prefix's change streams, views,
+  a raw `pytest.Item` gets no fixtures), in serial runs too: `${TID}` is never empty.
+  With real Cloud Spanner (`INT_SPANNER_CREDENTIALS`, see SERVICES.md) `SpannerAdmin`
+  refuses any statement or teardown prefix that is not this test's `${TID}`. In both modes teardown also drops the prefix's change streams, views,
   foreign keys, indexes and sequences, since each blocks `DROP TABLE` or outlives it.
   Whatever it cannot list or drop is named: a failure with real Spanner, a warning on the emulator.
 
@@ -148,14 +150,11 @@ For parallel execution, set `SLT_PARALLEL=1`.
 ### ⚠ One session at a time
 
 **Two pytest sessions cannot share this checkout, and the harness now refuses the second one.**
-In a serial run `${TID}` is the **empty string**, so every session addresses the *same* fixed
-table names in the *same* shared schemas — both sessions drop, recreate and truncate each other's
-fixtures mid-test. Service teardown compounds it: `ensure_up` registers only what it *started*, so
-a session that borrowed an already-running service has it destroyed, volume and all, when the
-owner finishes.
+Service teardown is why: `ensure_up` registers only what it *started*, so a session that
+borrowed an already-running service has it destroyed, volume and all, when the owner finishes.
 
-The failures this produces name the wrong thing every time — a unique-constraint violation, a
-missing table, a missing lookup row, in whichever module happened to be executing.
+The failures this produces name the wrong thing every time — a missing table, a missing
+lookup row, in whichever module happened to be executing.
 
 ```
 ERROR: another integration-test session is already running against this stack's services

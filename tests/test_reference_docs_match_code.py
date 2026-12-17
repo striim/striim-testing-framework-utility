@@ -30,14 +30,14 @@ def _section(text: str, heading: str) -> str:
 
 # ---- ${TID} ------------------------------------------------------------------------------
 
-def test_live_tid_is_never_empty_and_the_docs_say_so_per_tier():
+def test_tid_is_never_empty_in_either_tier_and_the_docs_say_so():
     from inttest import tokens as int_tokens
     from livetest import runident
     serial = runident.tokens(runident.derive("orders-cdc", {runident.RUN_EPOCH_ENV: "run-1"}))
     again = runident.tokens(runident.derive("orders-cdc", {runident.RUN_EPOCH_ENV: "run-2"}))
     assert re.fullmatch(r"t[0-9a-f]{9}_", serial["TID"]) and serial["TID"] != again["TID"]
-    assert int_tokens.isolation_tokens(parallel=False) == {"TID": "", "TID_ORACLE": ""}
-    assert re.fullmatch(r"t[0-9a-f]{9}_", int_tokens.isolation_tokens(parallel=True)["TID"])
+    first, second = int_tokens.isolation_tokens(), int_tokens.isolation_tokens()
+    assert re.fullmatch(r"t[0-9a-f]{9}_", first["TID"]) and first["TID"] != second["TID"]
 
     rules = " ".join(_section(_doc("docs/TEST-YAML.md"), "## Parallel-safety rules").split())
     engine = _flat("docs/internals/ENGINE.md")
@@ -47,7 +47,8 @@ def test_live_tid_is_never_empty_and_the_docs_say_so_per_tier():
         assert "Empty in a serial run" not in text and "are empty in a serial run" not in text
     assert 'as `""`' not in rules and "sha256 of the test name" not in rules
     assert "hash of the test name" not in engine
-    assert "integration" in rules and "empty in a serial integration run" in rules
+    assert "Integration cases:" in rules and "serial runs included" in rules
+    assert "empty in a serial integration run" not in rules
 
 
 # ---- sample 17 ---------------------------------------------------------------------------

@@ -238,7 +238,7 @@ class UnrecreatableEnvironmentError(Exception):
 
 def _reset_once(manifest, tokens: dict, gcs_prune_prefix: str | None = None) -> dict:
     """One reset attempt (no retry): reset Postgres's fixed qasource/qatarget
-    schemas (whole-schema in serial, ${TID}-prefixed objects only in parallel --
+    schemas (this test's ${TID}-prefixed objects only --
     docs/internals/INTEGRATION-ENGINE.md#token-isolation), drop Oracle prefix tables, ensure Spanner
     databases exist and the gcs bucket exists (whichever the manifest's
     `requires:` names), then run `ddl:` then `seed:`. Returns an updated tokens
@@ -251,15 +251,10 @@ def _reset_once(manifest, tokens: dict, gcs_prune_prefix: str | None = None) -> 
     if "postgres" in manifest.requires:
         pg = pgclient_mod.PgAdmin(pgclient_mod.dsn_from_tokens(tokens), role="source")
         pg.ensure_setup()
-        if tokens.get("TID"):
-            pg.reset_test_objects(tokens["TID"])
-        else:
-            pg.reset_schemas()
+        pg.reset_test_objects(tokens["TID"])
     if "oracle" in manifest.requires:
-        # ${TID_ORACLE}, NOT ${TID_ORACLE_DB} (removed -- see tokens.isolation_tokens):
-        # empty in a serial run, same as IntYamlItem's _oracle_prefix, so skip the
-        # call entirely rather than passing _drop_oracle_test_prefix an empty prefix
-        # it would reject.
+        # ${TID_ORACLE}, never empty; the guard keeps an empty prefix, which
+        # _drop_oracle_test_prefix would reject, from reaching it.
         if tokens.get("TID_ORACLE"):
             plugin_mod._drop_oracle_test_prefix(tokens["TID_ORACLE"])
     if "spanner" in manifest.requires:

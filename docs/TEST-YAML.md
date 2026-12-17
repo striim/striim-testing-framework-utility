@@ -2619,10 +2619,10 @@ What `${TID}` renders to depends on the tier:
   `"t"` + 9 hex of a sha256 of the run id, the xdist worker and the case name, with the trailing
   `_` separator baked in (`${TID}users` → `t1a2b3c4d_users`). The three differ only in case, and
   two runs of one case get different values.
-- **Integration cases:** `${TID}`/`${TID_ORACLE}` are empty in a serial integration run
-  (`${TID}users` → `users`) and a fresh random id of the same shape in a parallel one.
+- **Integration cases:** `${TID}`/`${TID_ORACLE}` are a fresh random id of the same shape for
+  each case, serial runs included.
 
-None of them is a readable test-name slug. Write every test so it works with either rendering:
+None of them is a readable test-name slug. Write every test so it works with any rendering:
 
 - **Every DB object name carries `${TID}`** — tables in ddl/seed/TQL and `assert` targets are
   `${TID}<name>`, and `${TID_ORACLE}<NAME>` for Oracle (unquoted identifiers uppercase; also for

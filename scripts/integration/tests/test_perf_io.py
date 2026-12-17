@@ -562,6 +562,23 @@ def _manifest_requiring(requires: list) -> TestManifest:
     )
 
 
+@pytest.mark.parametrize("tid", ["t0a1b2c3d4_", ""])
+def test_reset_once_drops_only_the_cases_postgres_objects(monkeypatch, tid):
+    """Never the whole shared schemas; an empty ${TID} reaches reset_test_objects, which refuses it."""
+    calls = []
+
+    class Pg:
+        def __init__(self, dsn, role): pass
+        def ensure_setup(self): calls.append("setup")
+        def reset_schemas(self): calls.append("schemas")
+        def reset_test_objects(self, prefix): calls.append(("objects", prefix))
+
+    monkeypatch.setattr(perf.pgclient_mod, "PgAdmin", Pg)
+    monkeypatch.setattr(perf.pgclient_mod, "dsn_from_tokens", lambda tokens: {})
+    perf._reset_once(_manifest_requiring(["postgres"]), {"TID": tid, "TID_ORACLE": tid.upper()})
+    assert calls == ["setup", ("objects", tid)]
+
+
 def test_reset_once_ensures_gcs_bucket_when_required(monkeypatch):
     calls = []
     monkeypatch.setattr("inttest.plugin._ensure_gcs_bucket", lambda tokens: calls.append(tokens))

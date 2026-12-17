@@ -31,11 +31,13 @@ def log(event, **kw):
 class _Pg:
     resets = 0
     def ensure_setup(self): pass
-    def reset_schemas(self):
+    def _reset(self, how, tid=None):
+        log("pg-reset", how=how, tid=tid)
         _Pg.resets += 1             # the first is the setup reset, the second the teardown's
         if SC.get("teardown_reset_fails") and _Pg.resets > 1:
             raise RuntimeError("connection to server lost during teardown")
-    def reset_test_objects(self, tid): pass
+    def reset_schemas(self): self._reset("schemas")
+    def reset_test_objects(self, tid): self._reset("objects", tid)
 
 
 def drive(*args, **kwargs):
@@ -139,7 +141,18 @@ def test_expect_error_passes_on_the_operators_refusal_and_reads_the_rows(pyteste
         "failure": "java.lang.IllegalStateException: 1.234 does not fit scale 2\n",
         "rows": [[1]]}, TARGET_FILES)
     assert failure is None, failure
-    assert [e["event"] for e in events if e["event"] != "sql"] == ["drive", "query"]
+    assert [e["event"] for e in events if e["event"] not in ("sql", "pg-reset")] == ["drive", "query"]
+
+
+def test_a_serial_run_resets_only_its_own_postgres_objects(pytester, monkeypatch, tmp_path):
+    """No SLT_PARALLEL (the child conftest clears it): setup and teardown drop this case's
+    ${TID}-prefixed objects, never both shared schemas."""
+    _, failure, events = run_case(pytester, monkeypatch, tmp_path, TARGET_ROWS_CASE, {
+        "returns": {"ackedEvents": 1, "acknowledgeable": True}, "rows": [[1]],
+        "tokens": {"TID": "t0a1b2c3d4_", "POSTGRES_TARGET_PASSWORD": "unused-pw"}}, TARGET_FILES)
+    assert failure is None, failure
+    assert [(e["how"], e["tid"]) for e in events if e["event"] == "pg-reset"] == [
+        ("objects", "t0a1b2c3d4_"), ("objects", "t0a1b2c3d4_")]
 
 
 def test_expect_error_still_checks_the_rows_after_the_refusal(pytester, monkeypatch, tmp_path):

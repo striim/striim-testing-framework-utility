@@ -269,6 +269,14 @@ the last release; the release makes it that version's entry.
   named gap, removed by hand as [TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) shows. A case
   without `lifecycle:` is unchanged.
 
+- **A serial integration run gets a `${TID}`, as a live run does.** `${TID}` and `${TID_ORACLE}`
+  are a fresh random id for each integration and perf case whether or not `SLT_PARALLEL` is set.
+  Before, a serial run rendered them empty: Postgres setup and teardown dropped both shared
+  schemas (`qasource`, `qatarget`) with everything in them, and Oracle and Spanner teardown
+  dropped nothing, so a case's tables and change streams stayed behind. Now every run drops
+  only its own prefix's tables. A case whose SQL names a table without `${TID}` no longer has it
+  cleaned up; real Cloud Spanner no longer refuses a serial run.
+
 **New**
 
 - **Integration `assert.data` can assert which events share a generated value.**
