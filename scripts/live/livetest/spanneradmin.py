@@ -2,6 +2,7 @@ from __future__ import annotations
 import os
 import re
 import json
+import time
 from livetest.sqlutil import coerce_cell
 
 # Spanner admin client — the Spanner counterpart to PgAdmin/OraAdmin, on the
@@ -50,6 +51,14 @@ def _jsonify(v):
 # per call leaks until the process hits EMFILE ("Too many open files"), which surfaces as
 # grpc core noise (completion_queue.cc / wakeup_fd_pipe.cc) rather than a Python error.
 _CLIENTS: dict = {}
+
+# The emulator's refusal of a schema change while another, or a read-write transaction, is in progress.
+_CONCURRENT = "concurrent schema change operation or read-write transaction is already in progress"
+DDL_RETRY_BUDGET_S = 120.0
+TEARDOWN_DDL_RETRY_BUDGET_S = 30.0     # one teardown drop's retry budget
+# One deadline for a whole drop_test_tables (its stream drops included): it runs inside one bounded call of
+# ownership.CLEANUP_OP_S (60 s), so every drop, retry, sleep and per-attempt wait ends well before that.
+TEARDOWN_DDL_DEADLINE_S = 45.0
 
 class SpannerAdmin:
     # assertions/diff.py: count_rows counts what select_rows returns, so a diff may count first.
@@ -123,14 +132,48 @@ class SpannerAdmin:
             head = stmt.split(None, 1)[0].upper() if stmt.split() else ""
             (ddl if head in ("CREATE", "DROP", "ALTER") else dml).append(stmt)
         if ddl:
-            self._db().update_ddl(ddl).result(120)
+            self._update_ddl(ddl)
         if dml:
             def _txn(txn):
                 for s in dml:
                     txn.execute_update(s)
             self._db().run_in_transaction(_txn)
 
-    def drop_test_change_streams(self, prefix: str = "") -> None:
+    def _update_ddl(self, ddl: list[str], budget_s: float = DDL_RETRY_BUDGET_S, timeout: float = 120,
+                    deadline: float | None = None) -> None:
+        # The emulator runs one schema change or read-write transaction per database at a time and refuses
+        # another with FAILED_PRECONDITION `... a concurrent schema change operation or read-write transaction
+        # is already in progress`; parallel cases (pytest -n) setting up their DDL at once hit it. Only that
+        # refusal is retried, with backoff, for ``budget_s``; anything else raises at once, and the refusal raises
+        # once the budget is spent, with a note saying how long it was retried. ``deadline`` (a time.monotonic()
+        # value) ends the retries sooner, caps each attempt's wait and is never slept past.
+        # The emulator refuses the batch before applying any of it, so it is resent whole. Real Spanner queues
+        # schema changes instead.
+        started = time.monotonic()
+        end = started + budget_s if deadline is None else min(started + budget_s, deadline)
+        delay = 0.25
+        while True:
+            wait = timeout if deadline is None else max(0.05, min(timeout, deadline - time.monotonic()))
+            try:
+                self._db().update_ddl(ddl).result(wait)
+                return
+            except Exception as e:  # noqa: BLE001 -- narrowed to the refusal's text below
+                if _CONCURRENT not in str(e):
+                    raise
+                left = end - time.monotonic()
+                if left <= 0:
+                    e.add_note(f"the emulator's concurrent schema change refusal was retried for "
+                               f"{time.monotonic() - started:.1f}s (budget {end - started:.1f}s)")
+                    raise
+            time.sleep(min(delay, left))
+            delay = min(delay * 2, 4.0)
+
+    def _teardown_drop(self, stmt: str, deadline: float) -> None:
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"teardown deadline ({TEARDOWN_DDL_DEADLINE_S:g}s) passed before {stmt!r}")
+        self._update_ddl([stmt], TEARDOWN_DDL_RETRY_BUDGET_S, timeout=TEARDOWN_DDL_RETRY_BUDGET_S, deadline=deadline)
+
+    def drop_test_change_streams(self, prefix: str = "", deadline: float | None = None) -> None:
         """Teardown cleanup: drop this test's change streams. Same prefix contract as
         `drop_test_tables`.
 
@@ -148,7 +191,11 @@ class SpannerAdmin:
         but a stream tracking a table explicitly does, and ordering it this way costs
         nothing. A database that cannot list streams is skipped, but a listed stream whose
         DROP fails raises once every stream has been tried: a leaked stream holds one of the
-        three slots, so it must surface as a cleanup failure rather than read as clean."""
+        three slots, so it must surface as a cleanup failure rather than read as clean.
+        Every drop ends by ``deadline`` (time.monotonic(); default TEARDOWN_DDL_DEADLINE_S from now); a stream
+        not dropped by then is one that failed."""
+        if deadline is None:
+            deadline = time.monotonic() + TEARDOWN_DDL_DEADLINE_S
         try:
             _, rows = self._query(
                 "SELECT change_stream_name FROM information_schema.change_streams "
@@ -164,7 +211,7 @@ class SpannerAdmin:
             if not _IDENT.match(name):
                 continue
             try:
-                self._db().update_ddl([f"DROP CHANGE STREAM {name}"]).result(120)
+                self._teardown_drop(f"DROP CHANGE STREAM {name}", deadline)
             except Exception as e:  # noqa: BLE001 -- the rest are still tried; raised below
                 failed[name] = repr(e)
         if failed:
@@ -183,9 +230,11 @@ class SpannerAdmin:
         through `drop_test_tables` alone, so hanging the stream cleanup here is what makes
         it run at all -- and streams are a capped resource whose leak is fatal rather than
         untidy (see `drop_test_change_streams`). A failed stream drop is raised after the
-        tables have been tried."""
+        tables have been tried. The streams and tables share one TEARDOWN_DDL_DEADLINE_S; a table
+        still there when it passes is left (best-effort)."""
+        deadline = time.monotonic() + TEARDOWN_DDL_DEADLINE_S
         try:
-            self.drop_test_change_streams(prefix)
+            self.drop_test_change_streams(prefix, deadline)
             stream_error = None
         except RuntimeError as e:
             stream_error = e
@@ -202,11 +251,11 @@ class SpannerAdmin:
             low = prefix.lower()
             tables = [t for t in tables if t.lower().startswith(low)]
         remaining = [t for t in tables if _IDENT.match(t)]
-        while remaining:
+        while remaining and time.monotonic() < deadline:
             failed = []
             for t in remaining:
                 try:
-                    self._db().update_ddl([f"DROP TABLE {t}"]).result(120)
+                    self._teardown_drop(f"DROP TABLE {t}", deadline)
                 except Exception:      # noqa: BLE001 -- dependency ordering; retried below
                     failed.append(t)
             if len(failed) == len(remaining):
@@ -248,7 +297,7 @@ class SpannerAdmin:
         return {r[0] for r in rows}
 
     def drop_owned_table(self, table):
-        self._db().update_ddl([f"DROP TABLE {_check_table(table)}"]).result(30)
+        self._teardown_drop(f"DROP TABLE {_check_table(table)}", time.monotonic() + TEARDOWN_DDL_DEADLINE_S)
 
     def count_rows(self, table: str) -> int:
         _, rows = self._query(f"SELECT count(*) FROM {_check_table(table)}")
