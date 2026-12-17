@@ -271,6 +271,12 @@ the last release; the release makes it that version's entry.
 
 **New**
 
+- **Integration `assert.data` can assert which events share a generated value.**
+  `relabel_fields: [<field path>]` replaces each distinct value of the field with its first-seen
+  ordinal (`#1`, `#2`, …) on both the emitted events and the golden before comparing. A golden can
+  then say that BEGIN, the rows and COMMIT of one transaction carry one `metadata.TxnID` and the
+  next transaction another, without holding the ids.
+
 - **An integration `target:` case can fail a STOP and RESUME with the writer left running.**
   `target.failed_stop_after: N` (or a list) sets the application flow's stop flag and leaves it
   set, moves the flow's start count, and replays from the writer's durable position into the same

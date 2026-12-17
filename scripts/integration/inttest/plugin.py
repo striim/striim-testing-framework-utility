@@ -2272,7 +2272,8 @@ class IntYamlItem(pytest.Item):
                             waevent_mod.compare(emitted, expected,
                                                 ignore_fields=spec.ignore_fields,
                                                 project=spec.project,
-                                                sort_by=spec.sort_by)
+                                                sort_by=spec.sort_by,
+                                                relabel_fields=spec.relabel_fields)
                         except AssertionError as mismatch:
                             # Re-raised with the permutation named. With N runs behind one
                             # expectation, a diff that does not say which combination produced it
