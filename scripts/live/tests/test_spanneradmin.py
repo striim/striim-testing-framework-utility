@@ -68,6 +68,58 @@ def test_run_sql_pushes_split_statements_to_update_ddl():
     assert db.ddl == ["CREATE TABLE a (id STRING(1)) PRIMARY KEY (id)",
                       "CREATE TABLE b (id STRING(1)) PRIMARY KEY (id)"]
 
+_REFUSAL = ("400 Schema change operation rejected because a concurrent schema change operation or "
+            "read-write transaction is already in progress.")
+
+
+class _RefusingDatabase(_FakeDatabase):
+    """update_ddl raises each of ``errors`` in turn, then applies the statements."""
+    def __init__(self, errors):
+        super().__init__({}); self.errors = list(errors); self.calls = 0
+    def update_ddl(self, stmts):
+        self.calls += 1
+        if self.errors:
+            raise self.errors.pop(0)
+        return super().update_ddl(stmts)
+
+
+def _no_sleep(monkeypatch):
+    slept = []
+    monkeypatch.setattr("livetest.spanneradmin.time.sleep", slept.append)
+    return slept
+
+
+def test_run_sql_retries_ddl_the_emulator_refused_for_a_concurrent_schema_change(monkeypatch):
+    from google.api_core.exceptions import FailedPrecondition
+    slept = _no_sleep(monkeypatch)
+    db = _RefusingDatabase([FailedPrecondition(_REFUSAL), FailedPrecondition(_REFUSAL)])
+    _admin(db).run_sql("CREATE TABLE a (id STRING(1)) PRIMARY KEY (id);")
+    assert db.calls == 3 and db.ddl == ["CREATE TABLE a (id STRING(1)) PRIMARY KEY (id)"]
+    assert slept == [0.25, 0.5]
+
+
+def test_run_sql_raises_any_other_ddl_error_at_once(monkeypatch):
+    from google.api_core.exceptions import FailedPrecondition, InvalidArgument
+    slept = _no_sleep(monkeypatch)
+    for error in (InvalidArgument("Error parsing Spanner DDL statement"), FailedPrecondition("Duplicate name in schema: a")):
+        db = _RefusingDatabase([error])
+        with pytest.raises(type(error)):
+            _admin(db).run_sql("CREATE TABLE a (id STRING(1)) PRIMARY KEY (id);")
+        assert db.calls == 1 and db.ddl == []
+    assert slept == []
+
+
+def test_run_sql_raises_the_refusal_once_the_retry_budget_is_spent(monkeypatch):
+    from google.api_core.exceptions import FailedPrecondition
+    from livetest import spanneradmin
+    clock = [0.0]
+    monkeypatch.setattr(spanneradmin.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(spanneradmin.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s))
+    db = _RefusingDatabase([FailedPrecondition(_REFUSAL)] * 1000)
+    with pytest.raises(FailedPrecondition, match="concurrent schema change"):
+        _admin(db).run_sql("CREATE TABLE a (id STRING(1)) PRIMARY KEY (id);")
+    assert spanneradmin.DDL_RETRY_BUDGET_S <= clock[0] < spanneradmin.DDL_RETRY_BUDGET_S + 4.0 and db.ddl == []
+
 def test_select_rows_str_coerces():
     db = _FakeDatabase({"emp": (["id", "msg"], [[1, "a"], [2, None]])})
     assert _admin(db).select_rows("emp") == [{"id": "1", "msg": "a"}, {"id": "2", "msg": None}]

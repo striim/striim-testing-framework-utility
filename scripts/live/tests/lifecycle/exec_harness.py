@@ -23,6 +23,8 @@ SOURCES = [str(Path(__file__).resolve().parents[4] / "scripts" / d) for d in ("l
 from tests import _hermetic_child  # noqa: E402
 RUN = "20260914T230000Z-abcd1234"
 
+CHILD_TIMEOUT_S = 180         # run_case's bound on the child pytest; also the fake probes' budget (PROBE_FLOOR_S)
+
 CONFTEST = r'''
 import fnmatch, hashlib, json, os, re, threading
 from contextlib import contextmanager
@@ -185,6 +187,8 @@ class FakeConn:
                     log("probe_hang")
                     conn.cancelled.wait(60)
                     raise RuntimeError("canceling statement due to user request")
+                if SC.get("slow_probe_s") and conn.role != "admin":   # a loaded host: every probe statement is slow
+                    __import__("time").sleep(SC["slow_probe_s"])
                 self.description = [("c",)]
                 if sql.startswith("SET TRANSACTION"):
                     self.description = None
@@ -635,12 +639,14 @@ I.resolve_service = resolve_service
 L._pg_connect = lambda **kw: FakeConn(kw["user"])
 L.status_bounded = lambda client, app, remaining: client.current_status(app)
 if not SC.get("hang_probe"):
-    # A fake statement returns at once, but a lifecycle wait's last pass before its deadline can
-    # hand the probe a few hundredths of a second; on a loaded host the probe thread starts later
-    # than that, the statement "completes after the deadline", and the outcome is cancel-failed
-    # instead of deadline. Only a hanging probe needs the real budget: every other one gets at
-    # least PROBE_FLOOR_S. The deadline itself is unchanged, so the outcome still is.
-    PROBE_FLOOR_S = 10.0
+    # A fake statement always returns, but a lifecycle wait's last pass before its deadline can
+    # hand the probe a few hundredths of a second; on a loaded host the statement takes longer
+    # than that, "completes after the deadline", and the outcome is cancel-failed instead of
+    # deadline. Only a hanging probe needs the real budget: every other one is joined until its
+    # statement returns, bounded only by the child's own timeout, so no outcome depends on how
+    # fast a statement or its cancellation runs. The deadline itself is unchanged, so the outcome
+    # still is. (A fixed floor of 10 s held only while every statement took less.)
+    PROBE_FLOOR_S = float(os.environ["XTR_CHILD_TIMEOUT_S"])
     _real_probe_call = L.PgProbe._call
     L.PgProbe._call = lambda self, sql, params, remaining, fetch, read=None: _real_probe_call(
         self, sql, params, max(float(remaining), PROBE_FLOOR_S), fetch, read)
@@ -709,6 +715,7 @@ def run_case(pytester, monkeypatch, tmp_path):
         monkeypatch.setenv("XTR_LOG", str(root / "fake.log"))
         monkeypatch.setenv("XTR_DUMP", str(root / "dump.json"))
         monkeypatch.setenv("XTR_CASE_NAME", name)
+        monkeypatch.setenv("XTR_CHILD_TIMEOUT_S", str(CHILD_TIMEOUT_S))
         monkeypatch.setenv("XTR_STATE", str(root / "state"))
         monkeypatch.setenv("SLT_STATE_DIR", str(root / "state"))
         monkeypatch.setenv("SLT_LOCK_DIR", str(tmp_path / "locks"))
@@ -739,7 +746,7 @@ def run_case(pytester, monkeypatch, tmp_path):
         started = time.time()
         result = pytester.runpytest_subprocess(
             *guard_args, "-p", "livetest.plugin", "-o", "addopts=", "-p", "no:cacheprovider", "--import-mode=importlib",
-            f"--junitxml={root / 'live' / 'junit.xml'}", *args, "cases", timeout=180)
+            f"--junitxml={root / 'live' / 'junit.xml'}", *args, "cases", timeout=CHILD_TIMEOUT_S)
         return Run(result, root, started, time.time() - started)
     return run
 

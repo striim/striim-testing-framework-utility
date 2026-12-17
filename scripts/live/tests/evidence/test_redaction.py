@@ -83,6 +83,27 @@ def test_host_hashed_home_prefix_replaced(good):
     assert written["runtime"]["interpreter"].startswith("~") or not written["runtime"]["interpreter"].startswith(home)
 
 
+@pytest.mark.parametrize("user", ["allen", "allen-long-user"])     # a short (whole-token) and a long secret
+def test_host_holding_a_secret_is_hashed_whole(good, monkeypatch, user):
+    """A host named after its user (``allen's-MacBook-Pro``) whose name is also a secret value: the host is replaced
+    by its hash before secrets are redacted, so the hash covers the whole name, not ``[redacted]'s-MacBook-Pro``."""
+    host, home = f"{user}'s-MacBook-Pro", f"/Users/{user}"
+    monkeypatch.setattr(evidence.socket, "gethostname", lambda: host)
+    monkeypatch.setattr(evidence.Path, "home", classmethod(lambda cls: Path(home)))
+    monkeypatch.setenv("SLT_CLUSTER_NAME", user)
+    failure = _written_failure(good, f"E   OSError: {home}/secret-dir unreadable on {host} for {user}")
+    assert failure == f"E   OSError: ~/secret-dir unreadable on {evidence.host_id(host)} for {evidence.REDACTED}"
+
+
+def test_secret_holding_the_host_is_redacted_whole():
+    """A secret that contains the host name or home is still redacted as a whole: replacing the host or home
+    first must not split it and leave the rest of it in the text."""
+    host, home = "build-host", "/home/ci"
+    assert evidence.redact_text(f"token build-host-0123456789 and {home}/key-abcdef0123 on build-host",
+                                ["build-host-0123456789", "/home/ci/key-abcdef0123"], home=home, hostname=host) \
+        == f"token {evidence.REDACTED} and {evidence.REDACTED} on {evidence.host_id(host)}"
+
+
 def test_identity_allowlist_kept(good, monkeypatch):
     ns = good._slt_ident.ns
     monkeypatch.setenv("SLT_SOME_TOKEN", ns)                               # an identity value that equals a secret

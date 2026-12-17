@@ -2,6 +2,7 @@ from __future__ import annotations
 import os
 import re
 import json
+import time
 from livetest.sqlutil import coerce_cell
 
 # Spanner admin client — the Spanner counterpart to PgAdmin/OraAdmin, on the
@@ -50,6 +51,10 @@ def _jsonify(v):
 # per call leaks until the process hits EMFILE ("Too many open files"), which surfaces as
 # grpc core noise (completion_queue.cc / wakeup_fd_pipe.cc) rather than a Python error.
 _CLIENTS: dict = {}
+
+# The emulator's refusal of a schema change while another, or a read-write transaction, is in progress.
+_CONCURRENT = "concurrent schema change operation or read-write transaction is already in progress"
+DDL_RETRY_BUDGET_S = 120.0
 
 class SpannerAdmin:
     # assertions/diff.py: count_rows counts what select_rows returns, so a diff may count first.
@@ -123,12 +128,31 @@ class SpannerAdmin:
             head = stmt.split(None, 1)[0].upper() if stmt.split() else ""
             (ddl if head in ("CREATE", "DROP", "ALTER") else dml).append(stmt)
         if ddl:
-            self._db().update_ddl(ddl).result(120)
+            self._update_ddl(ddl)
         if dml:
             def _txn(txn):
                 for s in dml:
                     txn.execute_update(s)
             self._db().run_in_transaction(_txn)
+
+    def _update_ddl(self, ddl: list[str]) -> None:
+        # The emulator runs one schema change or read-write transaction per database at a time and refuses
+        # another with FAILED_PRECONDITION `... a concurrent schema change operation or read-write transaction
+        # is already in progress`; parallel cases (pytest -n) setting up their DDL at once hit it. Only that
+        # refusal is retried, with backoff, for DDL_RETRY_BUDGET_S; anything else, or the budget spent, raises.
+        # The emulator refuses the batch before applying any of it, so it is resent whole. Real Spanner queues
+        # schema changes instead.
+        deadline = time.monotonic() + DDL_RETRY_BUDGET_S
+        delay = 0.25
+        while True:
+            try:
+                self._db().update_ddl(ddl).result(120)
+                return
+            except Exception as e:  # noqa: BLE001 -- narrowed to the refusal's text below
+                if _CONCURRENT not in str(e) or time.monotonic() >= deadline:
+                    raise
+            time.sleep(delay)
+            delay = min(delay * 2, 4.0)
 
     def drop_test_change_streams(self, prefix: str = "") -> None:
         """Teardown cleanup: drop this test's change streams. Same prefix contract as
