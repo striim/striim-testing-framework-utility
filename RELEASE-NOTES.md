@@ -256,6 +256,19 @@ the last release; the release makes it that version's entry.
   directly, without its process group or its kill at the bound. A test that fakes the framework's
   Docker commands patches `livetest.dockercmd.run` (or passes `run=`), not `subprocess.run`.
 
+- **A `lifecycle:` case owns the Spanner change streams its `ddl:` creates.** A
+  `CREATE CHANGE STREAM` in a `spanner-google` or `spanner-postgres` DDL file is recorded in the
+  ownership ledger (`spanner-change-stream`), dropped by exact name before the case's tables at
+  cleanup, and verified gone. Before, the ledger dropped only the tables, so each run of such a
+  case leaked its stream, and Spanner allows at most three streams on a table or `FOR ALL`. The
+  stream's name must start with `${TID}` and be unqualified (unquoted lowercase on
+  `spanner-postgres`), and must not already exist in any case
+  (`collision:spanner-change-stream:<name>`); otherwise the file is refused before it runs. Since
+  the stream is dropped first, it may name the case's tables instead of `FOR ALL`. As for Spanner
+  tables, a prior attempt's stream is not dropped by a later attempt or by `replay`; it is a
+  named gap, removed by hand as [TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) shows. A case
+  without `lifecycle:` is unchanged.
+
 **New**
 
 - **An integration `target:` case can fail a STOP and RESUME with the writer left running.**

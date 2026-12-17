@@ -1666,7 +1666,7 @@ file gives: fill any `NOT NULL` columns there.
   observations.
 
 **Clean-up (`reset: owned`).** The run records each object before it creates it, and removes only
-those, by exact name: Postgres tables and replication slots, BigQuery tables, acquired Spanner sink tables and Kafka topics, the namespace, and `${OWNED_DIR}`. An
+those, by exact name: Postgres tables and replication slots, BigQuery tables, acquired Spanner tables and change streams, Kafka topics, the namespace, and `${OWNED_DIR}`. An
 object with the same name that the run did not create is left alone and fails the run
 (`collision:<kind>:<name>`). Tables on other database engines are not tracked and are reported as unverified.
 With `--keep-resources` nothing is removed. Replay can remove the saved Postgres/file
@@ -1788,6 +1788,13 @@ in `deletion` selectors render tokens just like `nothing.where`.
 Owned `spanner-postgres` DDL requires unquoted lowercase, unqualified table names.
 Mixed-case, quoted or schema-qualified names are refused before executing DDL,
 so catalog confirmation and cleanup always refer to the same table name.
+
+A change stream that a `lifecycle:` case's Spanner `ddl:` creates (`CREATE CHANGE STREAM`,
+with or without `IF NOT EXISTS`) is owned the same way: its name must start with `${TID}`
+and be unqualified (unquoted lowercase on `spanner-postgres`), and a stream of that name,
+in any case, must not exist yet (`collision:spanner-change-stream:<name>`). Cleanup drops
+it before the case's tables, so a stream may name a table (`FOR ${TID}Orders`) as well as
+`FOR ALL`.
 
 ## Infrastructure ownership (`SLT_INFRA_OWNERSHIP`)
 
