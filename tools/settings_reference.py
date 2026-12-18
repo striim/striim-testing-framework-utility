@@ -107,6 +107,10 @@ SECTIONS = (
         ("SLT_PARALLEL", "unset", "`1`: allow pytest-xdist (`-n`) and give each test its own name tokens. "
                                   "`striim-test run --parallel` sets it."),
         ("SLT_RUN_DISABLED", "unset", "`1`: run tests marked `disabled:` or `disabled_parallel:`."),
+        ("SLT_SPANNER_WORKER_GRPC_BASE_PORT", "`9310`",
+         "A parallel run's per-worker Spanner emulators (`spanner_emulator: per_worker`): worker `gw<N>` "
+         "publishes gRPC on this port plus N. Give a second run on the machine its own."),
+        ("SLT_SPANNER_WORKER_REST_BASE_PORT", "`9410`", "The same, for the emulators' REST port."),
         ("SLT_UI_FORM", "unset",
          "Save every component of each case's app as the Flow Designer would, between the TQL's "
          "`CREATE`s and its first `DEPLOY`/`START APPLICATION`, so a value only the UI sends reaches "
@@ -290,7 +294,7 @@ NOT_SETTINGS = {"SLT_BIGQUERY_GOMEMLIMIT", "STRIIM_RELEASE", "STRIIM_VERSION", "
                 "STRIIM_PRIMARY_SERVER", "STRIIM_SECONDARY_SERVER", "STRIIM_AGENT_SERVER",
                 "PYTEST_XDIST_WORKER", "JAVA_HOME", "SPANNER_EMULATOR_HOST", "KAFKA_BROKER_ID",
                 "KAFKA_ZOOKEEPER_CONNECT", "BIGTABLE_EMULATOR_HOST",
-                "SLT_BIND_GATEWAY"}
+                "SLT_BIND_GATEWAY", "SLT_SPANNER_WORKER_SUFFIX"}
 
 NAMES = {"postgres": "PostgreSQL", "oracle": "Oracle", "mssql": "SQL Server", "sqlserver": "SQL Server",
          "mysql": "MySQL", "mariadb": "MariaDB", "vertica": "Vertica", "vertica-eon": "Vertica Eon mode",

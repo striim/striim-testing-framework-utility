@@ -13,3 +13,6 @@ How it is built:
   Spanner.
 - The adapters still parse a service-account key. The framework generates a throwaway one and
   uploads it as `UploadedFiles/fake-gcp-key.json`; `make-fake-key.sh` makes one by hand.
+- A live case on JDBC URLs only can set `spanner_emulator: per_worker`; the engine then brings this
+  compose file up once per xdist worker, as `slt-spanner-gw<N>` on its own ports
+  (`livetest/spanner_worker.py`, [ENGINE.md](../../../../docs/internals/ENGINE.md#parallel-runs-slt_parallel1)).

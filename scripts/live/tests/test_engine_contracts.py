@@ -52,8 +52,11 @@ def test_no_compose_project_name_is_shared_between_tiers():
     # Both tiers register gcs/oracle/postgres/spanner. An unprefixed project name makes them
     # ONE docker compose project, which owns the networks and volumes -- so a future
     # `--remove-orphans` would take out the other tier's database.
+    # The base name, without its ${...} parts (a stack prefix, the per-worker Spanner suffix).
+    from livetest.services import _INTERPOLATION
+
     def projects(suite):
-        return {re.search(r'^name:.*?([\w.-]+)\s*$', p.read_text(), re.M).group(1)
+        return {_INTERPOLATION.sub("", re.search(r'^name:(.*)$', p.read_text(), re.M).group(1)).strip()
                 for p in (_REPO / suite / "services").glob("*/compose.yaml")}
 
     live, integration = projects("scripts/live"), projects("scripts/integration")

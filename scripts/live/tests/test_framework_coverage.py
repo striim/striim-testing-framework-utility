@@ -55,6 +55,9 @@ EXEMPT = {
     "tql": "structural",
     "assert": "structural -- the tiers inside it are checked separately",
     "ddl": "covered implicitly by every example; no example demonstrates routing on its own",
+    "spanner_emulator": ("per_worker needs an app that reaches Spanner only through a JDBC URL; the stock "
+                         "Spanner adapters use Google's client, which the key refuses, and the JDBC writer "
+                         "(DatabaseJdbcWriter) is a test repo's OP. Hermetic: test_spanner_worker.py"),
     # --- assert tiers ---
     "gcs": "GCS object assertions, needs the emulator",
     "json": "JSON column assertions, needs the Spanner emulator",

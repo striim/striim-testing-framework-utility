@@ -44,6 +44,7 @@ markers = [
     "oracle: live test whose manifest requires the oracle service",
     "mssql: live test whose manifest requires the mssql service",
     "spanner: live test whose manifest requires the spanner service",
+    "spanner_per_worker: live test that gets its own Spanner emulator per xdist worker (spanner_emulator: per_worker)",
     "bigtable: live test whose manifest requires the bigtable service",
     "gcs: live test whose manifest requires the gcs service",
     "kafka: live test whose manifest requires the kafka service",
