@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import types
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -1863,11 +1864,28 @@ def build_modules(m: TestManifest, release: dict, report=None) -> list:
         builts.append((mod, built))
     return builts
 
-def _module_build_lock(mod) -> FileLock:
-    """The per-module build lock: held while a module's jar is built and read."""
+def module_build_lock(mod) -> FileLock:
+    """The per-module build lock: held while a module's jar is built and read.
+
+    Public: a test repo's own tooling that builds a module's jar takes this lock around
+    `opartifacts.build_jar`, so it does not tear a jar a live run is building. `mod` is a dict
+    with the module's path under `"jar"` (e.g. `{"jar": "java/OpenProcessors/FooOp"}`)."""
     lock_path = stack.lock_path(_BUILD_LOCK.replace(
         ".lock", "-" + opartifacts.module_name(mod["jar"]) + ".lock"))
     return FileLock(str(lock_path), mode=lockdir.file_mode())
+
+
+_module_build_lock = module_build_lock       # the earlier private name; kept for callers
+
+
+def register_op_jar(client, built, *, mode: str = "docker") -> None:
+    """Upload and LOAD an OP jar once across processes, as a live run does (_register_op_jar).
+
+    Public: for a test repo's own tooling. `client` is a connected Striim client, `built` the
+    `BuiltArtifact` that `opartifacts.build_jar` returned (made content-addressed with
+    `opartifacts.content_addressed` for an OP, as `build_modules` does), and `mode` the cluster's
+    mode, "docker" or "native" (the only part of a run's context the registration reads)."""
+    _register_op_jar(types.SimpleNamespace(mode=mode), client, built)
 
 
 def _register_op_jar(ctx, client, built) -> None:

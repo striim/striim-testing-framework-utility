@@ -395,10 +395,25 @@ def _compose_lock_path() -> Path:
     return _host_lock_path(".int-compose.lock")
 
 
-def _op_build_lock_path(op_jar_ref: str) -> Path:
+def op_build_lock_path(op_jar_ref: str) -> Path:
+    """The path of a module's integration build lock (a module path or its pom.xml).
+
+    Public, with op_build_lock: a test repo's own pytest file that builds a module's jar takes it
+    around `opartifacts.build_jar`, so it does not tear a jar the module's cases are building."""
     # One lock per module, so different modules still build in parallel.
     return _state_root() / _int_state_name(
         f".int-op-build-{opartifacts_mod.module_name(op_jar_ref)}.lock")
+
+
+_op_build_lock_path = op_build_lock_path     # the earlier private name; kept for callers
+
+
+def op_build_lock(op_jar_ref: str) -> FileLock:
+    """The module's integration build lock, the one the engine holds while it builds the jar.
+
+        with op_build_lock(module):
+            jar = opartifacts.build_jar(module, release).path"""
+    return FileLock(str(_op_build_lock_path(op_jar_ref)))
 
 
 @contextlib.contextmanager

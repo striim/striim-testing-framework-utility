@@ -164,3 +164,35 @@ striim-test run samples/code/op
 
 A jar with no module of its own is loaded by the case instead: [TEST-YAML.md](TEST-YAML.md),
 "`load:` — a prebuilt jar".
+
+## Building a jar from your own Python
+
+A pytest file or script in your repo that builds a module's jar itself takes the engine's build
+lock around the build, so it does not run `mvn` in the same `target/` as a running case. These
+names are public; other names in the engines' modules may change without notice.
+
+Integration tier, in a pytest file the integration engine collects:
+
+```python
+import os
+
+from inttest import opartifacts, plugin, releases
+
+with plugin.op_build_lock(module):          # module: "java/OpenProcessors/FooOp"
+    jar = opartifacts.build_jar(module, releases.resolve_release(dict(os.environ))).path
+```
+
+`plugin.op_build_lock_path(module)` is the lock's file.
+
+Live tier, in a script that also loads the jar into a running Striim:
+
+```python
+from livetest import opartifacts, plugin
+
+with plugin.module_build_lock({"jar": module}):
+    built = opartifacts.content_addressed(opartifacts.build_jar(module, release))
+plugin.register_op_jar(client, built, mode="docker")   # "native" for a native install
+```
+
+`register_op_jar` uploads and loads the jar the way a live run does: once across processes, and
+again only when the build changed. The live and integration locks are different files.
