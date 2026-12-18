@@ -2240,12 +2240,19 @@ def _generated_dest(dest: str, name: str) -> str:
     # file lands in it under its own basename.
     return f"{dest.rstrip('/')}/{name}"
 
+def _agent_kw(on_agent) -> dict:
+    # The placement calls' `on_agent` keyword, passed only when set, so an app-node entry's
+    # calls are exactly what they were before the key existed.
+    return {"on_agent": True} if on_agent else {}
+
 def _ensure_generate_dirs(m: TestManifest, tokens: dict, ctx) -> None:
     # Create every generate: dest dir on the server before deploy -- including post_start
     # specs -- so a FileReader watching it sees the directory at deploy time (the same
     # reason the server_files loop ensure_server_dir's every dest whatever its `when`).
+    # An `on_agent: true` spec's dir is made on the agent.
     for spec in m.generate_specs:
-        ensure_server_dir(ctx, _generated_dest(render(spec["dest"], tokens), ".keep"))
+        ensure_server_dir(ctx, _generated_dest(render(spec["dest"], tokens), ".keep"),
+                          **_agent_kw(spec.get("on_agent")))
 
 def _run_generate_specs(m: TestManifest, when: str, tokens: dict, ctx, report=None) -> list:
     # Run each generate: spec declared for THIS lifecycle point and place everything it
@@ -2269,8 +2276,8 @@ def _run_generate_specs(m: TestManifest, when: str, tokens: dict, ctx, report=No
             files.append(produced["def_file"])
         for src in files:
             dest = _generated_dest(rdest, Path(src).name)
-            ensure_server_dir(ctx, dest)
-            place_server_file(ctx, src, dest)
+            ensure_server_dir(ctx, dest, **_agent_kw(spec.get("on_agent")))
+            place_server_file(ctx, src, dest, **_agent_kw(spec.get("on_agent")))
             placed.append(dest)
     return placed
 
@@ -3131,8 +3138,14 @@ class LiveItem(pytest.Item):
             # and the golden will not match. Emptied BEFORE generate: runs, so generated files
             # placed afterwards survive. `load: true` entries are skipped: their dest is an
             # uploaded jar's NAME, not a server path.
-            for _sf, _dest, _when, _load in m.server_files:
-                if not _load and m.lifecycle is None:
+            for _entry in m.server_files:
+                _sf, _dest, _when, _load = _entry
+                if getattr(_entry, "on_agent", False):
+                    # The ledger records the app nodes only: an agent copy is reset by its exact
+                    # path instead (on_agent is refused with load: and in a lifecycle case).
+                    from livetest.striimfile import remove_agent_file
+                    remove_agent_file(ctx, render(_dest, tokens))
+                elif not _load and m.lifecycle is None:
                     # the exact rendered path, never a parent-directory wipe
                     ledger.claim_exact_file(ctx, render(_dest, tokens), "server-file")
             # alter_recompile's server_files too: a copy left by an earlier attempt would be in
@@ -3149,7 +3162,10 @@ class LiveItem(pytest.Item):
             # Place server files: ensure every dest's parent dir exists now (so a
             # FileReader sees the directory at deploy even for a post_start drop), and
             # copy the pre_deploy ones. post_start ones are dropped after RUNNING below.
-            for _sf, _dest, _when, _load in m.server_files:
+            # An `on_agent: true` entry goes to the agent instead of the app nodes.
+            for _entry in m.server_files:
+                _sf, _dest, _when, _load = _entry
+                _on_agent = _agent_kw(getattr(_entry, "on_agent", False))
                 _rdest = render(_dest, tokens)
                 if _load:
                     # load: true doesn't place at a literal server path (`/opt/striim/...`
@@ -3179,12 +3195,12 @@ class LiveItem(pytest.Item):
                             opartifacts.upload_artifacts(ctx, [_jtmp])
                             client.load_jar(_jtmp.name)
                     continue
-                ensure_server_dir(ctx, _rdest)
+                ensure_server_dir(ctx, _rdest, **_on_agent)
                 if _when == "pre_deploy":
                     # F6: the staged bytes are the bytes placed and the bytes recorded
                     _staged = _slt_evidence.stage_on(m, "server-file", _sf, m.source_dir / _sf)
                     try:
-                        place_server_file(ctx, _staged, _rdest)
+                        place_server_file(ctx, _staged, _rdest, **_on_agent)
                     finally:
                         _slt_evidence.unstage(_staged)
             # OP-loader poisoning recovery: a prior OP crash can corrupt the shared,
@@ -3546,12 +3562,14 @@ class LiveItem(pytest.Item):
                     # Drop post_start server files after RUNNING (a FileReader tailing the dir
                     # picks up the newly-appeared file — the file-CDC analog of post_start seed).
                     if any(w == "post_start" for _, _, w, _ in m.server_files) and _await_running_for_seed():
-                        for _sf, _dest, _when, _load in m.server_files:
+                        for _entry in m.server_files:
+                            _sf, _dest, _when, _load = _entry
                             if _when == "post_start":
                                 # F6: the staged bytes are the bytes placed and the bytes recorded
                                 _staged = _slt_evidence.stage_on(m, "server-file", _sf, m.source_dir / _sf)
                                 try:
-                                    place_server_file(ctx, _staged, render(_dest, tokens))
+                                    place_server_file(ctx, _staged, render(_dest, tokens),
+                                                      **_agent_kw(getattr(_entry, "on_agent", False)))
                                 finally:
                                     _slt_evidence.unstage(_staged)
                         _diff_clock = time.monotonic()

@@ -29,7 +29,7 @@ A test is a folder containing a `test.yaml` (this schema) plus whatever it refer
 | `example` | string | no | none | app directory, relative to the project root (`SLT_PROJECT_ROOT`, this clone when unset), with or without an OP/UDF. When set, `tql`/`ddl`/`seed`/`upload` are read from THERE; only `expected/*.csv` and entries marked [`local: true`](#local-true--test-only-files-beside-an-example) stay test-local. Absent → everything is relative to the test dir (self-contained regression style) |
 | `op` | mapping \| list | no | none | build + upload OpenProcessor jar(s), registered via `LOAD OPEN PROCESSOR` — single mapping or a list, see below |
 | `udf` | mapping \| list | no | none | build + upload UDF jar(s), registered via a global `LOAD` (`client.load_jar`) — single mapping or a list, see below |
-| `server_files` | list | no | `[]` | place test-dir files onto the Striim server before deploy or after RUNNING, or upload and register a prebuilt jar (`load:`, from the test dir or outside it) — see below |
+| `server_files` | list | no | `[]` | place test-dir files onto the Striim server before deploy or after RUNNING, or upload and register a prebuilt jar (`load:`, from the test dir or outside it); `on_agent: true` places a file on the agent — see below |
 | `timeout` | number | no | `120` | seconds an `assert:` tier polls before failing. A bare number of seconds, not a duration string: `90s` is refused. The loader keeps the whole seconds (`2.9` is `2`) and does not check the range |
 | `fixture_timeout` | number | no | unset | Opt-in Postgres fixture statement deadline in seconds, independent of assertion `timeout`; positive finite value up to `2147483.647`, applies to DDL/slot setup and seed SQL including action seeds. Overrides `SLT_PG_FIXTURE_TIMEOUT`; if both are unset, server statement/lock policy is retained. An enabled budget also sets the lock deadline to min(15 seconds, half the statement budget). Concurrent action DML retains its previous unbounded behavior. |
 | `tags` | list[string] | no | `[]` | free-form labels (e.g. `[op, oracle, p1]`). `striim-test run` does not select by tag. In a direct pytest run of the engine, `-k p1` uses case-insensitive substring matching against paths, tags and markers, while `-m tag_p1` selects the exact tag marker (case is preserved). Markers are registered automatically as `tag_<name>`, replacing each character outside ASCII letters, digits and `_` with `_` (e.g. `slow-path` becomes `tag_slow_path`); tags that sanitise to the same name share a marker |
@@ -46,7 +46,7 @@ A test is a folder containing a `test.yaml` (this schema) plus whatever it refer
 | `lifecycle` | mapping | no | none | how the framework knows the app is ready and has finished, before any assertion runs, and that the run cleans up only what it created. See **`lifecycle:`** below |
 | `depth` | string | no | `regression` | one of `smoke`, `gate`, `regression`, `fault`, `customer`, `measure`, `canary`; becomes the pytest marker `depth_<value>`, for selecting with `-m`; a manifest without `depth:` is marked `depth_regression`. A manifest the loader refuses (a misspelt depth among other mistakes) is a collection error, reported whatever `-m` selects |
 | `diff_poll` | number | no | `2` | seconds between the reads of an `assert.diff` poll; must be greater than 0 |
-| `generate` | list | no | `[]` | run a data generator and place its output on the Striim server: entries `{kind, workload, dest, when}`. `kind` is `ggtrail` (GoldenGate trail files from a `workload.yaml`); `workload` is relative to `source_dir` (the test dir, or `example:`'s dir if set); `dest` is a server directory; `when` defaults to `post_start` |
+| `generate` | list | no | `[]` | run a data generator and place its output on the Striim server: entries `{kind, workload, dest, when}`. `kind` is `ggtrail` (GoldenGate trail files from a `workload.yaml`); `workload` is relative to `source_dir` (the test dir, or `example:`'s dir if set); `dest` is a server directory; `when` defaults to `post_start`; `on_agent: true` places the output on the agent (see `server_files:`) |
 
 `placement` is also a valid `xfail.tiers` entry. It is excluded from the default
 tiers and must be explicitly opted into: a failure to prove placement must not be
@@ -1916,8 +1916,34 @@ server_files:
   - file: fixtures/input.csv     # test-dir-relative
     dest: /tmp/input.csv         # server-side path (docker-cp'd or filesystem-copied, mode-aware)
     when: pre_deploy             # optional; pre_deploy (default) | post_start
+    on_agent: false              # optional; true places it on the agent instead
 ```
 Each entry needs `file` and `dest`; `when` must be `pre_deploy` or `post_start`.
+
+### `on_agent:` — a file on the agent
+
+A file goes to the app nodes (`slt-striim`, `slt-node`). A reader deployed to the agent
+(`IN ${SOURCE_GROUP}`) reads the agent's filesystem, so its input needs `on_agent: true`. The same
+key on a `generate:` entry places the generator's output there.
+
+<!-- snippet: fragment -->
+```yaml
+topology: cluster
+server_files:
+  - file: fixtures/input.csv
+    dest: /tmp/${NS}/input.csv
+    on_agent: true
+```
+
+- `on_agent` is `true` or `false` (default). `true` is refused at load unless `topology` is
+  `cluster`, the only topology with an agent.
+- The file is placed on the agent only, not on the app nodes.
+- Refused with `load:` (a jar is registered on the servers; an OP the agent needs is an `op:` entry
+  with `on_agent: true`) and in a `lifecycle:` case (its owned directory exists on the app nodes
+  only).
+- The ownership ledger does not record the agent copy. At setup the exact `dest` is removed from
+  the agent, so a `post_start` drop is new to a tailing reader; teardown leaves it in place.
+- Docker mode only: against your own Striim the case fails when it places the file.
 
 ### `load:` — a prebuilt jar
 
