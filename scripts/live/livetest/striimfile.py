@@ -28,6 +28,21 @@ class StriimFileError(Exception):
     pass
 
 
+def _check_agent(ctx, on_agent: bool) -> None:
+    # There is no agent container to reach outside the compose cluster.
+    if on_agent and getattr(ctx, "mode", None) != "docker":
+        raise StriimFileError(
+            "on_agent: a file on the agent needs the docker cluster; "
+            f"this run's Striim is {getattr(ctx, 'mode', None)!r}")
+
+
+def _nodes(on_agent: bool) -> tuple[str, ...]:
+    # The containers a docker call reaches: the app nodes by default, or with `on_agent` the agent
+    # alone (a `server_files:`/`generate:` entry with `on_agent: true`, for a reader deployed
+    # `IN ${SOURCE_GROUP}`, which reads its input from the agent's filesystem).
+    return (stack.agent_container(),) if on_agent else stack.app_nodes()
+
+
 def _check(path: str) -> str:
     if not _SAFE_PATH.match(path):
         raise StriimFileError(f"unsafe file path {path!r} (allowed: letters, digits, _ . / -)")
@@ -111,13 +126,16 @@ def _join_files(parts) -> str:
     return "".join(out)
 
 
-def read_server_files(ctx, path: str, run=None, read_timeout: float | None = None) -> str:
+def read_server_files(ctx, path: str, run=None, read_timeout: float | None = None,
+                      on_agent: bool = False) -> str:
     # Content of <path>'s FileWriter output (see _output_names) from the Striim server, file by
     # file and node by node (see _join_files); "" when none exists yet. A failed listing or read
     # raises StriimFileError. The read runs under the transfer bound (the whole output, however
     # large) unless `read_timeout` names another: a polling reader passes the query bound, so one
-    # hung read does not hold its poll for the transfer bound.
+    # hung read does not hold its poll for the transfer bound. `on_agent` reads the agent's
+    # filesystem instead of the app nodes' (see _nodes).
     _check(path)
+    _check_agent(ctx, on_agent)
     if run:
         read = run
     elif read_timeout is not None:
@@ -127,7 +145,7 @@ def read_server_files(ctx, path: str, run=None, read_timeout: float | None = Non
     run = run or dockercmd.run
     if ctx.mode == "docker":
         parts = []
-        for node in stack.app_nodes():
+        for node in _nodes(on_agent):
             files = _docker_output_files(run, node, path)
             if not files:
                 continue
@@ -149,7 +167,7 @@ def read_server_files(ctx, path: str, run=None, read_timeout: float | None = Non
     return _join_files(parts)
 
 
-def clear_server_dir(ctx, dest: str, run=None) -> None:
+def clear_server_dir(ctx, dest: str, run=None, on_agent: bool = False) -> None:
     # Empty the DIRECTORY holding `dest` on the server, so a re-run's reader does not pick up a
     # previous run's input. The counterpart of clear_server_files, which does this for a
     # FileWriter's output; a FileReader tailing a directory has the same problem in reverse, and
@@ -160,10 +178,11 @@ def clear_server_dir(ctx, dest: str, run=None) -> None:
     # path is test-scoped, and ensure_server_dir created it. Non-recursive, so a nested directory
     # is left alone. Best-effort, like the output side.
     _check(dest)
+    _check_agent(ctx, on_agent)
     parent = str(Path(dest).parent)
     run = run or dockercmd.run
     if ctx.mode == "docker":
-        for node in stack.app_nodes():
+        for node in _nodes(on_agent):
             run(["docker", "exec", node, "sh", "-c", f"rm -f {parent}/*"])
     else:
         for f in glob.glob(parent + "/*"):
@@ -174,27 +193,33 @@ def clear_server_dir(ctx, dest: str, run=None) -> None:
                 pass
 
 
-def ensure_server_dir(ctx, dest: str, run=None) -> None:
+def ensure_server_dir(ctx, dest: str, run=None, on_agent: bool = False) -> None:
     # mkdir -p the parent directory of `dest` on the server (so a FileReader watching it
     # sees the dir at deploy, even when the file itself is dropped later / post_start).
+    # `on_agent`: on the agent instead of the app nodes.
     _check(dest)
+    _check_agent(ctx, on_agent)
     parent = str(Path(dest).parent)
     run = run or dockercmd.run
     if ctx.mode == "docker":
-        for node in stack.app_nodes():
+        for node in _nodes(on_agent):
             run(["docker", "exec", node, "mkdir", "-p", parent])
     else:
         Path(parent).mkdir(parents=True, exist_ok=True)
 
 
-def place_server_file(ctx, src, dest: str, run=None) -> None:
+def place_server_file(ctx, src, dest: str, run=None, on_agent: bool = False) -> None:
     # Copy a local file `src` to `dest` on the server (both cluster nodes for docker, or
-    # the local fs for native). Creates the parent dir first.
+    # the local fs for native; the agent alone with `on_agent`). Creates the parent dir first.
     _check(dest)
-    ensure_server_dir(ctx, dest, run=run)
+    _check_agent(ctx, on_agent)
+    if on_agent:
+        ensure_server_dir(ctx, dest, run=run, on_agent=True)
+    else:
+        ensure_server_dir(ctx, dest, run=run)
     copy = run or dockercmd.transfer        # a seed of any size
     if ctx.mode == "docker":
-        for node in stack.app_nodes():
+        for node in _nodes(on_agent):
             r = copy(["docker", "cp", str(src), f"{node}:{dest}"])
             if getattr(r, "returncode", 1) != 0:
                 raise StriimFileError(
@@ -204,14 +229,16 @@ def place_server_file(ctx, src, dest: str, run=None) -> None:
         shutil.copy(str(src), dest)
 
 
-def clear_server_files(ctx, path: str, run=None) -> None:
+def clear_server_files(ctx, path: str, run=None, on_agent: bool = False) -> None:
     # Remove <path>'s FileWriter output (the same files read_server_files reads) on the
     # server so a re-run's assertion doesn't see a prior run's output (FileWriter appends
     # across runs). Nothing to remove is fine; a failed listing or removal raises.
+    # `on_agent`: on the agent instead of the app nodes.
     _check(path)
+    _check_agent(ctx, on_agent)
     run = run or dockercmd.run
     if ctx.mode == "docker":
-        for node in stack.app_nodes():
+        for node in _nodes(on_agent):
             files = _docker_output_files(run, node, path)
             if not files:
                 continue
@@ -226,6 +253,21 @@ def clear_server_files(ctx, path: str, run=None) -> None:
                 pass
             except OSError as e:
                 raise StriimFileError(f"removing {f} failed: {e}") from e
+
+
+def remove_agent_file(ctx, dest: str, run=None) -> None:
+    # Remove the exact file `dest` from the agent, if it is there. The setup-time reset of an
+    # `on_agent: true` server_files entry: the ownership ledger records the app nodes only, so an
+    # agent copy is not claimed there; this takes the ledger's place for the one path the entry
+    # names (test-scoped: a server_files dest carries ${NS} or ${TID}). A later post_start drop
+    # then appears to a tailing reader as new, as it does on the app nodes.
+    _check(dest)
+    run = run or dockercmd.run
+    _check_agent(ctx, True)
+    for node in _nodes(True):
+        r = run(["docker", "exec", node, "rm", "-f", "--", dest])
+        if getattr(r, "returncode", 0) != 0:
+            raise _fail(f"removing {dest}", node, r)
 
 
 # OP-written resume checkpoints, and why the framework has to delete them.

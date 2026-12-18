@@ -286,6 +286,10 @@ the last release; the release makes it that version's entry.
 
 **New**
 
+- **`server_files:` and `generate:` entries can place files on the agent.** `on_agent: true` puts
+  the file on the agent instead of the app nodes, for a reader deployed `IN ${SOURCE_GROUP}`. It
+  needs `topology: cluster` and is refused at load otherwise, with `load:`, and in a `lifecycle:`
+  case. See [`on_agent:`](docs/TEST-YAML.md#on_agent--a-file-on-the-agent).
 - **Public names for building and loading a module's jar from your own Python.**
   `inttest.plugin.op_build_lock(module)` and `op_build_lock_path(module)` give the integration
   engine's per-module build lock; `livetest.plugin.module_build_lock({"jar": module})` gives the
