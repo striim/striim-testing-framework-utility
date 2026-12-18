@@ -294,6 +294,14 @@ the last release; the release makes it that version's entry.
 
 **New**
 
+- **Per-case container CPU, memory, heap and GC in the sidecar (`SLT_RESOURCE_SAMPLING=1`).** One
+  `docker stats` stream for every container, and the Striim JVMs' JMX exporters every 5 s plus at each
+  window start, summarised per case into `deploy`, `run`, `work` and `case` windows under a new optional
+  `resources` key of the case's `.slt.json` record. Containers outside the stack under test are summed
+  into `foreign_cpu_percent`; the framework records it and withholds nothing. A passed diff or data
+  record gains `done_s`, the end of `run`. Refused in a parallel run and with `SLT_SERVICES_HOST` set.
+  Off by default, and the sidecar is unchanged when off. See
+  [ENGINE.md](docs/internals/ENGINE.md#resource-sampling).
 - **`server_files:` and `generate:` entries can place files on the agent.** `on_agent: true` puts
   the file on the agent instead of the app nodes, for a reader deployed `IN ${SOURCE_GROUP}`. It
   needs `topology: cluster` and is refused at load otherwise, with `load:`, and in a `lifecycle:`

@@ -472,7 +472,10 @@ def _format_data_failure(results: list) -> str:
 
 def assert_data(pg, specs: list[dict], basedir, timeout: int, poll: float = 2.0,
                  status_probe=None, *, db: str | None = None, progress=None,
-                 tokens: dict | None = None) -> list[dict]:
+                 tokens: dict | None = None, done_clock: float | None = None) -> list[dict]:
+    """`done_clock` (SLT_RESOURCE_SAMPLING only: the case's deploy start, a `time.monotonic()` value)
+    adds `done_s` to each passed record: when the first passing evaluation completed, before any
+    stable_seconds, in seconds after it."""
     goldens = [(_load_want(s, basedir, tokens) if "match" in s else (None, None)) for s in specs]
     # The clock starts at the first poll, as assert_diff's does (§85.3), and is reported only for
     # an exact `rows:` spec -- the one data shape with a finish line, so "time to reach it" means
@@ -484,6 +487,7 @@ def assert_data(pg, specs: list[dict], basedir, timeout: int, poll: float = 2.0,
     # read instead of missed because the first satisfying poll ended the assertion.
     stable_for = max((float(s.get("stable_seconds", 0)) for s in specs), default=0.0)
     passed_at = first_elapsed = None
+    done = {}                   # {"done_s": ...} with done_clock, from the first passing evaluation
 
     def failed_records(results):
         return [
@@ -526,7 +530,7 @@ def assert_data(pg, specs: list[dict], basedir, timeout: int, poll: float = 2.0,
                 return [
                     build_assertion_result(type="data", status="passed", spec=s, target=s["target"], db=db,
                                             detail=d or "ok", expected=exp, actual=act,
-                                            **({"elapsed_s": first_elapsed} if "rows" in s else {}))
+                                            **({"elapsed_s": first_elapsed} if "rows" in s else {}), **done)
                     for s, (ok, d, exp, act) in zip(specs, results)
                 ]
             if unread and now >= max(deadline, passed_at + stable_for):
@@ -537,6 +541,8 @@ def assert_data(pg, specs: list[dict], basedir, timeout: int, poll: float = 2.0,
             continue
         if detail is None:
             elapsed = time.monotonic() - started
+            if done_clock is not None:
+                done = {"done_s": started + elapsed - done_clock}
             if stable_for > 0:
                 passed_at, first_elapsed = time.monotonic(), elapsed
                 time.sleep(min(poll or 0.05, stable_for))
@@ -544,7 +550,7 @@ def assert_data(pg, specs: list[dict], basedir, timeout: int, poll: float = 2.0,
             return [
                 build_assertion_result(type="data", status="passed", spec=s, target=s["target"], db=db,
                                         detail=d or "ok", expected=exp, actual=act,
-                                        **({"elapsed_s": elapsed} if "rows" in s else {}))
+                                        **({"elapsed_s": elapsed} if "rows" in s else {}), **done)
                 for s, (ok, d, exp, act) in zip(specs, results)
             ]
         if time.monotonic() >= deadline:

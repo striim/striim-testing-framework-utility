@@ -2109,6 +2109,10 @@ that no longer equals (a late or duplicated row) fails the run. These reads are 
 counts, and a read that raises "not readable yet" counts neither way. The reported `elapsed_s` is
 still the time of the first pass. A typed `exact:` diff refuses `stable_seconds`.
 
+With `SLT_RESOURCE_SAMPLING=1` a passed diff or data record also carries `done_s`: the same first-pass
+point, in seconds after the case's deploy started. It ends the case's `run` and `work` windows in the
+sidecar's `resources` block ([ENGINE.md](internals/ENGINE.md#resource-sampling)).
+
 For a typed Spanner diff, both endpoints name the table within the selected
 service database, and every non-text column is declared. This checks counted
 rows rather than the legacy distinct text set:
