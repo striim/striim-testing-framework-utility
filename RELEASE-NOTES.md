@@ -297,6 +297,18 @@ the last release; the release makes it that version's entry.
 - **`INT_BIGTABLE_CREDENTIALS` names a real Cloud Bigtable key, validated like `INT_SPANNER_CREDENTIALS`.**
   Set, the project and instance must be given (no defaults) and the emulator settings, including
   `BIGTABLE_EMULATOR_HOST`, must be unset. The services still run the emulator; this only validates.
+- **Per-worker Spanner emulators for JDBC-only live cases.** A case with
+  `spanner_emulator: per_worker` gets its xdist worker's own emulator under `SLT_PARALLEL=1`
+  (`<prefix->slt-spanner-gw<N>`, ports `SLT_SPANNER_WORKER_GRPC_BASE_PORT`/`_REST_BASE_PORT` + N),
+  so it can run in the parallel pass: select it with
+  `-m "live and (not spanner or spanner_per_worker)"`. Only cases whose app reaches Spanner through
+  the `${SPANNER_*_URL}` JDBC tokens qualify; a Spanner reader or writer in the TQL is refused. The
+  worker removes its emulator when its session ends. Without the key nothing changes. The
+  integration engine does not have it yet. See
+  [ENGINE.md](docs/internals/ENGINE.md#parallel-runs-slt_parallel1).
+- **The live Spanner admin client dials the emulator its connection names.** It used to set
+  `SPANNER_EMULATOR_HOST` for the whole process on first use, so every later client in that
+  process reached the first emulator. The variable is now set only while a client is built.
 - **Per-case container CPU, memory, heap and GC in the sidecar (`SLT_RESOURCE_SAMPLING=1`).** One
   `docker stats` stream for every container, and the Striim JVMs' JMX exporters every 5 s plus at each
   window start, summarised per case into `deploy`, `run`, `work` and `case` windows under a new optional

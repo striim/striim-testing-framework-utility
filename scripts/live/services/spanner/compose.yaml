@@ -9,13 +9,16 @@
 # Parallel stacks: SLT_STACK_PREFIX namespaces the compose project (which owns the
 # network/volume names) and every container_name below — unset/empty, both interpolate
 # to today's exact names (see docs/internals/ENGINE.md "Parallel stacks").
-name: ${SLT_STACK_PREFIX:+${SLT_STACK_PREFIX}-}slt-spanner
+# SLT_SPANNER_WORKER_SUFFIX is set only by the engine (livetest/spanner_worker.py), for a
+# per-xdist-worker emulator (`spanner_emulator: per_worker`): it names a separate project and
+# container, slt-spanner-gw0 and so on. Unset, both names are unchanged.
+name: ${SLT_STACK_PREFIX:+${SLT_STACK_PREFIX}-}slt-spanner${SLT_SPANNER_WORKER_SUFFIX:+-${SLT_SPANNER_WORKER_SUFFIX}}
 services:
   slt-spanner:
     # Pinned for reproducibility (was untagged -> floating :latest); the emulator version
     # the live tier was validated against. Re-pin deliberately when upgrading.
     image: gcr.io/cloud-spanner-emulator/emulator:1.5.55
-    container_name: ${SLT_STACK_PREFIX:+${SLT_STACK_PREFIX}-}slt-spanner
+    container_name: ${SLT_STACK_PREFIX:+${SLT_STACK_PREFIX}-}slt-spanner${SLT_SPANNER_WORKER_SUFFIX:+-${SLT_SPANNER_WORKER_SUFFIX}}
     # Measured ceilings (a limits sampler re-derives them). mem_limit
     # raised to 2g after an OOMKill at 512m in a perf-tier run.
     cpus: ${SLT_SPANNER_CPUS:-1}
