@@ -444,6 +444,13 @@ the last release; the release makes it that version's entry.
 
 **Checks and fixes**
 
+- **Live failures after an OP-loader recovery restart are reported as downstream of it.** When an
+  `exclusive` serial run restarted the app nodes to clear a poisoned OP class loader and the
+  cluster did not come back, every later case failed on its own with `ConnectionResetError`. The
+  next case now waits up to 300 s for the cluster to accept connections; if it does not, it and
+  every later case fail at once with `[slt-downstream]`, naming the case that restarted the nodes
+  and when. A later failure on a connection error carries the same note, and the terminal summary
+  lists those cases under `OP-loader recovery`.
 - **Live-tier Spanner DDL is retried when the emulator refuses a concurrent schema change.** Cases
   run in parallel (`-n`) failed at DDL setup with `FAILED_PRECONDITION ... a concurrent schema change
   operation or read-write transaction is already in progress`. That refusal is now retried with
