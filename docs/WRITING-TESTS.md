@@ -336,7 +336,7 @@ In it, under `live/`:
 |---|---|
 | `stdout.log` | pytest's output: each phase as it ran, and the failure message |
 | `junit.xml` | the result per case, for CI |
-| `junit.slt.json` | each assertion's result and detail, or the skip reason |
+| `junit.slt.json` | each assertion's result and detail, or the skip reason; with `SLT_RESOURCE_SAMPLING=1`, each case's container CPU and memory and Striim heap and GC ([ENGINE.md](internals/ENGINE.md#resource-sampling)) |
 | `evidence/<case>/<run>/evidence.json` | the full record of the case, below |
 | `cluster-logs/` | the Striim nodes' logs, when the cluster never answered (Docker mode) |
 
