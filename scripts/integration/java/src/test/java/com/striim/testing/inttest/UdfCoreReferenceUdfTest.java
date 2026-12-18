@@ -32,9 +32,9 @@ import org.junit.jupiter.api.io.TempDir;
  * {@code UDF_VERSION} bump there broke the harness tier silently -- silently because this
  * tier does not run on every change. {@code ReferenceUdf} is the deliberately minimal
  * gold-shape exemplar (docs/TESTING-YOUR-JAVA.md); it exists to be stable, which is exactly what
- * a harness proof needs. Jar resolution now globs the SERIES rather than naming a version
- * ({@link ModuleJars#ensureFreshJarForSeries}), so even a bump here cannot recreate that
- * failure.
+ * a harness proof needs. Jar resolution globs the series of {@code STRIIM_HOME} rather than
+ * naming a version ({@link ModuleJars#ensureFreshJarForRelease}), so even a bump here cannot
+ * recreate that failure.
  *
  * <p>Gated on {@code STRIIM_HOME} because the module has {@code system}-scoped deps
  * (Platform/Common) that need a Striim install's {@code lib/} to BUILD. Running the
@@ -42,7 +42,6 @@ import org.junit.jupiter.api.io.TempDir;
  */
 class UdfCoreReferenceUdfTest {
 
-    private static final String SERIES = "5.4";
     private static final String MODULE = "java/UserDefinedFunctions/ReferenceUdf";
 
     private static Path referenceUdfJar() throws Exception {
@@ -52,7 +51,7 @@ class UdfCoreReferenceUdfTest {
         Path moduleDir = ModuleJars.findModuleDir(MODULE);
         assumeTrue(moduleDir != null,
                 "Could not locate " + MODULE + " from " + System.getProperty("user.dir"));
-        return ModuleJars.ensureFreshJarForSeries(moduleDir, SERIES);
+        return ModuleJars.ensureFreshJarForRelease(moduleDir);
     }
 
     @Test

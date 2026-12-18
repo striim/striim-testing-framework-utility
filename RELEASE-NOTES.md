@@ -283,6 +283,14 @@ the last release; the release makes it that version's entry.
   started beside it. A session that takes no lock, including a refused one, no longer tears down
   the services another session recorded. An xdist controller still takes it at configure; a
   refusal still exits 4.
+- **The Java shim's real-jar tests use the jar for `STRIIM_HOME`'s release.**
+  `IntegrationProcessorReferenceOpTest` and `UdfCoreReferenceUdfTest` call the new
+  `ModuleJars.ensureFreshJarForRelease`, which reads the series from the install's
+  `Platform-<version>.jar` and passes that release to Maven. Before, they asked for a `*-5.4.jar`
+  on every release, so on 5.2 they failed, or passed against a leftover 5.4 jar.
+  `ensureFreshJarForSeries` now refuses a series other than `STRIIM_HOME`'s and names it; a
+  project test that passes a fixed series should call `ensureFreshJarForRelease`. A build over
+  another series' jar runs `mvn clean package`. On 5.4 the same jar is used as before.
 
 **New**
 
