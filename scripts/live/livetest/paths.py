@@ -119,7 +119,8 @@ _INT_SERVICE_KEYS = (
 )
 # Service knobs no service.yaml names: SLT_PRE_UP=0 turns off every service's pre_up hook
 # (livetest.prestart, inttest.services.run_pre_up); SLT_SHARED_PROVISION=0 keeps a shared run from
-# starting a missing service (livetest.infra.resolve_service).
+# starting a missing service (livetest.infra.resolve_service). INT_BIGTABLE_CREDENTIALS is validated
+# (inttest.bigtablereal) but not yet read by the bigtable service.
 _SERVICE_EXTRA_KEYS = (
     "SLT_PG_FIXTURE_TIMEOUT", "SLT_SHARED_PROVISION",
     "SLT_PG_IDLE_TRANSACTION_TIMEOUT_MS", "INT_PG_IDLE_TRANSACTION_TIMEOUT_MS",
@@ -129,12 +130,14 @@ _SERVICE_EXTRA_KEYS = (
     "SLT_ENABLE_NODE_FAULTS", "SLT_STRIIM_HTTP_HOST_PORT", "SLT_STRIIM_HTTPS_HOST_PORT", "SLT_STRIIM_NODE_HTTP_HOST_PORT",
     "SLT_STRIIM_JMX_HOST_PORT", "SLT_STRIIM_DEBUG_HOST_PORT", "SLT_STRIIM_DEBUG", "SLT_BIND_ADDRESS",
     "SLT_STRIIM_NODE_JMX_HOST_PORT", "SLT_STRIIM_AGENT_JMX_HOST_PORT",
+    "INT_BIGTABLE_CREDENTIALS",
 )
 SERVICE_KEYS = _LIVE_SERVICE_KEYS + _INT_SERVICE_KEYS + _SERVICE_EXTRA_KEYS
 _ALIASES = {"STRIIM_PASS": ("STRIIM_PASS", "STRIIM_PASSWORD")}
 # The KEYS that name locations; only these are made absolute against the .env's dir.
 _PATH_KEYS = ("SLT_FRAMEWORK_HOME", "SLT_PROJECT_ROOT", "SLT_LIVE_CASES", "SLT_INT_CASES",
-              "SLT_SERVICES_DIR", "SLT_INT_SERVICES_DIR", "SLT_STATE_DIR", "INT_SPANNER_CREDENTIALS")
+              "SLT_SERVICES_DIR", "SLT_INT_SERVICES_DIR", "SLT_STATE_DIR", "INT_SPANNER_CREDENTIALS",
+              "INT_BIGTABLE_CREDENTIALS")
 # The path KEYS that may name several locations (an os.pathsep list).
 _LIST_PATH_KEYS = ("SLT_LIVE_CASES",)
 

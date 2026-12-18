@@ -266,6 +266,12 @@ SERVICE_EXTRAS = {
     "SLT_GCS_EXTERNAL_URL": (None, "The URL the emulator gives out for its own objects."),
     "INT_GCS_EXTERNAL_URL": (None, "The URL the emulator gives out for its own objects."),
     "SLT_GCS_PUBLIC_HOST": (None, "The host name the emulator gives out for its own objects."),
+    "INT_BIGTABLE_CREDENTIALS": (None,
+        "Your own instance: path of a service-account key file (in `.env`, relative to its folder). Set, "
+        "the settings are validated as real Cloud Bigtable (`INT_BIGTABLE_PROJECT` and "
+        "`INT_BIGTABLE_INSTANCE` required, no default; `INT_BIGTABLE_HOST`/`PORT` and "
+        "`BIGTABLE_EMULATOR_HOST` must be unset). Validation only for now: the services still run the "
+        "emulator (`inttest/bigtablereal.py`)."),
 }
 # Set by the framework for its own processes: (names, what they carry).
 FRAMEWORK_SET = (
