@@ -108,6 +108,12 @@ public final class IntegrationProcessor {
          */
         public TargetSpec target;
         /**
+         * Optional {@code app:} block (docs/INTEGRATION-TESTS.md). When present, {@code opJar} is
+         * driven through its Open Processor App ({@link AppCore}) rather than its core, and
+         * {@code outputFile} receives an {@link AppReport}.
+         */
+        public AppSpec app;
+        /**
          * Optional {@code assert.jmx:} block (docs/INTEGRATION-TESTS.md). When present, the
          * op's MBean is built, registered and snapshotted after the input loop, before {@code
          * close()}, into {@link JmxSpec#outputFile}. OP cases only.
@@ -202,6 +208,14 @@ public final class IntegrationProcessor {
                     + ScriptedPositions.KEY + "', which only a target: case with positions: true"
                     + " hands to the module. Remove it, or drive the module as a target.");
         }
+        if (request.app != null) {
+            AppReport report = AppCore.drive(new File(request.opJar), request.properties,
+                    waEventsOnly(input, "an app: case"), request.types, request.passwordProperties,
+                    request.namespace, request.sourceName, request.app);
+            Files.writeString(Path.of(request.outputFile),
+                    new ObjectMapper().writeValueAsString(report));
+            return;
+        }
         if (request.target != null) {
             // A target emits nothing, so the output file carries the run REPORT -- what the writer
             // acked and the position it reports durable. The third observable output, the target
@@ -256,7 +270,8 @@ public final class IntegrationProcessor {
 
         String distributionId = target.distributionId == null ? "inttest" : target.distributionId;
         TargetCore core = TargetCore.build(targetJar, properties, passwordProperties, distributionId,
-                sourceTypes, target.withPositions());
+                sourceTypes, target.withPositions(),
+                target.modelsAppManager() ? new AppManagerRecord() : null);
         TargetReport report = new TargetReport();
         try {
             int next = 0;
@@ -264,6 +279,9 @@ public final class IntegrationProcessor {
             Map<com.webaction.uuid.UUID, Long> durable = Map.of();
             final java.util.Set<Integer> fired = new java.util.HashSet<>();
             final java.util.Set<Integer> midRunFired = new java.util.HashSet<>();
+            final java.util.Set<Integer> failedStopFired = new java.util.HashSet<>();
+            // By entry, not by ordinal: two entries may share an ordinal, and each fires once.
+            final java.util.Set<Integer> injected = new java.util.HashSet<>();
             while (next < input.size()) {
                 int index = next;
                 boolean firstPass = index >= highWater;
@@ -298,6 +316,42 @@ public final class IntegrationProcessor {
                 if (target.midRunAfter != null && target.midRunAfter.contains(next)
                         && midRunFired.add(next)) {
                     awaitMidRunSql(target, next);
+                }
+
+                // After the mid-run SQL and before a restart at the same ordinal: "fail a
+                // background thread, then restart" is the shape that shows a new start reports a
+                // new failure, since a component reports once per start.
+                if (target.backgroundFailures != null) {
+                    for (int b = 0; b < target.backgroundFailures.size(); b++) {
+                        final BackgroundFailureSpec spec = target.backgroundFailures.get(b);
+                        if (spec.after == next && injected.add(b)) {
+                            core.injectBackgroundFailure(spec, next);
+                            report.backgroundFailuresInjected++;
+                        }
+                    }
+                }
+
+                // R17 path B: a STOP that failed elsewhere, then RESUME. The writer is not closed
+                // or re-inited; the source replays from the checkpoint into the same instance,
+                // and only the writer can tell the replay from new data. The Target's own filter
+                // is not rebuilt either (its start returned at once), so `durable` stays what the
+                // last real start made it, and the replay starts AT the durable position.
+                if (target.failedStopAfter != null && target.failedStopAfter.contains(next)
+                        && failedStopFired.add(next)) {
+                    core.failStopAndResume();
+                    report.failedStops++;
+                    final Map<com.webaction.uuid.UUID, Long> from =
+                            scripted.durable(core.endpointCheckpoint());
+                    scripted.requireReached(from, highWater);
+                    int resume = highWater;
+                    for (int i = 0; i < highWater; i++) {
+                        if (!scripted.below(i, from)) {
+                            resume = i;
+                            break;
+                        }
+                    }
+                    next = resume;
+                    continue;
                 }
 
                 if (target.restartAfter == null || !target.restartAfter.contains(next)
@@ -339,6 +393,9 @@ public final class IntegrationProcessor {
             // reading them earlier would report a PROCESSED of zero for a run that wrote
             // everything, which is precisely the misreading §43.24 is about.
             report.monitor = core.monitorEvents();
+            report.appManager = core.appManagerReports();
+            report.restartsInPlace = core.stopFlagClears();
+            report.stopFlagSetAtEnd = core.stopFlagSet();
             // What the writer handed to the exception store, with each event named by
             // its ordinal in the input so a case can say which source events a skipped row
             // carried. Identity, not equality: the writer hands over the very objects it was fed.
@@ -406,6 +463,47 @@ public final class IntegrationProcessor {
                             + " between 1 and that count: the driver gates AFTER feeding that many,"
                             + " so an ordinal beyond the stream never fires and the SQL would"
                             + " silently never run.");
+                }
+            }
+        }
+        if (target.failedStopAfter != null) {
+            for (final Integer point : target.failedStopAfter) {
+                if (point == null || point < 1 || point > input.size()) {
+                    throw new IllegalArgumentException("target.failed_stop_after names ordinal "
+                            + point + " but the case feeds " + input.size() + " event(s). It must"
+                            + " be between 1 and that count.");
+                }
+                if (target.restartAfter != null && target.restartAfter.contains(point)) {
+                    throw new IllegalArgumentException("target.failed_stop_after and"
+                            + " target.restart_after both name ordinal " + point + ": a failed"
+                            + " STOP leaves the writer running and a restart closes it, so the"
+                            + " two cannot happen at one point.");
+                }
+            }
+            if (!target.withPositions()) {
+                throw new IllegalArgumentException("target.failed_stop_after needs positions:"
+                        + " true. A writer tells a replay from new data by its position; with none"
+                        + " the replay is indistinguishable and the case proves nothing.");
+            }
+        }
+        if (target.backgroundFailures != null && !target.backgroundFailures.isEmpty()) {
+            if (!target.modelsAppManager()) {
+                throw new IllegalArgumentException("target.background_failure needs the application"
+                        + " manager modelled (assert.app_manager): without it the stand-in refuses"
+                        + " the writer's report, and nothing would say whether one was made.");
+            }
+            for (final BackgroundFailureSpec spec : target.backgroundFailures) {
+                if (spec == null || spec.after < 1 || spec.after > input.size()) {
+                    throw new IllegalArgumentException("target.background_failure names ordinal "
+                            + (spec == null ? null : spec.after) + " but the case feeds "
+                            + input.size() + " event(s). It must be between 1 and that count.");
+                }
+                final String route = spec.route();
+                if (!BackgroundFailureSpec.VIA_THREAD.equals(route)
+                        && !BackgroundFailureSpec.VIA_EXECUTOR.equals(route)) {
+                    throw new IllegalArgumentException("target.background_failure via must be '"
+                            + BackgroundFailureSpec.VIA_THREAD + "' or '"
+                            + BackgroundFailureSpec.VIA_EXECUTOR + "', got '" + route + "'");
                 }
             }
         }

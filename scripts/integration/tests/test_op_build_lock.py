@@ -108,3 +108,14 @@ def test_the_harness_jar_builds_under_its_lock_and_is_rechecked_inside_it(monkey
     monkeypatch.setattr(harness, "_candidate_jars", lambda: next(calls))
     assert harness.ensure_harness_jar() == jar
     assert seen["held"], "the harness was built without its lock held"
+
+
+def test_the_public_lock_is_the_engines_lock(isolated):
+    # Test repos take op_build_lock around their own build_jar; it must be the file the engine holds.
+    ref = "java/OpenProcessors/SomeOp"
+    assert plugin._op_build_lock_path is plugin.op_build_lock_path
+    lock = plugin.op_build_lock(ref)
+    assert lock.lock_file == str(plugin.op_build_lock_path(ref))
+    with lock:
+        assert _held_by_another_process(plugin.op_build_lock_path(ref))
+    assert not _held_by_another_process(plugin.op_build_lock_path(ref))

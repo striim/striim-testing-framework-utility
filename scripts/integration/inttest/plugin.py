@@ -395,10 +395,25 @@ def _compose_lock_path() -> Path:
     return _host_lock_path(".int-compose.lock")
 
 
-def _op_build_lock_path(op_jar_ref: str) -> Path:
+def op_build_lock_path(op_jar_ref: str) -> Path:
+    """The path of a module's integration build lock (a module path or its pom.xml).
+
+    Public, with op_build_lock: a test repo's own pytest file that builds a module's jar takes it
+    around `opartifacts.build_jar`, so it does not tear a jar the module's cases are building."""
     # One lock per module, so different modules still build in parallel.
     return _state_root() / _int_state_name(
         f".int-op-build-{opartifacts_mod.module_name(op_jar_ref)}.lock")
+
+
+_op_build_lock_path = op_build_lock_path     # the earlier private name; kept for callers
+
+
+def op_build_lock(op_jar_ref: str) -> FileLock:
+    """The module's integration build lock, the one the engine holds while it builds the jar.
+
+        with op_build_lock(module):
+            jar = opartifacts.build_jar(module, release).path"""
+    return FileLock(str(_op_build_lock_path(op_jar_ref)))
 
 
 @contextlib.contextmanager
@@ -459,7 +474,9 @@ def _acquire_session_lock(config) -> None:
     a session that borrowed an already-running service has it destroyed -- `docker compose
     down -v`, volume included -- when the owner finishes.
 
-    Skipped for `--collect-only` (it touches no service), for xdist workers (they are one
+    Taken once collection shows a selected item that reaches a service
+    (`_start_session_if_needed`), or at configure by an xdist controller, which collects
+    nothing. Skipped for `--collect-only` (it touches no service), for xdist workers (they are one
     session with the controller), and under `INT_ALLOW_CONCURRENT_SESSIONS` for anyone who
     has read the above and means it.
     """
@@ -693,6 +710,9 @@ def pytest_sessionfinish(session, exitstatus):
         session.exitstatus = pytest.ExitCode.OK
     if os.environ.get("PYTEST_XDIST_WORKER"):
         return  # a worker, not the controller -- see live's plugin.py for the same guard
+    stash = getattr(session.config, "stash", None)
+    if stash is not None and stash.get(_NO_SERVICE_SESSION, False):
+        return  # took no session lock, started nothing; the record belongs to the lock's holder
     if _docker_mod is None or not _started_registry().exists():
         return
     lock = _compose_filelock()
@@ -1130,11 +1150,9 @@ def cleanup_spanner(request):
 #     idempotent and safe under concurrent callers -- docs/internals/INTEGRATION-ENGINE.md#token-isolation
 #     §4.1), objects distinguished by a per-test `${TID}` table-name prefix rather
 #     than a per-test schema -- the same model scripts/live's own Postgres uses,
-#     and the same model this tier already uses for Oracle/Spanner below. Serial:
-#     ensure_setup + a whole-schema reset (PgAdmin.reset_schemas) gives a clean
-#     slate; parallel: that whole-schema DROP would clobber a sibling worker's
-#     tables, so wipe only THIS test's `${TID}`-prefixed tables
-#     (PgAdmin.reset_test_objects). ddl:/seed: keep running through
+#     and the same model this tier already uses for Oracle/Spanner below. Setup
+#     and teardown wipe only THIS test's `${TID}`-prefixed tables
+#     (PgAdmin.reset_test_objects), serial or parallel. ddl:/seed: keep running through
 #     dbroutes.run_sql_file's existing `SET search_path` (unchanged) --
 #     ${POSTGRES_SOURCE_SCHEMA}/${POSTGRES_TARGET_SCHEMA} are no longer overridden
 #     per-test; they stay at their fixed qasource/qatarget defaults.
@@ -1142,13 +1160,10 @@ def cleanup_spanner(request):
 #     docstring above), so ddl:/seed: keep running in the route user's own
 #     QASOURCE/QATARGET schema, table-name-prefixed with `${TID_ORACLE}` --
 #     `${ORACLE_SOURCE_SCHEMA}.${TID_ORACLE}CUSTOMERS`, the same convention
-#     services/oracle/sql/templates.sql and scripts/live already use. `${TID_ORACLE}`
-#     keeps its documented SPEC §6 serial-empty/parallel-nonempty contract: a serial
-#     run's table stays unprefixed (same as every other requires:-tagged fixture run
-#     serially, self-healing via DROP TABLE IF EXISTS in ddl:), and teardown only
-#     drops (revives `_drop_oracle_tables_with_prefix` above) a PARALLEL run's
-#     `${TID_ORACLE}`-prefixed tables -- mirroring Spanner's identical serial-empty/
-#     parallel-nonempty prefix-drop below, and now Postgres's too.
+#     services/oracle/sql/templates.sql and scripts/live already use. Teardown
+#     drops this test's `${TID_ORACLE}`-prefixed tables (`_drop_oracle_tables_with_prefix`
+#     above), as Spanner's drops its `${TID}`-prefixed ones. Both tokens are never
+#     empty, serial runs included.
 #
 # All three only run when the test's requires: actually names the service -- a
 # smoke/no-ddl test with no requires: touches neither, doing nothing DB-side.
@@ -1561,9 +1576,18 @@ def pytest_configure(config):
         except ValueError as e:
             raise pytest.UsageError(str(e)) from None
 
-    # Refuse a second concurrent session against this checkout -- see the docstring, which
-    # records what two of them actually do to each other. AFTER the parallel guard above so
-    # a misuse of -n still reports the more specific message.
+    # An xdist controller collects nothing, so it cannot wait for pytest_collection_finish: it
+    # starts the session here, AFTER the parallel guard above so a misuse of -n still reports the
+    # more specific message. Any other process starts it once collection shows it needs one.
+    if (nprocs or (dist and dist != "no")) and not os.environ.get("PYTEST_XDIST_WORKER"):
+        _start_service_session(config)
+    _install_case_records(config)
+
+
+def _start_service_session(config) -> None:
+    """Refuse a second concurrent session (see `_acquire_session_lock`'s docstring, which records
+    what two of them do to each other), then clear the provision registry. Both only once this
+    process holds the lock: a session that is refused, or needs no service, touches neither."""
     _acquire_session_lock(config)
 
     # Clear the ensure_provisioned_once registry once per run, on the CONTROLLER
@@ -1578,7 +1602,38 @@ def pytest_configure(config):
     if paths_mod.flag("SLT_PARALLEL") and not os.environ.get("PYTEST_XDIST_WORKER"):
         if _docker_mod is not None:
             _docker_mod.clear_provision_registry()
-    _install_case_records(config)
+
+
+#: Set on a session that took no session lock because it selected no item that reaches a service,
+#: or because another session holds it. Such a session started nothing, so it tears nothing down:
+#: the started-services record it would read belongs to the session that holds the lock.
+_NO_SERVICE_SESSION = pytest.StashKey[bool]()
+
+
+def _reaches_a_service(item) -> bool:
+    """`integration` and `docker` mark the items that start services; a service marker alone also
+    reaches one (the autouse cleanup fixtures connect for it)."""
+    names = {"integration", "docker", "postgres", "oracle", "spanner", "gcs"}
+    if _docker_mod is not None:
+        names |= set(_docker_mod.SUPPORTED_SERVICES)
+    return any(item.get_closest_marker(name) for name in names)
+
+
+def _start_session_if_needed(session) -> None:
+    """Take the session lock only when a SELECTED item (after `-m`, `-k` and this plugin's own
+    filters) reaches a service. A run of unit tests alone -- a project's hermetic gate that loads
+    this plugin -- then neither waits for nor blocks a real session on the same stack."""
+    config = session.config
+    if _session_lock is not None:
+        return                      # this process already holds it (an xdist controller)
+    if not any(_reaches_a_service(item) for item in session.items):
+        config.stash[_NO_SERVICE_SESSION] = True
+        return
+    try:
+        _start_service_session(config)
+    except pytest.UsageError:
+        config.stash[_NO_SERVICE_SESSION] = True
+        raise
 
 
 def _install_case_records(config) -> None:
@@ -1890,7 +1945,10 @@ _VARIANTS_SEEN = pytest.StashKey[dict]()
 def pytest_collection_finish(session):
     """`INT_VARIANT` narrows every variants case to the variant it names. A name that matched no
     variant of any collected case dropped them all and exited 0 without a word, which reads as a
-    passing run of fewer cases: it is a usage error. Otherwise one line says what was narrowed."""
+    passing run of fewer cases: it is a usage error. Otherwise one line says what was narrowed.
+
+    First, though, the session lock: `_start_session_if_needed`."""
+    _start_session_if_needed(session)
     only = manifest_mod._only_variant()
     if not only:
         return
@@ -2003,7 +2061,7 @@ class IntYamlItem(pytest.Item):
         # provides: map (SPEC §6). ${OP_JAR}/${OP_NAME} are assembled for parity/Phase 3
         # convenience even though no test.yaml key references them (SPEC §6 note). ---
         parallel = _parallel(os.environ)
-        tok = _build_tokens(m.dir, m.requires, parallel=parallel)
+        tok = _build_tokens(m.dir, m.requires)
         tok.setdefault("OP_JAR", str(artifact.path))
         tok.setdefault("OP_NAME", artifact.op_name)
         self.tokens = tok
@@ -2026,33 +2084,25 @@ class IntYamlItem(pytest.Item):
             if "postgres" in self.requires:
                 # Fixed qasource/qatarget schemas, per-test isolation by ${TID}
                 # table prefix -- same model as Oracle/Spanner in this tier and as
-                # scripts/live's own Postgres. Serial: ensure_setup + whole-schema
-                # reset gives a clean slate; ensure_setup runs unconditionally,
-                # once per test, since a serial run has no concurrent sibling to
-                # contend with. Parallel: that whole-schema DROP would clobber a
-                # sibling worker's tables, so wipe only THIS test's ${TID}-prefixed
-                # tables -- and run ensure_setup through ensure_provisioned_once
-                # (docs/internals/INTEGRATION-ENGINE.md#token-isolation) rather than
-                # unconditionally: still safe without it (pgclient.PgAdmin.
-                # ensure_setup's retry makes uncoordinated concurrent callers
-                # correct), but with N xdist workers all calling it once per test
-                # this removes the GRANT CONNECT contention (and its retries)
-                # instead of just absorbing it.
+                # scripts/live's own Postgres. ${TID} is never empty, so serial and
+                # parallel runs alike wipe only THIS test's ${TID}-prefixed tables;
+                # nothing drops the shared schemas. Parallel runs ensure_setup through
+                # ensure_provisioned_once (docs/internals/INTEGRATION-ENGINE.md#token-isolation):
+                # still safe without it (pgclient.PgAdmin.ensure_setup's retry makes
+                # uncoordinated concurrent callers correct), but with N xdist workers
+                # all calling it once per test this removes the GRANT CONNECT
+                # contention (and its retries) instead of just absorbing it.
                 pg = _pg_admin(tok, role="source")
                 if parallel:
                     _docker_mod.ensure_provisioned_once("postgres-setup", pg.ensure_setup)
-                    pg.reset_test_objects(tok["TID"])
                 else:
                     pg.ensure_setup()
-                    pg.reset_schemas()
+                pg.reset_test_objects(tok["TID"])
                 self._pg_admin = pg  # only recorded once setup succeeded
             if "oracle" in self.requires:
-                # ${TID_ORACLE}, NOT a separate always-non-empty token: matches
-                # services/oracle/sql/templates.sql's and scripts/live's own
-                # convention (${ORACLE_SOURCE_SCHEMA}.${TID_ORACLE}<name>), and its
-                # documented serial-empty contract is fine here -- a serial run's
-                # prefix-drop is `None`/no-op below, same as Spanner, relying on
-                # ddl:'s own DROP TABLE IF EXISTS for serial-mode self-healing.
+                # ${TID_ORACLE}: matches services/oracle/sql/templates.sql's and
+                # scripts/live's own convention (${ORACLE_SOURCE_SCHEMA}.${TID_ORACLE}<name>).
+                # Never empty, so teardown drops this test's prefix in serial runs too.
                 self._oracle_prefix = tok["TID_ORACLE"] or None
             if "spanner" in self.requires:
                 # Unlike Postgres/Oracle (a real admin connection, so a whole-
@@ -2119,7 +2169,8 @@ class IntYamlItem(pytest.Item):
             # and exported above. Before any drive, and the only assertion of a case without one. ---
             if m.assert_.junit is not None:
                 self._run_junit(m)
-                if m.assert_.expect_error is None and m.target is None and not m.assert_.data:
+                if (m.assert_.expect_error is None and m.target is None and m.app is None
+                        and not m.assert_.data):
                     return
 
             # --- 6. Assertions. ---
@@ -2140,6 +2191,11 @@ class IntYamlItem(pytest.Item):
                 # Absent `matrix:` this is a single pass with no overrides -- the existing
                 # behaviour, expressed rather than special-cased.
                 self._drive_runs(m, tok, self._run_target_case)
+                return
+
+            # An Open Processor's App, driven as the platform drives it: its report and its log.
+            if m.app is not None:
+                self._drive_runs(m, tok, self._run_app_case)
                 return
 
             # assert.data drives IntegrationProcessor (SPEC §7) per {input, match} entry
@@ -2266,7 +2322,8 @@ class IntYamlItem(pytest.Item):
                             waevent_mod.compare(emitted, expected,
                                                 ignore_fields=spec.ignore_fields,
                                                 project=spec.project,
-                                                sort_by=spec.sort_by)
+                                                sort_by=spec.sort_by,
+                                                relabel_fields=spec.relabel_fields)
                         except AssertionError as mismatch:
                             # Re-raised with the permutation named. With N runs behind one
                             # expectation, a diff that does not say which combination produced it
@@ -2339,7 +2396,12 @@ class IntYamlItem(pytest.Item):
 
         # An op: case without target: has no input for the failure path (load refuses `data:`
         # beside expect_error), so only a refusal at construction or start can be asserted there.
-        raw_input = Path(m.target.input_path).read_text() if m.target is not None else "[]"
+        if m.target is not None:
+            raw_input = Path(m.target.input_path).read_text()
+        elif m.app is not None and m.app.input_path is not None:
+            raw_input = Path(m.app.input_path).read_text()
+        else:
+            raw_input = "[]"
         input_events = waevent_mod.load(tokens_mod.render(raw_input, tok))
 
         try:
@@ -2347,7 +2409,7 @@ class IntYamlItem(pytest.Item):
                 self.artifact.path, props, input_events, types=(m.types or None),
                 password_properties=(m.password_properties or None),
                 udf=m.udf, source=m.source, target=m.target, timeout=m.timeout, cwd=m.dir,
-                on_mid_run=self._mid_run_callback(m, tok, variant))
+                on_mid_run=self._mid_run_callback(m, tok, variant), app=m.app)
         except harness_mod.HarnessError as e:
             if "no `java` executable found" in str(e):
                 _env_skip("env", f"{m.name}: {e}")
@@ -2522,6 +2584,41 @@ class IntYamlItem(pytest.Item):
             f"{m.name}{at}: assert.expect_log did not find {missing!r} in what the operator "
             f"logged.\n--- last 1500 chars of the operator's output ---\n{tail}")
 
+    def _run_app_case(self, m, overrides: dict | None = None, variant=None) -> None:
+        """Drive an `app:` case: start the Open Processor's App as the platform does, feed it
+        `app.input` as one batch, hold it for `app.await_log`, close it; then assert what it sent
+        (`assert.sent`) and what it logged (`assert.expect_log`)."""
+        try:
+            harness_mod.ensure_harness_jar()
+        except harness_mod.HarnessError as e:
+            _env_skip("build", f"{m.name}: cannot build the inttest harness jar: {e}")
+
+        tok = self._variant_tokens(variant)
+        props = {k: tokens_mod.render(v, tok) for k, v in m.properties.items()}
+        props.update(overrides or {})
+        if "ConfigFile" in props:
+            props["ConfigFile"] = render_config_file(props["ConfigFile"], tok)
+        at = _run_label(variant, overrides)
+        raw_input = Path(m.app.input_path).read_text() if m.app.input_path is not None else "[]"
+        input_events = waevent_mod.load(tokens_mod.render(raw_input, tok))
+
+        log_sink: list = []
+        try:
+            report = harness_mod.drive(
+                self.artifact.path, props, input_events, types=(m.types or None),
+                password_properties=(m.password_properties or None),
+                timeout=m.timeout, cwd=m.dir, log_sink=log_sink, app=m.app)
+        except harness_mod.HarnessError as e:
+            if "no `java` executable found" in str(e):
+                _env_skip("env", f"{m.name}: {e}")
+            raise harness_mod.HarnessError(f"{m.name}{at}: {e}") from None
+
+        self._assert_expect_log(m, at, log_sink)
+        if m.assert_.sent is not None and report.get("eventsSent") != m.assert_.sent:
+            pytest.fail(
+                f"{m.name}{at}: assert.sent expected the App to send {m.assert_.sent} event(s) "
+                f"but it sent {report.get('eventsSent')}.\n  app report: {json.dumps(report)}")
+
     def _run_target_case(self, m, overrides: dict | None = None, variant=None) -> None:
         """Drive a `target:` case: feed the writer, then assert the database it wrote.
 
@@ -2589,7 +2686,9 @@ class IntYamlItem(pytest.Item):
         # restarting would otherwise report an ack mismatch, which points at the writer's ack path
         # rather than at the restart that never happened.
         for key, field, what in (("restarts", "restarts", "restart(s)"),
-                                 ("replayed", "eventsReplayed", "replayed event(s)")):
+                                 ("replayed", "eventsReplayed", "replayed event(s)"),
+                                 ("restarts_in_place", "restartsInPlace",
+                                  "restart(s) in place after a failed STOP")):
             expected = getattr(m.assert_, key)
             if expected is not None and report.get(field) != expected:
                 pytest.fail(
@@ -2677,6 +2776,35 @@ class IntYamlItem(pytest.Item):
                     f"  A skipped row that never reaches the store is unrecoverable; a clean row "
                     f"that does is reported as a failure it did not have.")
 
+        if m.assert_.app_manager is not None:
+            self._assert_app_manager(m, at, report)
+
+
+    @staticmethod
+    def _assert_app_manager(m, at, report) -> None:
+        """`assert.app_manager:` against the run report's `appManager` (what the writer told the
+        application manager), entry by entry and in order: `exception` equals the reported class's
+        full or simple name, `message` is a substring of its message."""
+        expected = m.assert_.app_manager
+        got = report.get("appManager") or []
+        problems = []
+        if len(got) != len(expected):
+            problems.append(f"expected {len(expected)} report(s), the writer made {len(got)}")
+        for i, (want, made) in enumerate(zip(expected, got)):
+            name = made.get("exception") or ""
+            if "exception" in want and want["exception"] not in (name, name.rsplit(".", 1)[-1]):
+                problems.append(f"report {i + 1}: exception {name!r}, expected {want['exception']!r}")
+            if "message" in want and want["message"] not in (made.get("message") or ""):
+                problems.append(f"report {i + 1}: message {made.get('message')!r} does not contain "
+                                f"{want['message']!r}")
+        if problems:
+            pytest.fail(
+                f"{m.name}{at}: assert.app_manager differs from what the writer told the "
+                f"application manager:\n  " + "\n  ".join(problems)
+                + f"\n  reports: {json.dumps(got)}\n"
+                f"  injected background failures: {report.get('backgroundFailuresInjected')}\n"
+                f"  A background thread that ends without a report leaves the application RUNNING "
+                f"over a component that has stopped part of its work.")
 
     def _mid_run_callback(self, m, tok, variant=None):
         """The `mid_run:` SQL runner, or None when the case declares none.
@@ -2873,10 +3001,7 @@ class IntYamlItem(pytest.Item):
             # which stays in place too as defense-in-depth (e.g. cleaning up
             # after a kept run).
             try:
-                if _parallel(os.environ):
-                    self._pg_admin.reset_test_objects(self.tokens["TID"])
-                else:
-                    self._pg_admin.reset_schemas()
+                self._pg_admin.reset_test_objects(self.tokens["TID"])
             except Exception as e:  # noqa: BLE001 - teardown must not mask the real outcome
                 _teardown_leak(self, "reset Postgres test objects", e)
         if self._oracle_prefix is not None:
@@ -2885,13 +3010,8 @@ class IntYamlItem(pytest.Item):
             except Exception as e:  # noqa: BLE001
                 _teardown_leak(self, f"drop Oracle tables prefixed {self._oracle_prefix!r}", e)
         if self._spanner_prefix is not None:
-            # Only drops this test's ${TID}-prefixed tables (mirrors scripts/live's
-            # _DDL_TEARDOWN_PREFIX_TOKENS behavior for spanner) -- deliberately NOT
-            # live's serial-mode drop-everything fallback (prefix=""): ${TID} is
-            # empty in serial runs by design (tokens.py), and a blanket drop of every
-            # user table in a long-lived INT_KEEP_SERVICES emulator is a footgun with
-            # no upside here. Accepted consequence: a serial run drops nothing, so
-            # spanner DDL fixtures must be self-healing (DROP TABLE IF EXISTS).
+            # Only drops this test's ${TID}-prefixed tables, in serial runs too
+            # (${TID} is never empty), never every user table of the shared emulator.
             from . import spanneradmin as spanneradmin_mod
 
             try:
@@ -3120,8 +3240,7 @@ class PerfYamlItem(pytest.Item):
         # performance fixture's ${...} tokens too, the same way IntYamlItem already
         # renders assert.data[].input/match -- a performance fixture referencing e.g.
         # ${TID} must not silently reach the operator as the literal token text. ---
-        parallel = _parallel(os.environ)
-        tok = _build_tokens(m.dir, m.requires, parallel=parallel)
+        tok = _build_tokens(m.dir, m.requires)
         tok.setdefault("OP_JAR", str(artifact.path))
         tok.setdefault("OP_NAME", artifact.op_name)
         # A variant's values may themselves carry `${...}` (`V_URL: '${POSTGRES_URL}'` is the
@@ -3319,18 +3438,12 @@ class PerfYamlItem(pytest.Item):
             # §4.5). _reset_once already reset before every measured iteration;
             # this is the final drop so a passing run leaves nothing behind.
             try:
-                pg = _pg_admin(self.tokens, role="source")
-                if _parallel(os.environ):
-                    pg.reset_test_objects(self.tokens["TID"])
-                else:
-                    pg.reset_schemas()
+                _pg_admin(self.tokens, role="source").reset_test_objects(self.tokens["TID"])
             except Exception as e:  # noqa: BLE001 - teardown must not mask the real outcome
                 _teardown_leak(self, "reset Postgres test objects", e)
         if "oracle" in m.requires and hasattr(self, "tokens"):
-            # ${TID_ORACLE}, NOT ${TID_ORACLE_DB} (removed -- see tokens.isolation_tokens):
-            # empty in a serial run (SPEC §6), same as IntYamlItem's _oracle_prefix, so
-            # skip the call entirely rather than passing _drop_oracle_test_prefix an
-            # empty prefix it would reject.
+            # ${TID_ORACLE}, never empty; the guard keeps an empty prefix, which
+            # _drop_oracle_test_prefix would reject, from reaching it.
             tid_oracle = self.tokens.get("TID_ORACLE")
             if tid_oracle:
                 try:
@@ -3338,11 +3451,8 @@ class PerfYamlItem(pytest.Item):
                 except Exception as e:  # noqa: BLE001
                     _teardown_leak(self, f"drop Oracle tables prefixed {tid_oracle!r}", e)
         if "spanner" in m.requires and hasattr(self, "tokens") and self.tokens.get("TID"):
-            # Mirrors IntYamlItem's Spanner branch exactly, including its choice NOT to fall
-            # back to a blanket prefix="" drop in serial runs: ${TID} is empty there by design,
-            # and wiping every user table in a long-lived INT_KEEP_SERVICES emulator is a
-            # footgun. Accepted consequence, same as the regression tier's: a serial run drops
-            # nothing, so Spanner DDL must stay self-healing (DROP TABLE IF EXISTS).
+            # Mirrors IntYamlItem's Spanner branch: drops this test's ${TID}-prefixed tables,
+            # never every user table of the shared emulator.
             from . import spanneradmin as spanneradmin_mod
 
             try:

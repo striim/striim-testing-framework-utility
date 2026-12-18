@@ -44,9 +44,15 @@ final class TargetCore implements TargetDriver {
     private final String distributionId;
     private final RecordingReceiptCallback receipts;
     private final boolean recovery;
+    /** Where the writer's {@code notifyAppMgr} reports go; null refuses them. */
+    private final AppManagerRecord appManager;
 
     private Object instance;
     private boolean acknowledgeable;
+    /** The current start's flow component; null for a writer without the marker. */
+    private HarnessFlowComponent component;
+    /** Stop-flag clears counted by the components of earlier starts. */
+    private int earlierStopFlagClears;
     private Method publishMonitorEvents;
     private Method receive;
     private Method flush;
@@ -54,12 +60,13 @@ final class TargetCore implements TargetDriver {
     private Method close;
 
     private TargetCore(Class<?> writerClass, Map<String, Object> properties, String distributionId,
-            RecordingReceiptCallback receipts, boolean recovery) {
+            RecordingReceiptCallback receipts, boolean recovery, AppManagerRecord appManager) {
         this.writerClass = writerClass;
         this.properties = properties;
         this.distributionId = distributionId;
         this.receipts = receipts;
         this.recovery = recovery;
+        this.appManager = appManager;
     }
 
     /**
@@ -76,6 +83,17 @@ final class TargetCore implements TargetDriver {
     static TargetCore build(File targetJar, Map<String, Object> properties,
             List<String> passwordProperties, String distributionId, SourceTypes sourceTypes,
             boolean recovery) throws Exception {
+        return build(targetJar, properties, passwordProperties, distributionId, sourceTypes,
+                recovery, null);
+    }
+
+    /**
+     * As above; {@code appManager} non-null models the application manager: the writer's
+     * {@code notifyAppMgr} reports are accepted and recorded there rather than refused.
+     */
+    static TargetCore build(File targetJar, Map<String, Object> properties,
+            List<String> passwordProperties, String distributionId, SourceTypes sourceTypes,
+            boolean recovery, AppManagerRecord appManager) throws Exception {
         registerSourceTypes(sourceTypes);
         URL jarUrl = targetJar.toURI().toURL();
         URLClassLoader child = new URLClassLoader(new URL[] { jarUrl },
@@ -103,7 +121,7 @@ final class TargetCore implements TargetDriver {
         }
 
         TargetCore core = new TargetCore(writerClass, targetProperties(properties, passwordProperties),
-                distributionId, new RecordingReceiptCallback(), recovery);
+                distributionId, new RecordingReceiptCallback(), recovery, appManager);
         core.start();
         return core;
     }
@@ -116,7 +134,7 @@ final class TargetCore implements TargetDriver {
      * writer, not the case. The registry is JVM-wide and REPLACED rather than merged, which is
      * what keeps a second case in the same JVM from inheriting the first one's schemas.</p>
      */
-    private static void registerSourceTypes(SourceTypes sourceTypes) {
+    static void registerSourceTypes(SourceTypes sourceTypes) {
         Map<com.webaction.uuid.UUID, java.lang.reflect.Field[]> fields = new LinkedHashMap<>();
         Map<com.webaction.uuid.UUID, Map<String, String>> aliases = new LinkedHashMap<>();
         if (sourceTypes != null) {
@@ -137,7 +155,7 @@ final class TargetCore implements TargetDriver {
      * is never given them, and handing them over here would let a writer read a key production
      * will not supply.</p>
      */
-    private static Map<String, Object> targetProperties(Map<String, Object> properties,
+    static Map<String, Object> targetProperties(Map<String, Object> properties,
             List<String> passwordProperties) {
         Map<String, Object> props = properties == null ? new HashMap<>() : new HashMap<>(properties);
         if (passwordProperties != null) {
@@ -165,11 +183,15 @@ final class TargetCore implements TargetDriver {
         }
 
         acknowledgeable = instance instanceof com.webaction.recovery.Acknowledgeable;
+        if (component != null) {
+            earlierStopFlagClears += component.stopFlagClears();
+            component = null;
+        }
         if (acknowledgeable) {
             ((com.webaction.proc.RetriableWriter) instance).setReceiptCallback(receipts);
             // A non-null handle is what makes the writer's exception-store route send.
-            ((com.webaction.proc.RetriableWriter) instance)
-                    .setFlowComponent(new HarnessFlowComponent());
+            component = new HarnessFlowComponent(appManager);
+            ((com.webaction.proc.RetriableWriter) instance).setFlowComponent(component);
         }
 
         if (instance instanceof com.webaction.proc.RetriableWriter writer) {
@@ -261,6 +283,169 @@ final class TargetCore implements TargetDriver {
             out.put(String.valueOf(event.getType()), String.valueOf(event.getValue()));
         }
         return out;
+    }
+
+    /** How long an injected background failure may take to end its thread. */
+    static final long INJECTION_TIMEOUT_MILLIS = 30_000L;
+
+    /**
+     * Fails a background thread of the writer through the writer's own background-failure sink
+     * ({@code target.background_failure:}), and returns once that thread has ended.
+     *
+     * <h2>The convention</h2>
+     * The writer, or a class it extends, declares a no-argument method named
+     * {@code backgroundFailureSink} (any visibility) that returns the sink for the current start.
+     * The sink has {@code newThread(String, Runnable)}, returning a {@link Thread} whose uncaught
+     * failure it reports, and {@code guard(Runnable)}, returning a task that reports what the
+     * wrapped task throws and rethrows it. A writer on field's {@code AbstractWriterApp} has
+     * all three. The harness makes its thread or task THROUGH that sink, so the failure takes the
+     * route the writer's own background threads take, up to {@code notifyAppMgr}.
+     *
+     * <p>Only an {@code Acknowledgeable} writer is given a flow component here (see
+     * {@link #start}); without one the writer would report "not deployed" and tell no one, so
+     * this refuses instead.</p>
+     *
+     * @param spec    the entry: route and message
+     * @param ordinal the event ordinal it fires after, for the thread's name
+     */
+    void injectBackgroundFailure(BackgroundFailureSpec spec, int ordinal) throws Exception {
+        if (instance == null) {
+            throw new IllegalStateException("the target is closed; background_failure has nothing to fail");
+        }
+        if (!acknowledgeable) {
+            throw new IllegalStateException("target.background_failure needs a writer that implements"
+                    + " com.webaction.recovery.Acknowledgeable: the harness gives only such a writer a"
+                    + " flow component, and a writer with none has no application to report a"
+                    + " background failure to");
+        }
+        Object sink = backgroundFailureSink();
+        String threadName = "inttest-background-failure-" + ordinal;
+        InjectedBackgroundFailure failure = new InjectedBackgroundFailure(spec.messageText());
+        Runnable body = () -> {
+            throw failure;
+        };
+        if (BackgroundFailureSpec.VIA_EXECUTOR.equals(spec.route())) {
+            Runnable guarded = (Runnable) invokeSink(sink, "guard",
+                    new Class<?>[] { Runnable.class }, body);
+            java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors
+                    .newSingleThreadExecutor(task -> {
+                        Thread thread = new Thread(task, threadName);
+                        thread.setDaemon(true);
+                        return thread;
+                    });
+            try {
+                pool.submit(guarded).get(INJECTION_TIMEOUT_MILLIS,
+                        java.util.concurrent.TimeUnit.MILLISECONDS);
+                throw new IllegalStateException(sink.getClass().getName() + ".guard returned a task"
+                        + " that did not throw: the injected failure never ran, or was swallowed");
+            } catch (java.util.concurrent.ExecutionException ended) {
+                if (ended.getCause() != failure) {
+                    throw new IllegalStateException("the guarded task ended on " + ended.getCause()
+                            + " rather than the injected failure", ended.getCause());
+                }
+            } finally {
+                pool.shutdownNow();
+            }
+            return;
+        }
+        Thread thread = (Thread) invokeSink(sink, "newThread",
+                new Class<?>[] { String.class, Runnable.class }, threadName, body);
+        if (thread == null) {
+            throw new IllegalStateException(sink.getClass().getName() + ".newThread returned null");
+        }
+        thread.start();
+        thread.join(INJECTION_TIMEOUT_MILLIS);
+        if (thread.isAlive()) {
+            throw new IllegalStateException("the injected background thread " + threadName
+                    + " did not end within " + INJECTION_TIMEOUT_MILLIS + " ms");
+        }
+    }
+
+    /** The writer's {@code backgroundFailureSink()}, found on its class or a superclass. */
+    private Object backgroundFailureSink() throws Exception {
+        Method accessor = null;
+        for (Class<?> c = writerClass; c != null && accessor == null; c = c.getSuperclass()) {
+            try {
+                accessor = c.getDeclaredMethod("backgroundFailureSink");
+            } catch (NoSuchMethodException next) {
+                // look further up
+            }
+        }
+        if (accessor == null) {
+            throw new IllegalStateException(writerClass.getName() + " declares no"
+                    + " backgroundFailureSink() method, on itself or a superclass, so"
+                    + " target.background_failure has no sink to fail through. A writer that runs"
+                    + " background threads exposes its sink that way (field's AbstractWriterApp"
+                    + " does); see TargetCore.injectBackgroundFailure.");
+        }
+        accessor.setAccessible(true);
+        Object sink;
+        try {
+            sink = accessor.invoke(instance);
+        } catch (InvocationTargetException e) {
+            throw new IllegalStateException(writerClass.getName() + ".backgroundFailureSink() threw",
+                    e.getCause() != null ? e.getCause() : e);
+        }
+        if (sink == null) {
+            throw new IllegalStateException(writerClass.getName() + ".backgroundFailureSink() returned"
+                    + " null: the writer has no sink for this start");
+        }
+        return sink;
+    }
+
+    /** Calls one of the sink's public methods, naming the convention when it is missing. */
+    private static Object invokeSink(Object sink, String name, Class<?>[] types, Object... args)
+            throws Exception {
+        Method method;
+        try {
+            method = sink.getClass().getMethod(name, types);
+        } catch (NoSuchMethodException e) {
+            throw new IllegalStateException(sink.getClass().getName() + " has no public " + name
+                    + java.util.Arrays.toString(types) + "; a background-failure sink provides"
+                    + " newThread(String, Runnable) and guard(Runnable)", e);
+        }
+        method.setAccessible(true);
+        try {
+            return method.invoke(sink, args);
+        } catch (InvocationTargetException e) {
+            throw new IllegalStateException(sink.getClass().getName() + "." + name + " threw",
+                    e.getCause() != null ? e.getCause() : e);
+        }
+    }
+
+    /**
+     * A STOP that fails in another component, then RESUME ({@code target.failed_stop_after:}): the
+     * flow's stop flag is set and left set, and the flow's start count moves. The writer is not
+     * closed, not re-inited and keeps its flow component, as on the platform (see
+     * {@link HarnessFlowComponent}); the caller then replays into this same instance, and the
+     * writer must see the replay itself.
+     */
+    void failStopAndResume() {
+        if (instance == null) {
+            throw new IllegalStateException("the target is closed; failed_stop_after has nothing to stop");
+        }
+        if (component == null) {
+            throw new IllegalStateException("target.failed_stop_after needs a writer that implements"
+                    + " com.webaction.recovery.Acknowledgeable: the harness gives only such a writer a"
+                    + " flow component, and a writer with none has no stop flag or start count to read");
+        }
+        component.failStop();
+        component.resume();
+    }
+
+    /** How many times the writer cleared a stop flag a failed STOP left set, across every start. */
+    int stopFlagClears() {
+        return earlierStopFlagClears + (component == null ? 0 : component.stopFlagClears());
+    }
+
+    /** Whether the current flow's stop flag is set. */
+    boolean stopFlagSet() {
+        return component != null && component.isStopping();
+    }
+
+    /** What the writer told the application manager so far; empty when it is not modelled. */
+    List<TargetReport.AppManagerReport> appManagerReports() {
+        return appManager == null ? List.of() : appManager.reports();
     }
 
     @Override

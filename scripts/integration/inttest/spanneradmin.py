@@ -122,7 +122,7 @@ def _require_tid(tid: str) -> None:
     if not _TID.match(tid or ""):
         raise RealSpannerError(
             f"real Spanner needs a per-test ${{TID}} (got {tid!r}) so that only this test's objects "
-            "are created and dropped: run in parallel mode (SLT_PARALLEL=1)")
+            "are created and dropped; build the tokens with tokens.build_tokens, which always sets one")
 
 
 _PART = r'(?:"[^"]+"|`[^`]+`|[A-Za-z_][\w$#]*)'

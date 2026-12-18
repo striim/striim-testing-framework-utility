@@ -195,8 +195,8 @@ once:
 - **Names.** `${TID}` and `${TID_ORACLE}` are never empty, serial runs included: `"t"` plus 9 hex
   digits of a sha256 of the run id, the worker and the case name, with a trailing underscore
   (`t1a2b3c4d_users`, `T1A2B3C4D_USERS`), so neither a parallel worker nor a second run shares a
-  name. Templates carry no separator of their own. Integration cases differ: their `${TID}` is
-  empty in a serial run ([TEST-YAML.md](../TEST-YAML.md), "Parallel-safety rules").
+  name. Templates carry no separator of their own. Integration cases get a random id of the same
+  shape per case ([TEST-YAML.md](../TEST-YAML.md), "Parallel-safety rules").
 - **Provisioning happens once.** The first worker to need the cluster or a service provisions it
   under a lock while the others wait, then reuse it. The record of what was provisioned lives in
   the state directory and is cleared when a session starts. The engine's own hermetic suite (a `-m`
@@ -235,6 +235,72 @@ service names and in-network host names stay unprefixed; each stack has its own 
 
 **Memory and CPUs.** Two clusters are twice the JVM heaps; set `SLT_STRIIM_MEM_MAX` per stack, and
 `SLT_STRIIM_NODE_CPUS` so each cluster stays within the license's CPU count.
+
+## Resource sampling
+
+`SLT_RESOURCE_SAMPLING=1` records container CPU and memory, and the Striim JVMs' heap, GC and CPU, per
+case, for A/B comparisons of two runs (`livetest/resources.py`). Off by default; unset, nothing runs and
+the sidecar is unchanged. A sampling error is recorded in the block and never fails a case.
+
+- **Refused** with a usage error in a parallel run (`SLT_PARALLEL=1`, `--parallel`, pytest-xdist): cases
+  overlap on the same containers. Refused with `SLT_SERVICES_HOST` set: the daemon and the exporters are
+  on another host.
+- **Sources.** One `docker stats --format '{{json .}}'` child for the session, every running container.
+  The CLI repaints every 0.5 s from the daemon's 1 s stream; repeated rows and each container's first row
+  (no CPU delta yet) are dropped. `CPUPerc` is percent of one core; memory is `MemUsage` (usage less
+  inactive file cache, three significant figures). The Striim JVMs' JMX exporters (`SLT_STRIIM_JMX_HOST_PORT`,
+  `SLT_STRIIM_NODE_JMX_HOST_PORT`, `SLT_STRIIM_AGENT_JMX_HOST_PORT`) are scraped every 5 s on the
+  sampler's thread, plus once at each window start; the harness never waits for a scrape.
+- **Windows** per case, from monotonic stamps: `deploy` (TQL import start to its return; after an
+  OP-loader recovery, to the redeploy's return), `run` (that
+  return to `done`), `work` (`deploy` plus `run`), `case` (the call phase). `done` is the latest `done_s`
+  of the case's data and diff assertions: when the first passing poll observed the target, before any
+  `stable_seconds`, in seconds after the deploy started. With none declared or one not passed, `done` is
+  the end of the assertion phase and `run`/`work` carry `run_incomplete: true`. A passing assertion with
+  no `done_s` (a typed `exact:` or `nothing:` spec) also moves `done` to the phase end; `done_from` says
+  which (`assertions` or `assertion_phase_end`).
+- **Rules.** Only samples inside a window count; fewer than 3 reports `insufficient_samples`. Docker CPU
+  is the average and peak of the in-window figures. JVM CPU and GC are the delta between the first and
+  last in-window scrapes over the time between them (`counter_span_s`, `counter_coverage`); a counter that
+  goes down (a JVM restart) starts a new series (`counter_resets`). The `deploy` window usually has too
+  few scrapes for JMX figures; Docker covers it.
+
+The block, on the case's record in `<junit stem>.slt.json`:
+
+```json
+"resources": {
+  "sampler": {"docker": "docker stats (CLI stream)", "jmx_interval_s": 5.0, "min_samples": 3,
+              "stack_prefix": "", "host": {"ncpu": 16, "mem_total_bytes": 50425081856,
+              "cgroup_version": "2"}, "errors": []},
+  "done_from": "assertions",
+  "windows": {
+    "work": {"start_s": 4.1, "length_s": 15.2,
+             "containers": {
+               "slt-striim": {
+                 "docker": {"sample_count": 15, "cpu_percent_avg": 168.2, "cpu_percent_peak": 310.5,
+                            "cpu_percent_avg_normalized": 10.51, "cpu_percent_peak_normalized": 19.41,
+                            "memory_peak_bytes": 4235911495, "span_s": 14.0, "coverage": 0.921},
+                 "jmx": {"sample_count": 4, "memory_rss_peak_bytes": 3790090240,
+                         "heap_used_peak_bytes": 898306624, "heap_committed_peak_bytes": 1484783616,
+                         "nonheap_used_peak_bytes": 338800000, "threads_peak": 231,
+                         "jvm_cpu_percent_avg": 151.3, "gc_seconds": 0.412, "gc_count": 14,
+                         "gc": {"G1 Old Generation": {"seconds": 0.0, "count": 0},
+                                "G1 Young Generation": {"seconds": 0.412, "count": 14}},
+                         "counter_span_s": 15.0, "counter_coverage": 0.987}},
+               "slt-postgres": {"docker": {"...": "..."}}},
+             "foreign_sample_count": 30, "foreign_cpu_percent_avg": 2.1, "foreign_cpu_percent_peak": 9.8},
+    "deploy": {"...": "..."}, "run": {"...": "..."}, "case": {"...": "..."}
+  }
+}
+```
+
+`start_s` is from the start of the call phase. Containers named `<prefix->slt-*` are the stack under
+test; every other running container (another stack, `int-*`, anything else) is summed into
+`foreign_cpu_percent`. The framework records it and withholds nothing: a verdict policy on it belongs to
+the A/B script reading the sidecar. On Docker Desktop the figures are relative to the VM (`host`), not the
+Mac. `run` and `work` include the harness's own polling reads of the target.
+
+Not recorded: the Striim release and image ids (the run's other records carry them).
 
 ## Services
 

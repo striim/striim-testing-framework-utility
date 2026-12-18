@@ -191,9 +191,11 @@ live engine dir), persisted before any side effect.
   container ids. A prior entry is reset, and `replay` deletes, only on an equal target; a changed
   or unreadable target is reported foreign with a verification gap.
 - **Intents.** An `intended` entry is never deletion authority (`unresolved-intent`, a gap).
-- **Spanner/Kafka.** Tables/topics are collision-checked, acquired fresh and confirmed
-  before use, then deleted by exact owned name in the current attempt. Without an
-  immutable incarnation identity, a prior-attempt replay cannot delete them.
+- **Spanner/Kafka.** Tables, Spanner change streams (`spanner-change-stream`, which must
+  carry the case prefix) and topics are collision-checked, acquired fresh and confirmed
+  before use, then deleted by exact owned name in the current attempt; streams before
+  tables. Without an immutable incarnation identity, a prior-attempt replay cannot delete
+  them.
 - **Vertica.** Tables a `vertica-[eon-]source|target` DDL file creates (`vertica-table`) are
   acquired the Postgres way, in the route's own schema only; a later file of the same attempt may
   re-create its own table. Only the attempt that created a table drops it (`CASCADE`); a prior

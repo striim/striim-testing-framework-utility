@@ -495,16 +495,17 @@ def test_session_guard_cannot_strand_future_runs_with_a_stale_file(tmp_path):
 def test_expect_log_is_wired_into_every_drive_path():
     """⚠ R2's defect shape: an assert key honoured on one path and inert on the other.
 
-    `_assert_expect_log` is called from `_run_target_case` (a writer) and from the emitted-events
-    path (an ordinary operator). A key evaluated on only one of them would be INVISIBLE, because a
-    case whose log assertion never runs simply passes. This pins both call sites and the sink that
-    feeds them, so deleting either is a test failure rather than a silent hole.
+    `_assert_expect_log` is called from `_run_target_case` (a writer), `_run_app_case` (an Open
+    Processor's App) and from the emitted-events path (an ordinary operator). A key evaluated on
+    only some of them would be INVISIBLE, because a case whose log assertion never runs simply
+    passes. This pins every call site and the sink that feeds it, so deleting one is a test
+    failure rather than a silent hole.
     """
     src = Path(plugin.__file__).read_text()
-    assert src.count("self._assert_expect_log(m, at,") == 2, \
-        "expect_log must be asserted on BOTH the target path and the emitted-events path"
+    assert src.count("self._assert_expect_log(m, at,") == 3, \
+        "expect_log must be asserted on the target, app and emitted-events paths"
     # Each call needs a sink actually passed to drive(), or it asserts against nothing.
-    assert src.count("log_sink=") == 2, \
+    assert src.count("log_sink=") == 3, \
         "every drive() that feeds an expect_log assertion must pass a log_sink"
 
 

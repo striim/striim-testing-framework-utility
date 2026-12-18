@@ -34,7 +34,7 @@ def log(event, **kw):
 class _Pg:
     def ensure_setup(self): pass
     def reset_schemas(self): log("reset")
-    def reset_test_objects(self, tid): pass
+    def reset_test_objects(self, tid): log("reset")
 
 
 def drive(op_jar, props, events, **kwargs):

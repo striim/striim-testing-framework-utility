@@ -22,6 +22,7 @@ shapes, which is all Python-side comparison needs.
 """
 from __future__ import annotations
 
+import copy
 import json
 import re
 from collections import Counter
@@ -337,8 +338,36 @@ def _sorted_events(events: list[dict], sort_by) -> list[dict]:
     return sorted(events, key=lambda e: tuple(_sort_key_value(e, p) for p in sort_by))
 
 
+def _relabelled(events: list[dict], relabel_fields) -> list[dict]:
+    """Copies of ``events`` with each distinct non-null value at each path replaced by its
+    first-seen ordinal in event order (``#1``, ``#2``, ...), numbered per path. Values of
+    different types are distinct (``1`` is not ``"1"``)."""
+    events = copy.deepcopy(events)
+    for path in relabel_fields:
+        section, key = parse_field_path(path)
+        labels: dict = {}
+        for event in events:
+            blob = event.get(section)
+            if not isinstance(blob, dict):
+                continue
+            if section in _MAP_SECTIONS:
+                holder = blob
+                if key not in holder:
+                    continue
+            else:
+                holder = blob.get("values")
+                if not isinstance(holder, list) or not 0 <= key < len(holder):
+                    continue
+            value = holder[key]
+            if value is None:
+                continue
+            ident = (type(value).__name__, json.dumps(value, sort_keys=True, default=str))
+            holder[key] = labels.setdefault(ident, f"#{len(labels) + 1}")
+    return events
+
+
 def compare(emitted: list[dict], expected: list[dict], *,
-            ignore_fields=None, project=None, sort_by=None) -> None:
+            ignore_fields=None, project=None, sort_by=None, relabel_fields=None) -> None:
     """Semantically compare `emitted` against `expected` (docs/INTEGRATION-TESTS.md).
 
     `ignore_fields` drops the named fields from the comparison; `project` restricts the
@@ -363,6 +392,11 @@ def compare(emitted: list[dict], expected: list[dict], *,
     output is a SET rather than a sequence -- e.g. a reader's initial-load snapshot that reads
     with `SELECT *` and no `ORDER BY`, so its row order is unspecified. It is orthogonal to the
     other two: they choose which FIELDS are compared, this chooses how the EVENTS are lined up.
+
+    `relabel_fields` replaces each distinct value of each named path with its first-seen ordinal on
+    both sides, after any sort (see `_relabelled`). It asserts which events share a value the
+    operator generates afresh each run -- a transaction id -- and which do not. Its paths must
+    match an emitted event, as the others' must.
 
     Raises `WAEventMismatch` naming the first differing path. Returns `None`
     when the arrays are fully equal."""
@@ -389,6 +423,11 @@ def compare(emitted: list[dict], expected: list[dict], *,
         _require_discriminating(emitted, expected, sort_by)
         emitted = _sorted_events(emitted, sort_by)
         expected = _sorted_events(expected, sort_by)
+
+    if relabel_fields:
+        _resolve_paths("relabel_fields", relabel_fields, emitted, expected)
+        emitted = _relabelled(emitted, relabel_fields)
+        expected = _relabelled(expected, relabel_fields)
 
     for i, (e, x) in enumerate(zip(emitted, expected)):
         for section in _MAP_SECTIONS:
