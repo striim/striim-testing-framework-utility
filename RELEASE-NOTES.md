@@ -279,6 +279,14 @@ the last release; the release makes it that version's entry.
 
 **New**
 
+- **Public names for building and loading a module's jar from your own Python.**
+  `inttest.plugin.op_build_lock(module)` and `op_build_lock_path(module)` give the integration
+  engine's per-module build lock; `livetest.plugin.module_build_lock({"jar": module})` gives the
+  live engine's, and `livetest.plugin.register_op_jar(client, built, mode="docker")` uploads and
+  loads an OP jar as a live run does. The earlier private names (`_op_build_lock_path`,
+  `_module_build_lock`, `_register_op_jar`) still work. See
+  [Building a jar from your own Python](docs/TESTING-YOUR-JAVA.md#building-a-jar-from-your-own-python).
+
 - **A perf case can assert how many events each replay emits.**
   `performance.correctness.events_per_replay: N`, with `mode: disabled`, fails an iteration
   unless every measured replay emitted exactly `N` events. It is for an operator whose output no
