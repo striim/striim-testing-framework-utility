@@ -279,6 +279,12 @@ the last release; the release makes it that version's entry.
 
 **New**
 
+- **A perf case can assert how many events each replay emits.**
+  `performance.correctness.events_per_replay: N`, with `mode: disabled`, fails an iteration
+  unless every measured replay emitted exactly `N` events. It is for an operator whose output no
+  fixed expected file can hold, such as a reader over a cyclic generator. It is refused with
+  `full` or `sampled`, which already fix the count, and for a `target:` case.
+
 - **Integration `assert.data` can assert which events share a generated value.**
   `relabel_fields: [<field path>]` replaces each distinct value of the field with its first-seen
   ordinal (`#1`, `#2`, …) on both the emitted events and the golden before comparing. A golden can

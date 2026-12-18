@@ -777,7 +777,7 @@ def _target_evidence_gap(perf_result: dict, measured_input: int) -> str | None:
 def check_correctness(perf_result: dict, events_in_file: int, run_size: int, correctness_mode: str,
                        sample_indices: list | None, expected_events: list | None,
                        returncode: int = 0, stderr: str = "", *,
-                       target: bool = False) -> CorrectnessOutcome:
+                       target: bool = False, events_per_replay: int | None = None) -> CorrectnessOutcome:
     """The §6 mandatory checks (every mode, every measured iteration) plus the
     mode-specific record comparison. `perf_result` is the Java driver's parsed
     `PerfResult` JSON for this iteration. `returncode` is the operator subprocess's
@@ -793,7 +793,11 @@ def check_correctness(perf_result: dict, events_in_file: int, run_size: int, cor
 
     `target` (a `target:` case) adds the writer-evidence check: a writer emits nothing, so a
     non-empty window must show that it wrote something -- acknowledged events, and a published
-    PROCESSED that rose across the window -- or the iteration fails."""
+    PROCESSED that rose across the window -- or the iteration fails.
+
+    `events_per_replay` (mode 'disabled') requires the compared replay to have emitted exactly that
+    many events and the window `events_per_replay * run_size`; with the stability check above,
+    every measured replay emitted that many."""
     if returncode != 0:
         # ⚠ WITH THE SUBPROCESS'S OWN LAST WORDS. This used to report the exit code ALONE, so a
         # JVM that failed to start, threw in init, or could not reach the database all looked
@@ -839,6 +843,18 @@ def check_correctness(perf_result: dict, events_in_file: int, run_size: int, cor
         missing = _target_evidence_gap(perf_result, expected_measured_input)
         if missing:
             return CorrectnessOutcome(False, missing, mode=correctness_mode)
+
+    if events_per_replay is not None:
+        for key, want in (("comparedReplayOutputEvents", events_per_replay),
+                          ("measuredOutputEvents", events_per_replay * run_size)):
+            if key not in perf_result:
+                return CorrectnessOutcome(
+                    False, f"result is missing required field {key!r} for events_per_replay",
+                    mode=correctness_mode)
+            if perf_result[key] != want:
+                return CorrectnessOutcome(
+                    False, f"events_per_replay {events_per_replay}: {key} expected {want}, got "
+                           f"{perf_result[key]}", mode=correctness_mode)
 
     if correctness_mode == "disabled":
         return CorrectnessOutcome(True, None, mode=correctness_mode, records_compared=0)
@@ -1072,6 +1088,7 @@ def run_measured_iteration(
             perf_result, preflight_result.events_in_file, run_size.value, performance.correctness.mode,
             preflight_result.sample_indices, preflight_result.expected_events, launch["returncode"],
             launch.get("stderr", ""), target=manifest.target is not None,
+            events_per_replay=performance.correctness.events_per_replay,
         )
 
         duration_seconds = (

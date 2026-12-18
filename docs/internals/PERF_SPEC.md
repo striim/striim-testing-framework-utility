@@ -145,6 +145,7 @@ A case with no directory under `perf/` is not a performance test; there is nothi
 | `performance.timeout` | `900` | Per-measured-iteration wall-clock budget, in seconds, covering the whole operator subprocess (startup, warmup, measured window, teardown). Must be positive. A top-level `timeout:` key is refused in a perf case, naming this one: it was accepted and read by nothing. |
 | `performance.jvm` | none | JVM settings for the operator subprocess. |
 | `performance.correctness.mode` | `sampled` | `full`, `sampled`, or `disabled`. |
+| `performance.correctness.events_per_replay` | none | With `mode: disabled` only: the number of events every measured replay must emit (Section 6). A positive integer. Refused with `full` or `sampled`, and for a `target:` case. |
 | `performance.metrics.capture_cpu` | `true` | Enable CPU sampling. |
 | `performance.metrics.capture_memory` | `true` | Enable resident-memory sampling. |
 | `performance.gcs_prune_prefix` | none | Object-key prefix (rendered, e.g. `'${TID}gcsbw-perf-multi/'`) whose objects are deleted from the test bucket at every iteration's reset (Section 9). Must be non-empty; needs `gcs` in `requires:`. |
@@ -355,6 +356,8 @@ The set is computed once per pytest item, in pre-flight, from `N = len(expected)
 ### `disabled`
 
 Skip record comparison entirely. The mandatory checks above still apply. `performance.expected` may be omitted.
+
+`correctness.events_per_replay: N` adds a count check for an operator whose output no fixed expected file can hold, such as a reader over a cyclic generator whose sequence keeps rising across replays. The compared replay must have emitted exactly `N` events and the measured window `N × run_size`; with the emission-count stability check, every measured replay emitted `N`. A missing count in the result, or a different one, fails the iteration. The report still shows `disabled` and `0` records compared.
 
 ### Expected-file requirement
 
