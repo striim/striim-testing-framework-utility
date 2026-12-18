@@ -1826,6 +1826,10 @@ in the server log since the case started), only an `exclusive` serial run restar
 and retries. Any other run fails the case with `[slt-op-poisoned]`; restart the app nodes with
 `python -m livetest.preflight --restart-app-nodes` once nothing else runs on the cluster. Under
 `shared` that command refuses (exit 2) while another live run is registered on the cluster.
+After that restart, the next case waits up to 300 seconds for the cluster to accept connections. If
+it does not, that case and every later one fail at once with `[slt-downstream]`, naming the case that
+restarted the nodes and when. A later case that fails on a connection error gets the same note on its
+failure line, and the terminal summary lists those cases under an `OP-loader recovery` heading.
 
 `recover: {mode: kill}` kills every app-node container when `node:` is absent, so on a shared cluster it kills the other
 tests running there too. Give such a test `disabled_parallel:`, and do not run it on a cluster others

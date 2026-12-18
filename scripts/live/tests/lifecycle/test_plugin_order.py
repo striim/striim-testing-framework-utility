@@ -87,7 +87,7 @@ def test_no_whole_schema_reset_or_parent_wipe_or_fallback_sweep_remains():
     assert unowned < runtest.index("clear_server_files(") < unowned + 300
     # the only namespace teardown left is the OP-poison recovery of this run's own namespace (exact name)
     assert runtest.count("client.teardown_namespace(ns)") == 1
-    assert runtest.index("_sp.restart_app_nodes(client)") < runtest.index("client.teardown_namespace(ns)")
+    assert runtest.index("_poison.restart(self.config, m.name, client, _sp.restart_app_nodes)") < runtest.index("client.teardown_namespace(ns)")
 
 
 def test_final_outcome_computed_after_cleanup_before_raise():

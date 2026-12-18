@@ -42,6 +42,7 @@ from livetest.assertions.jmx import JmxSpecError, assert_jmx, parse_jmx_specs, r
 from livetest.assertions.halt import (NODE_LOG_BOUNDARY, assert_halt, accept_expected_halt,
                                      skipped_by_startup_halt)
 from livetest import recovery
+from livetest import poisonrecovery as _poison
 from livetest import outage
 from livetest import appactions
 from livetest import tryout as _tryout
@@ -2873,7 +2874,11 @@ class LiveItem(pytest.Item):
                     self._slt_inputs.record("ddl" if any(_f == fname for _d, _f in m.ddl_files) else "seed", fname,
                                             _slt_sql, path=m.file_path(fname))
 
-            client = StriimClient.from_url(ctx.url, ctx.user, ctx.password)
+            # After an OP-loader recovery restart, confirm the cluster accepts connections before
+            # this case runs; if it never does, fail now with [slt-downstream] naming the event.
+            client = _poison.before_case(
+                self.config, m.name, lambda: StriimClient.from_url(ctx.url, ctx.user, ctx.password),
+                _sp.wait_cluster_ready) or StriimClient.from_url(ctx.url, ctx.user, ctx.password)
             if ctx.mode == "docker":
                 try:
                     client.api.post_tungsten_line("ALTER CLUSTER DISABLE RESOURCE_LIMIT_POLICY;")
@@ -3282,7 +3287,7 @@ class LiveItem(pytest.Item):
                             raise RuntimeError(f"[slt-op-poisoned] {m.name}: OP class-loader poisoned; {_refusal}")
                         print(f"[slt] {m.name}: OP class-loader poisoned (prior OP crash) — "
                               f"restarting app nodes and retrying the deploy once")
-                        _sp.restart_app_nodes(client)
+                        _poison.restart(self.config, m.name, client, _sp.restart_app_nodes)
                         client.teardown_namespace(ns)
                         # Re-upload + UNLOAD/LOAD is a jar swap like any other, so it needs
                         # the exclusive reload lock -- without it this path stayed the exact
@@ -4428,8 +4433,15 @@ class LiveItem(pytest.Item):
         # The failure text reaches the terminal and junit, outside the evidence redactor: a server error
         # can quote the rendered TQL, credentials included. Known secrets and URL userinfo are masked
         # here too (home and host name are kept: they are this machine's own report).
-        return _slt_evidence.redact_text(f"[{self.name}] {excinfo.value}", _slt_evidence.known_secrets(),
-                                         home="", hostname="")
+        text = f"[{self.name}] {excinfo.value}"
+        # A failure after an OP-loader recovery restart names that event, so the summary does not
+        # read as independent failures. On the last line: evidence keeps the last line.
+        note = _poison.downstream_note(self.config, self.name, excinfo.value)
+        if note or isinstance(excinfo.value, _poison.DownstreamOfRecovery):
+            _poison.note_downstream(self.config, self.nodeid)
+        if note:
+            text += f" {note}"
+        return _slt_evidence.redact_text(text, _slt_evidence.known_secrets(), home="", hostname="")
 
     def reportinfo(self):
         return self.path, 0, f"live: {self.name}"
@@ -4746,6 +4758,11 @@ def _slt_report_xpasses(terminalreporter) -> None:
 
 def pytest_terminal_summary(terminalreporter, exitstatus, config):
     _slt_report_xpasses(terminalreporter)
+    lines = _poison.summary_lines(config)
+    if lines:
+        terminalreporter.write_sep("=", "OP-loader recovery")
+        for line in lines:
+            terminalreporter.write_line(line)
 
 
 def _slt_write_sidecar(config):
