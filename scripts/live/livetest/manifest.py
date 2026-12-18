@@ -42,6 +42,7 @@ VALID_MANIFEST_KEYS = {
     "kafka_cleanup_topics", "depth", "tokens", "transactions", "snapshot_observer", "audit", "deployment_groups",
     "lifecycle",   # C7.2
     "exact",   # C8.1
+    "spanner_emulator",
 }
 
 # `tokens:` may not shadow a token the harness sets itself. The fixed names mirror plugin.py's
@@ -1226,6 +1227,7 @@ class TestManifest:
     tags: list[str] = field(default_factory=list)
     disabled: object = None             # truthy => skip (a non-empty string is the reason / ticket ref)
     disabled_parallel: object = None    # truthy => skip, but ONLY under _parallel() (SLT_PARALLEL/xdist); no-op serially
+    spanner_emulator: str = "shared"    # "per_worker" => its own emulator per xdist worker under SLT_PARALLEL (livetest.spanner_worker)
     xfail: dict = field(default_factory=dict)  # {reason: str, strict: bool, tiers: [...]} => expected to fail ON THOSE ASSERTION TIERS ONLY (never a setup failure)
     recover: dict | None = None         # {mode, after, settle, expect_running} => interrupt the app after seeding, restore it, THEN assert
     expect_halt: bool = False           # True => the app is EXPECTED to reach a terminal HALT after seeding (raise-path tests)
@@ -1333,6 +1335,37 @@ def _check_assert_specs(assert_, path) -> None:
                 parse([copy.deepcopy(spec)])
             except error as e:
                 raise ManifestError(f"{path}: assert.{tier}[{i}]: {e}") from None
+
+
+# A Spanner adapter on Google's client in the Striim JVM. It reaches the emulator through the JVM-wide
+# SPANNER_EMULATOR_HOST, which names the stack's one emulator, never a worker's.
+_GOOGLE_CLIENT_ADAPTER = re.compile(r"\bSpanner\w*(?:Writer|Reader)\b", re.IGNORECASE)
+
+
+def _spanner_emulator(raw, requires, tql_path, path) -> str:
+    """`spanner_emulator:` -- `shared` (the default) or `per_worker` (livetest.spanner_worker).
+    `per_worker` needs `requires: [spanner]` and an app that reaches Spanner only through JDBC
+    URLs: a Spanner reader or writer in the case's TQL is refused."""
+    value = raw.get("spanner_emulator", "shared")
+    from livetest.spanner_worker import MODES
+    if value not in MODES:
+        raise ManifestError(f"{path}: 'spanner_emulator' must be one of {list(MODES)}, got {value!r}")
+    if value == "shared":
+        return value
+    if "spanner" not in requires:
+        raise ManifestError(f"{path}: 'spanner_emulator: per_worker' needs 'spanner' in 'requires'")
+    try:
+        text = tql_path.read_text()
+    except OSError:
+        text = ""
+    text = re.sub(r"/\*.*?\*/|--[^\n]*", "", text, flags=re.DOTALL)   # a comment naming one is no use
+    found = _GOOGLE_CLIENT_ADAPTER.search(text)
+    if found:
+        raise ManifestError(
+            f"{path}: 'spanner_emulator: per_worker' cannot serve {found.group(0)}: Google's Spanner client "
+            f"in the Striim JVM reaches the stack's one emulator (SPANNER_EMULATOR_HOST); only JDBC URLs "
+            f"(${{SPANNER_GSQL_URL}}, ${{SPANNER_PG_URL}}) reach a worker's own")
+    return value
 
 
 def load_manifest(path: Path) -> TestManifest:
@@ -1673,6 +1706,7 @@ def load_manifest(path: Path) -> TestManifest:
             xfail["tiers"] = sorted(XFAIL_TIERS_DEFAULT)
 
     source_dir = _root(example) if example else path.parent
+    spanner_emulator = _spanner_emulator(raw, requires, source_dir / tql, path)
     # Every ddl/seed/upload name with its `local:` flag, gathered as each block is parsed.
     file_refs: list = []
     ddl_files = _normalize_file_specs(raw.get("ddl"), "ddl", path, refs_out=file_refs)
@@ -2005,6 +2039,7 @@ def load_manifest(path: Path) -> TestManifest:
         tags=list(tags),
         disabled=disabled,
         disabled_parallel=disabled_parallel,
+        spanner_emulator=spanner_emulator,
         xfail=xfail,
         recover=recover,
         expect_halt=expect_halt,

@@ -212,6 +212,31 @@ once:
   parallel with `SLT_KEEP_SERVICES=1`.
 - **Spanner** serializes read-write transactions in its emulator. Run it apart:
   `-m "live and not spanner"` in parallel, then `-m "live and spanner"` serially.
+- **Per-worker Spanner emulators** (`spanner_emulator: per_worker`, live engine only). A case whose
+  app reaches Spanner only through the JDBC URL tokens can opt in; it then carries the
+  `spanner_per_worker` marker beside `spanner`, and the split becomes
+  `-m "live and (not spanner or spanner_per_worker)"` in parallel, then
+  `-m "live and spanner and not spanner_per_worker"` serially. Under `SLT_PARALLEL=1` in xdist
+  worker `gw<N>`, such a case gets that worker's own emulator: the stack's
+  `services/spanner/compose.yaml` brought up as project and container `<prefix->slt-spanner-gw<N>`,
+  gRPC on `SLT_SPANNER_WORKER_GRPC_BASE_PORT` + N (9310) and REST on
+  `SLT_SPANNER_WORKER_REST_BASE_PORT` + N (9410), with its own instance and `gsql`/`pgdb`
+  databases. `${SPANNER_*_URL}` and the framework's Spanner admin clients follow those ports. In
+  any other run (serial, console subprocesses without xdist, xdist without `SLT_PARALLEL`) the
+  case uses the stack's emulator as before; with `SLT_SPANNER_HOST` set it fails, naming the
+  serial pass. Cases on Google's client (SpannerWriter, SpannerCDCReader and the other Spanner
+  adapters) cannot opt in: the cluster's `SPANNER_EMULATOR_HOST` names one emulator for the whole
+  JVM, while a JDBC URL with `autoConfigEmulator=true` dials the host and port it names.
+  - **Ownership.** A worker's emulator is run-owned and throwaway, under `SLT_INFRA_OWNERSHIP=shared`
+    as well (evidence records it `run-owned`): it is named for one worker, a machine-wide lock on
+    its gRPC port (`.slt-spanner-worker-port-<port>.lock`, held until the worker's session ends)
+    keeps any other run off it, and the stack's shared `slt-spanner` is not started, stopped or
+    recreated for it. `SLT_SHARED_PROVISION=0` does not apply to it. A second run on the machine
+    that wants per-worker emulators at the same time needs its own base ports; otherwise its cases
+    fail naming the lock.
+  - **Teardown.** The worker removes its emulator (`docker compose down -v` of that project only)
+    when its session finishes, whatever `SLT_KEEP_SERVICES` says. A worker that dies leaves it;
+    the next bring-up on that port removes it first, under the lock.
 
 ## Parallel stacks (`SLT_STACK_PREFIX`)
 

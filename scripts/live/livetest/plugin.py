@@ -56,7 +56,9 @@ from livetest import prestart as _prestart
 from livetest.services import (
     resolve, compose_down, ServiceError, DockerUnavailable, derive_per_test_base,
     clear_provision_registry, ensure_provisioned_once, forget_provisioned,
+    ResolvedService, docker_base,
 )
+from livetest import spanner_worker as _spanner_worker
 from livetest.pgclient import PgAdmin
 from livetest.oraadmin import OraAdmin
 from livetest.mssqladmin import MssqlAdmin
@@ -2446,7 +2448,35 @@ class LiveYamlFile(pytest.File):
         yield LiveItem.from_parent(self, name=self.path.parent.name, manifest_path=self.path,
                                    services=[s for s in m.requires if isinstance(s, str)],
                                    depth=m.depth,
-                                   tags=[t for t in m.tags if isinstance(t, str)])
+                                   tags=[t for t in m.tags if isinstance(t, str)],
+                                   spanner_emulator=m.spanner_emulator)
+
+def _resolve_worker_spanner(config, defn, env, progress=None):
+    """This xdist worker's own Spanner emulator (``spanner_emulator: per_worker``), resolved like the
+    stack's (``services.docker_base``) on the worker's ports. A failure fails the case: running it on
+    the shared emulator instead would contend with its siblings in the parallel pass."""
+    if defn.live_override_env and (env.get(defn.live_override_env) or "").strip():
+        pytest.fail(f"spanner_emulator: per_worker needs the Docker emulator, and {defn.live_override_env} "
+                    f"names an existing one; run this case in the serial pass (-m \"live and spanner\") "
+                    f"or unset {defn.live_override_env}", pytrace=False)
+    try:
+        plan = _spanner_worker.ensure(defn, env, progress=progress)
+    except _spanner_worker.WorkerEmulatorError as e:
+        pytest.fail(f"service spanner (per-worker emulator): {e}", pytrace=False)
+    infra = _slt_infra.of(config)
+    if infra is not None and not any(s.get("container") == plan.container for s in infra.services):
+        infra.services.append({"name": "spanner", "container": plan.container, "status": "run-owned"})
+    return ResolvedService(name="spanner", mode="docker",
+                           base=_spanner_worker.base_for(docker_base(defn, env), plan), started=False)
+
+
+def _slt_teardown_worker_spanner(config) -> None:
+    """Remove the per-worker Spanner emulators this process started, whatever else is kept: they
+    are run-owned (livetest.spanner_worker), and a failed removal is a failed teardown."""
+    for container, error in _spanner_worker.teardown():
+        print(f"[slt] WARNING: failed to remove per-worker Spanner emulator {container!r}: {error}")
+        _slt_infra.teardown_failed(config, f"service {container}", RuntimeError(error))
+
 
 def _prepare_service(defn, env, mode):
     why = _prestart.prepare_selected(defn, env, mode)
@@ -2461,11 +2491,15 @@ def _abandon_snapshot(observer, records, reason):
 
 
 class LiveItem(pytest.Item):
-    def __init__(self, *, manifest_path, services=(), depth=None, tags=(), **kw):
+    def __init__(self, *, manifest_path, services=(), depth=None, tags=(), spanner_emulator="shared", **kw):
         super().__init__(**kw)
         self.manifest_path = manifest_path
         self.add_marker(pytest.mark.live)
         consumer_markers = _registered_markers(self.config) if services else set()
+        if spanner_emulator == "per_worker":
+            # Beside `spanner`, which it keeps: a runner's parallel pass selects it with
+            # -m "live and (not spanner or spanner_per_worker)" (docs/internals/ENGINE.md).
+            services = [*services, _spanner_worker.MARKER]
         for svc in services:
             if svc not in _SERVICE_MARKERS and svc not in consumer_markers:
                 # A consumer's own service: register its marker here, since a generated
@@ -2659,9 +2693,12 @@ class LiveItem(pytest.Item):
                     self._slt_infra_skip = "service"
                     pytest.skip(f"service {svc} unavailable: {_why}")
                 try:
-                    resolved = _slt_infra.resolve_service(  # shared-service adapter
-                        _slt_infra.of(self.config), svc, os.environ, self.config._slt_started,
-                        resolve, progress=_report)
+                    if svc == "spanner" and _spanner_worker.active(m.spanner_emulator, os.environ):
+                        resolved = _resolve_worker_spanner(self.config, defn, os.environ, _report)
+                    else:
+                        resolved = _slt_infra.resolve_service(  # shared-service adapter
+                            _slt_infra.of(self.config), svc, os.environ, self.config._slt_started,
+                            resolve, progress=_report)
                 except DockerUnavailable as e:
                     if getattr(defn, "unavailable_policy", "skip") == "fail":
                         pytest.fail(f"service {svc} unavailable (no Docker): {e}", pytrace=False)
@@ -4877,6 +4914,7 @@ def pytest_sessionfinish(session, exitstatus):
     # shared cluster + services out from under its siblings — teardown is deferred to the
     # operator / next serial run, or, in an exclusive run, to the controller (from the workers' reports).
     _slt_report_worker_teardown(config)
+    _slt_teardown_worker_spanner(config)
     unaccounted = not _skip_shared_teardown(os.environ) and _slt_exclusive_stack_unaccounted(config, exitstatus)
     if unaccounted and (paths.flag("SLT_KEEP_RESOURCES") or paths.flag("SLT_KEEP_RESOURCES_ON_ERROR")):
         # A crash or an interrupt is a failure, so either keep setting keeps the stack.

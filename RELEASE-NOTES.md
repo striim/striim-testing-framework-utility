@@ -286,6 +286,19 @@ the last release; the release makes it that version's entry.
 
 **New**
 
+- **Per-worker Spanner emulators for JDBC-only live cases.** A case with
+  `spanner_emulator: per_worker` gets its xdist worker's own emulator under `SLT_PARALLEL=1`
+  (`<prefix->slt-spanner-gw<N>`, ports `SLT_SPANNER_WORKER_GRPC_BASE_PORT`/`_REST_BASE_PORT` + N),
+  so it can run in the parallel pass: select it with
+  `-m "live and (not spanner or spanner_per_worker)"`. Only cases whose app reaches Spanner through
+  the `${SPANNER_*_URL}` JDBC tokens qualify; a Spanner reader or writer in the TQL is refused. The
+  worker removes its emulator when its session ends. Without the key nothing changes. The
+  integration engine does not have it yet. See
+  [ENGINE.md](docs/internals/ENGINE.md#parallel-runs-slt_parallel1).
+- **The live Spanner admin client dials the emulator its connection names.** It used to set
+  `SPANNER_EMULATOR_HOST` for the whole process on first use, so every later client in that
+  process reached the first emulator. The variable is now set only while a client is built.
+
 - **`server_files:` and `generate:` entries can place files on the agent.** `on_agent: true` puts
   the file on the agent instead of the app nodes, for a reader deployed `IN ${SOURCE_GROUP}`. It
   needs `topology: cluster` and is refused at load otherwise, with `load:`, and in a `lifecycle:`
