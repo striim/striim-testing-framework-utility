@@ -195,8 +195,8 @@ once:
 - **Names.** `${TID}` and `${TID_ORACLE}` are never empty, serial runs included: `"t"` plus 9 hex
   digits of a sha256 of the run id, the worker and the case name, with a trailing underscore
   (`t1a2b3c4d_users`, `T1A2B3C4D_USERS`), so neither a parallel worker nor a second run shares a
-  name. Templates carry no separator of their own. Integration cases differ: their `${TID}` is
-  empty in a serial run ([TEST-YAML.md](../TEST-YAML.md), "Parallel-safety rules").
+  name. Templates carry no separator of their own. Integration cases get a random id of the same
+  shape per case ([TEST-YAML.md](../TEST-YAML.md), "Parallel-safety rules").
 - **Provisioning happens once.** The first worker to need the cluster or a service provisions it
   under a lock while the others wait, then reuse it. The record of what was provisioned lives in
   the state directory and is cleared when a session starts. The engine's own hermetic suite (a `-m`

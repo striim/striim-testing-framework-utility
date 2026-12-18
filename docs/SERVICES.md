@@ -665,8 +665,7 @@ What changes:
   `JOIN` in a view. One statement per entry, with no `;` and no comment (`#`, `--`, `/*`) inside
   it, and a `DROP` names one object. Anything else, `FOR ALL` change streams included, is
   refused. Each entry is checked before any of its statements run; an earlier entry's objects
-  are already there and are kept, because the case then failed. A serial run has an empty
-  `${TID}`, so it is refused.
+  are already there and are kept, because the case then failed.
 - What the module under test writes is not checked: its settings must use `${TID}` names too.
 - A failed case keeps its tables, as on the emulator; drop them by hand. A passing case whose
   teardown leaves any of its objects, cannot list one kind of them, or fails in any other way,

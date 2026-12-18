@@ -165,7 +165,12 @@ class DataAssertion:
     `unordered: true` multiset compare: it needs no key, but it cannot say WHICH event differs
     (only that the bags differ), and it lets a case stay green while the operator's output
     order becomes genuinely arbitrary. Naming the key is the honest form -- the case states what
-    makes its output a set, and the diff stays positional and readable."""
+    makes its output a set, and the diff stays positional and readable.
+
+    `relabel_fields` replaces each distinct value of a named path with its first-seen ordinal
+    (`#1`, `#2`, ...) on both sides before comparing, after any `sort_by`. The golden then asserts
+    which events share a value the operator generates afresh each run (a transaction id), and
+    which do not."""
     input: str | None
     match: str
     input_path: Path | None
@@ -173,6 +178,7 @@ class DataAssertion:
     ignore_fields: tuple = ()
     project: tuple = ()
     sort_by: tuple = ()
+    relabel_fields: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -656,7 +662,7 @@ def _normalize_file_specs(raw, field_name: str, test_dir: Path, path) -> list:
         f"{path}: '{field_name}' must be a string or a list of {{file, db}}, got {raw!r}")
 
 
-_DATA_ASSERTION_KEYS = {"input", "match", "ignore_fields", "project", "sort_by"}
+_DATA_ASSERTION_KEYS = {"input", "match", "ignore_fields", "project", "sort_by", "relabel_fields"}
 
 _SOURCE_KEYS = {"max_ticks", "expect_events", "seed_when"}
 
@@ -802,6 +808,23 @@ def _normalize_assert(raw, test_dir: Path, path, *, is_source: bool = False,
                         f"{path}: 'assert.data[{i}]' sorts by {missing}, which 'project' "
                         f"excludes from the comparison -- project onto the sort key too, or "
                         f"sort by a projected field")
+            relabel_fields = _normalize_field_paths(item, "relabel_fields", i, path)
+            overlap = sorted(set(relabel_fields) & set(ignore_fields))
+            if overlap:
+                raise ManifestError(
+                    f"{path}: 'assert.data[{i}]' relabels {overlap} but also declares them in "
+                    f"'ignore_fields' -- a relabelled field is compared, an ignored one is not")
+            overlap = sorted(set(relabel_fields) & set(sort_by))
+            if overlap:
+                raise ManifestError(
+                    f"{path}: 'assert.data[{i}]' relabels {overlap} and sorts by them in "
+                    f"'sort_by' -- a value too volatile for the golden cannot order the events")
+            if relabel_fields and project:
+                missing = sorted(set(relabel_fields) - set(project))
+                if missing:
+                    raise ManifestError(
+                        f"{path}: 'assert.data[{i}]' relabels {missing}, which 'project' excludes "
+                        f"from the comparison -- project onto them too")
             if ignore_fields and project:
                 raise ManifestError(
                     f"{path}: 'assert.data[{i}]' declares both 'ignore_fields' and 'project' "
@@ -813,6 +836,7 @@ def _normalize_assert(raw, test_dir: Path, path, *, is_source: bool = False,
                 input_path=None if inp is None else (test_dir / inp).resolve(),
                 match_path=(test_dir / match).resolve(),
                 ignore_fields=ignore_fields, project=project, sort_by=sort_by,
+                relabel_fields=relabel_fields,
             ))
 
     objects_raw = raw.get("gcs_objects")

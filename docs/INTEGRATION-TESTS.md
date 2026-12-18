@@ -227,6 +227,29 @@ Three behaviours worth knowing before you use them.
    event — so scope a fixture to the events that need it rather than reaching for a broader
    ignore.
 
+**`assert.data[].relabel_fields:`** asserts which events share a value the operator generates
+afresh on each run, such as a transaction id. Before comparing, each distinct non-null value of a
+named field is replaced by its first-seen ordinal (`#1`, `#2`, …), on the emitted events and on
+the golden alike, so the golden holds labels instead of ids. It takes the same paths as
+`ignore_fields`.
+
+<!-- snippet: shape integration-tier test.yaml keys -->
+```yaml
+assert:
+  data:
+    - match: expected/events.json
+      relabel_fields: [metadata.TxnID]
+```
+
+With a golden whose `TxnID`s run `#1 #1 #1 #2 #2 #2`, the case passes only when the first three
+events share one id, the last three share another, and the two differ.
+
+- Each path is numbered on its own, in event order, after any `sort_by`.
+- Values of different types are distinct (`1` is not `"1"`). A null stays null.
+- A label in the golden is a name, not a number: `a a b` means the same as `#1 #1 #2`.
+- A path that matches no emitted event fails the case, as for `ignore_fields`.
+- A path cannot also be in `ignore_fields` or `sort_by`, and with `project` it must be projected.
+
 `assert.gcs_objects:` (a bucket-relative object key, or list of them —
 never a `gs://` URI) supplements `assert.data` with a post-run check that each key genuinely exists in
 `${GCS_BUCKET}`; it requires `requires: [gcs]` and is `${...}`-token-rendered like everything else
@@ -646,8 +669,7 @@ assert:
           - {row: "01", cells: {"emp:name": "ann"}}
   ```
 
-  `table` must contain `${TID}`, so parallel runs do not share a table (a serial run's `${TID}` is
-  empty, and the next case re-creates the table, dropping one a failed case kept). `families` maps each
+  `table` must contain `${TID}`, so no two runs share a table. `families` maps each
   family to null; `gc` gives a family one rule (`num_versions`, `age_millis`, `age_seconds` or
   `age_days`, a whole number above 0). Seed keys and values are UTF-8 text, or `0x<hex>` for bytes
   (unlike `match`, which is plain hex); only `table` is token-rendered. A `matrix:` case re-creates

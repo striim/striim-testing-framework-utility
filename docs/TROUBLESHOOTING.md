@@ -170,8 +170,8 @@ which nothing executed as **exit 3, not a pass**.
 
 ## Prior-attempt Spanner, Vertica or Kafka resources
 
-A later attempt can fail with `collision:kafka-topic`, `collision:spanner-table` or
-`collision:vertica-table` after an earlier attempt's cleanup failed. This is intentional: attempts can use
+A later attempt can fail with `collision:kafka-topic`, `collision:spanner-table`,
+`collision:spanner-change-stream` or `collision:vertica-table` after an earlier attempt's cleanup failed. This is intentional: attempts can use
 the same run/worker/case name, but matching names and endpoints cannot prove an
 object's incarnation. Replay refuses prior-attempt sink deletes, and acquisition
 refuses to clear a resource that already exists.
@@ -197,6 +197,26 @@ admin = KafkaAdmin({"broker": os.environ["CLEANUP_BROKER"],
 topic = os.environ["CLEANUP_TOPIC"]
 admin.delete_topic(topic)
 assert not admin.topic_exists(topic), "topic is still present"
+PY
+```
+
+For a leftover Spanner change stream in the recorded emulator database (drop it before a table
+it names, which Spanner refuses to drop while the stream exists):
+
+```bash
+export SPANNER_EMULATOR_HOST='<recorded emulator endpoint>'
+export CLEANUP_PROJECT='<recorded project>' CLEANUP_INSTANCE='<recorded instance>'
+export CLEANUP_DATABASE='<recorded database>' CLEANUP_STREAM='<exact recorded change stream>'
+.venv-test/bin/python - <<'PY'
+import os
+from livetest.spanneradmin import SpannerAdmin
+admin = SpannerAdmin({"project": os.environ["CLEANUP_PROJECT"],
+                      "instance": os.environ["CLEANUP_INSTANCE"],
+                      "database": os.environ["CLEANUP_DATABASE"],
+                      "emulator_host": os.environ["SPANNER_EMULATOR_HOST"]})
+stream = os.environ["CLEANUP_STREAM"]
+admin.drop_owned_change_stream(stream)
+assert stream not in admin.list_owned_change_streams(), "change stream is still present"
 PY
 ```
 

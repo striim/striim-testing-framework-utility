@@ -299,6 +299,18 @@ class SpannerAdmin:
     def drop_owned_table(self, table):
         self._teardown_drop(f"DROP TABLE {_check_table(table)}", time.monotonic() + TEARDOWN_DDL_DEADLINE_S)
 
+    def list_owned_change_streams(self):
+        from livetest.lifecycle import bounded
+        _cols, rows = bounded(lambda: self._query(
+            "SELECT change_stream_name FROM information_schema.change_streams "
+            "WHERE change_stream_schema IN ('', 'public')"), 30)
+        return {r[0] for r in rows}
+
+    def drop_owned_change_stream(self, name):
+        if not _IDENT.fullmatch(name) or "." in name:
+            raise ValueError(f"unsafe change stream name: {name!r}")
+        self._teardown_drop(f"DROP CHANGE STREAM {name}", time.monotonic() + TEARDOWN_DDL_DEADLINE_S)
+
     def count_rows(self, table: str) -> int:
         _, rows = self._query(f"SELECT count(*) FROM {_check_table(table)}")
         return int(rows[0][0])
