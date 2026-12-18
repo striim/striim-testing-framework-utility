@@ -459,7 +459,9 @@ def _acquire_session_lock(config) -> None:
     a session that borrowed an already-running service has it destroyed -- `docker compose
     down -v`, volume included -- when the owner finishes.
 
-    Skipped for `--collect-only` (it touches no service), for xdist workers (they are one
+    Taken once collection shows a selected item that reaches a service
+    (`_start_session_if_needed`), or at configure by an xdist controller, which collects
+    nothing. Skipped for `--collect-only` (it touches no service), for xdist workers (they are one
     session with the controller), and under `INT_ALLOW_CONCURRENT_SESSIONS` for anyone who
     has read the above and means it.
     """
@@ -693,6 +695,9 @@ def pytest_sessionfinish(session, exitstatus):
         session.exitstatus = pytest.ExitCode.OK
     if os.environ.get("PYTEST_XDIST_WORKER"):
         return  # a worker, not the controller -- see live's plugin.py for the same guard
+    stash = getattr(session.config, "stash", None)
+    if stash is not None and stash.get(_NO_SERVICE_SESSION, False):
+        return  # took no session lock, started nothing; the record belongs to the lock's holder
     if _docker_mod is None or not _started_registry().exists():
         return
     lock = _compose_filelock()
@@ -1556,9 +1561,18 @@ def pytest_configure(config):
         except ValueError as e:
             raise pytest.UsageError(str(e)) from None
 
-    # Refuse a second concurrent session against this checkout -- see the docstring, which
-    # records what two of them actually do to each other. AFTER the parallel guard above so
-    # a misuse of -n still reports the more specific message.
+    # An xdist controller collects nothing, so it cannot wait for pytest_collection_finish: it
+    # starts the session here, AFTER the parallel guard above so a misuse of -n still reports the
+    # more specific message. Any other process starts it once collection shows it needs one.
+    if (nprocs or (dist and dist != "no")) and not os.environ.get("PYTEST_XDIST_WORKER"):
+        _start_service_session(config)
+    _install_case_records(config)
+
+
+def _start_service_session(config) -> None:
+    """Refuse a second concurrent session (see `_acquire_session_lock`'s docstring, which records
+    what two of them do to each other), then clear the provision registry. Both only once this
+    process holds the lock: a session that is refused, or needs no service, touches neither."""
     _acquire_session_lock(config)
 
     # Clear the ensure_provisioned_once registry once per run, on the CONTROLLER
@@ -1573,7 +1587,38 @@ def pytest_configure(config):
     if paths_mod.flag("SLT_PARALLEL") and not os.environ.get("PYTEST_XDIST_WORKER"):
         if _docker_mod is not None:
             _docker_mod.clear_provision_registry()
-    _install_case_records(config)
+
+
+#: Set on a session that took no session lock because it selected no item that reaches a service,
+#: or because another session holds it. Such a session started nothing, so it tears nothing down:
+#: the started-services record it would read belongs to the session that holds the lock.
+_NO_SERVICE_SESSION = pytest.StashKey[bool]()
+
+
+def _reaches_a_service(item) -> bool:
+    """`integration` and `docker` mark the items that start services; a service marker alone also
+    reaches one (the autouse cleanup fixtures connect for it)."""
+    names = {"integration", "docker", "postgres", "oracle", "spanner", "gcs"}
+    if _docker_mod is not None:
+        names |= set(_docker_mod.SUPPORTED_SERVICES)
+    return any(item.get_closest_marker(name) for name in names)
+
+
+def _start_session_if_needed(session) -> None:
+    """Take the session lock only when a SELECTED item (after `-m`, `-k` and this plugin's own
+    filters) reaches a service. A run of unit tests alone -- a project's hermetic gate that loads
+    this plugin -- then neither waits for nor blocks a real session on the same stack."""
+    config = session.config
+    if _session_lock is not None:
+        return                      # this process already holds it (an xdist controller)
+    if not any(_reaches_a_service(item) for item in session.items):
+        config.stash[_NO_SERVICE_SESSION] = True
+        return
+    try:
+        _start_service_session(config)
+    except pytest.UsageError:
+        config.stash[_NO_SERVICE_SESSION] = True
+        raise
 
 
 def _install_case_records(config) -> None:
@@ -1885,7 +1930,10 @@ _VARIANTS_SEEN = pytest.StashKey[dict]()
 def pytest_collection_finish(session):
     """`INT_VARIANT` narrows every variants case to the variant it names. A name that matched no
     variant of any collected case dropped them all and exited 0 without a word, which reads as a
-    passing run of fewer cases: it is a usage error. Otherwise one line says what was narrowed."""
+    passing run of fewer cases: it is a usage error. Otherwise one line says what was narrowed.
+
+    First, though, the session lock: `_start_session_if_needed`."""
+    _start_session_if_needed(session)
     only = manifest_mod._only_variant()
     if not only:
         return

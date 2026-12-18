@@ -276,6 +276,13 @@ the last release; the release makes it that version's entry.
   dropped nothing, so a case's tables and change streams stayed behind. Now every run drops
   only its own prefix's tables. A case whose SQL names a table without `${TID}` no longer has it
   cleaned up; real Cloud Spanner no longer refuses a serial run.
+- **The integration session lock is taken only when a selected item needs a service.** It is
+  taken after collection, once `-m`, `-k` and the plugin's filters have run, when a selected item
+  is marked `integration`, `docker` or a service. Before, loading the plugin took it, so a
+  project's unit gate that loads the plugin held the machine-wide lock and refused a real session
+  started beside it. A session that takes no lock, including a refused one, no longer tears down
+  the services another session recorded. An xdist controller still takes it at configure; a
+  refusal still exits 4.
 
 **New**
 

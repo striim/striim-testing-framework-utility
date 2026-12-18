@@ -179,7 +179,14 @@ mid-run leaves the file on disk with the lock free, and the next run proceeds. T
 "remove the stale lock" step, and there must never be one — see
 `test_session_guard_cannot_strand_future_runs_with_a_stale_file`.
 
-**The hermetic suite does not take it.** A session whose `-m` expression can select no
+**Only a session that needs a service takes it.** The lock is taken in
+`pytest_collection_finish`, once `-m`, `-k` and the plugin's own filters have run, and only when a
+selected item is marked `integration`, `docker` or a service. A run of unit tests alone (a project's
+hermetic gate that loads the plugin) neither waits for nor blocks a real session, and tears nothing
+down at session end; neither does a refused session. An xdist controller collects nothing, so it
+takes the lock in `pytest_configure`. A refusal exits 4 either way.
+
+**The hermetic suite keeps its state out of the shell's state directory.** A session whose `-m` expression can select no
 `integration` or `docker` item (the suite's own `-m 'not integration and not docker'`) touches no
 service, so `scripts/integration/conftest.py` points `SLT_STATE_DIR` at a temporary directory and
 drops `SLT_FRAMEWORK_HOME` and `INT_STACK_PREFIX` before the plugin's `pytest_configure` runs. A
