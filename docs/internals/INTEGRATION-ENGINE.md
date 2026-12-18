@@ -108,6 +108,9 @@ Nothing needs setting inside this checkout. The keys, their precedence and the `
   build under `SLT_PROJECT_ROOT` when it is set, as the case jars are; a module missing there skips
   the test. The value must be absolute (a leading `~/` is expanded). Unset, they walk up from the
   shim's own `integration/java`.
+- Those tests build and use `target/*-<series>.jar` for the series of `STRIIM_HOME`
+  (`ModuleJars.ensureFreshJarForRelease`), and pass that release to Maven. A fixed series that
+  differs from `STRIIM_HOME`'s is refused rather than matched against a leftover jar.
 
 ## Environment Variables
 

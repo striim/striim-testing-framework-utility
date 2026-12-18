@@ -283,6 +283,14 @@ the last release; the release makes it that version's entry.
   started beside it. A session that takes no lock, including a refused one, no longer tears down
   the services another session recorded. An xdist controller still takes it at configure; a
   refusal still exits 4.
+- **The Java shim's real-jar tests use the jar for `STRIIM_HOME`'s release.**
+  `IntegrationProcessorReferenceOpTest` and `UdfCoreReferenceUdfTest` call the new
+  `ModuleJars.ensureFreshJarForRelease`, which reads the series from the install's
+  `Platform-<version>.jar` and passes that release to Maven. Before, they asked for a `*-5.4.jar`
+  on every release, so on 5.2 they failed, or passed against a leftover 5.4 jar.
+  `ensureFreshJarForSeries` now refuses a series other than `STRIIM_HOME`'s and names it; a
+  project test that passes a fixed series should call `ensureFreshJarForRelease`. A build over
+  another series' jar runs `mvn clean package`. On 5.4 the same jar is used as before.
 
 **New**
 
@@ -298,7 +306,14 @@ the last release; the release makes it that version's entry.
 - **The live Spanner admin client dials the emulator its connection names.** It used to set
   `SPANNER_EMULATOR_HOST` for the whole process on first use, so every later client in that
   process reached the first emulator. The variable is now set only while a client is built.
-
+- **Per-case container CPU, memory, heap and GC in the sidecar (`SLT_RESOURCE_SAMPLING=1`).** One
+  `docker stats` stream for every container, and the Striim JVMs' JMX exporters every 5 s plus at each
+  window start, summarised per case into `deploy`, `run`, `work` and `case` windows under a new optional
+  `resources` key of the case's `.slt.json` record. Containers outside the stack under test are summed
+  into `foreign_cpu_percent`; the framework records it and withholds nothing. A passed diff or data
+  record gains `done_s`, the end of `run`. Refused in a parallel run and with `SLT_SERVICES_HOST` set.
+  Off by default, and the sidecar is unchanged when off. See
+  [ENGINE.md](docs/internals/ENGINE.md#resource-sampling).
 - **`server_files:` and `generate:` entries can place files on the agent.** `on_agent: true` puts
   the file on the agent instead of the app nodes, for a reader deployed `IN ${SOURCE_GROUP}`. It
   needs `topology: cluster` and is refused at load otherwise, with `load:`, and in a `lifecycle:`

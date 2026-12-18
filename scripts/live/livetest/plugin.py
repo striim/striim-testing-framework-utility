@@ -81,6 +81,7 @@ from livetest import releases as _releases
 from livetest import infra as _slt_infra   # infrastructure ownership, C7.1
 from livetest import lifecycle as _slt_lifecycle   # lifecycle witnesses, C7.2-C7.3
 from livetest import evidence as _slt_evidence     # evidence envelope, C7.4
+from livetest import resources as _slt_resources   # SLT_RESOURCE_SAMPLING
 from livetest import ownership as _slt_ownership   # ownership ledger, C7.6
 
 _STATE_DIR = paths.state_dir()
@@ -380,6 +381,9 @@ def pytest_configure(config):
             "(${TID}/${TID_ORACLE}, kafka/gcs derived names) so parallel runs are supported, "
             "but you must opt in explicitly: set SLT_PARALLEL=1 to allow pytest-xdist "
             "(-n/--dist). Without it the guard stays on.")
+    _refused = _slt_resources.refusal(os.environ, numprocesses=nprocs, dist=dist)
+    if _refused:
+        raise pytest.UsageError("livetest: " + _refused)
     # A malformed STRIIM_API_TIMEOUT is a configuration error: refuse the run now, not when the
     # first client is built after provisioning, where it would read as a missing cluster.
     from livetest.striim import striim_api
@@ -2525,7 +2529,27 @@ class LiveItem(pytest.Item):
     def runtest(self):
         self._slt_cleanup_active = False
         self._slt_interrupted = False
-        return _interrupt_teardown(self._runtest, self)
+        if not _slt_resources.enabled(os.environ):
+            return _interrupt_teardown(self._runtest, self)
+        return self._runtest_sampled()
+
+    def _runtest_sampled(self):
+        """runtest under SLT_RESOURCE_SAMPLING=1: the case's call-phase stamps, and its windows
+        recorded for the sidecar however the case ends."""
+        sampler = _slt_resources.session(self.config, os.environ)
+        if sampler is None:
+            return _interrupt_teardown(self._runtest, self)
+        sampler.start()
+        self._slt_res_marks = {}
+        _slt_resources.mark(self, "call_start", scrape=True)
+        try:
+            return _interrupt_teardown(self._runtest, self)
+        finally:
+            _slt_resources.mark(self, "call_end")
+            try:
+                sampler.record_case(self.nodeid, self._slt_res_marks, list(getattr(self, "_slt_records", [])))
+            except Exception as e:
+                sampler.errors.append(f"{self.nodeid}: windows: {e!r}")
 
     def _runtest(self):
         self._slt_records = []          # per-assertion structured records for the .slt.json sidecar
@@ -3290,6 +3314,7 @@ class LiveItem(pytest.Item):
             # §85.3: a diff's `elapsed_s` runs from here (the TQL import starts the app), or from
             # the last post_start input below, not from its own first poll.
             _diff_clock = time.monotonic()
+            _slt_resources.mark(self, "deploy_start", scrape=True)
 
             def _accept_halt(exc):
                 if isinstance(exc, uiform.UiFormError):
@@ -3313,6 +3338,7 @@ class LiveItem(pytest.Item):
                 try:
                     _deploy_tql_once_retrying(
                         client, _rendered_tql(m, tokens, upload_renames), ns, m.name)
+                    _slt_resources.mark(self, "deploy_end", scrape=True)
                     deployed = True
                     client.await_running(app, timeout=min(m.timeout, 90),
                                          progress=_hb("waiting for app RUNNING"))
@@ -3376,6 +3402,7 @@ class LiveItem(pytest.Item):
                         _in_use.__enter__()
                         in_use_held = True
                         _deploy_case_tql(client, _rendered_tql(m, tokens, upload_renames))
+                        _slt_resources.mark(self, "deploy_end", scrape=True)
                         deployed = True
                         _diff_clock = time.monotonic()   # the restart and redeploy are not lag
                     elif not deployed:
@@ -3393,6 +3420,7 @@ class LiveItem(pytest.Item):
                 try:
                     _deploy_tql_once_retrying(
                         client, _rendered_tql(m, tokens, upload_renames), ns, m.name)
+                    _slt_resources.mark(self, "deploy_end", scrape=True)
                     deployed = True
                 except Exception as e:
                     expect_halt_early = _accept_halt(e)
@@ -4196,7 +4224,8 @@ class LiveItem(pytest.Item):
                             self._slt_records += assert_data(
                                 admin, group, m.dir, timeout=m.timeout, poll=m.diff_poll,
                                 status_probe=_terminal_probe, db=_spec_route(group[0]),
-                                progress=_hb("asserting data"), tokens=tokens)
+                                progress=_hb("asserting data"), tokens=tokens,
+                                **_slt_resources.done_clock(self))
                         ran = True
                     if m.assert_.get("diff"):
                         _report(m.name, "asserting: diff")
@@ -4212,7 +4241,8 @@ class LiveItem(pytest.Item):
                         # a legacy diff.exact true is also recorded as a legacy-text/1 comparison.
                         self._slt_records += _slt_exact.legacy_diff(
                             assert_diff, admin_map, specs, collector=self._slt_data, **diff_kwargs(m, _diff_clock),
-                            status_probe=_terminal_probe, progress=_hb("asserting diff"))
+                            status_probe=_terminal_probe, progress=_hb("asserting diff"),
+                            **_slt_resources.done_clock(self))
                         ran = True
                     if m.assert_.get("file"):
                         _report(m.name, "asserting: file")
@@ -4324,7 +4354,9 @@ class LiveItem(pytest.Item):
                     # after the last tier closes that window (skipped under expect_halt).
                     if ran:
                         _terminal_probe(after_last=True)
+                    _slt_resources.mark(self, "assert_end")
                 except AssertionFailed as e:
+                    _slt_resources.mark(self, "assert_end")
                     self._slt_records.extend(e.records)
                     raise
             if not ran:
@@ -4693,6 +4725,7 @@ def pytest_testnodedown(node, error):
 
 
 def pytest_unconfigure(config):
+    _slt_resources.stop(config)
     # Releases the exclusive endpoint lease or the shared marker, even after a session error.
     _slt_infra.release(config)
 
@@ -4827,6 +4860,7 @@ def _slt_write_sidecar(config):
     results = getattr(config, "_slt_results", None)
     if not path or not results:
         return
+    _slt_resources.attach(config, results)
     try:
         write_sidecar(path, list(results.values()))
     except Exception as e:
@@ -4894,6 +4928,7 @@ def _slt_case_recorder(config):
 @pytest.hookimpl(tryfirst=True)
 def pytest_sessionfinish(session, exitstatus):
     config = session.config
+    _slt_resources.stop(config)  # every sample is in before the sidecar summarises it, and before teardown
     _slt_write_sidecar(config)   # before any early-return below, so KEEP_SERVICES still emits it
     # Before the teardown early-returns below, for the same reason the sidecar is: a run that
     # proved nothing must say so whether or not services are being kept. Assigned only on a

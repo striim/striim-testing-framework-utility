@@ -166,7 +166,7 @@ def _source_count(admins: dict, spec: dict) -> int | None:
 
 def assert_diff(admins: dict, specs: list[dict], timeout: int, poll: float = 2.0,
                  status_probe=None, *, db: str | None = None, progress=None,
-                 clock_start: float | None = None) -> list[dict]:
+                 clock_start: float | None = None, done_clock: float | None = None) -> list[dict]:
     """Poll until every target holds its source; one passed record per spec, with `elapsed_s`.
 
     `admins` maps db-name -> admin (each exposing select_rows). Every source must be non-empty (an
@@ -178,6 +178,10 @@ def assert_diff(admins: dict, specs: list[dict], timeout: int, poll: float = 2.0
     clock starts at the first poll. When the FIRST poll already passes, the target was equal before
     anything measured it, so the time is only an upper bound and the record says so
     (`elapsed_upper_bound`).
+
+    `done_clock` (SLT_RESOURCE_SAMPLING only: the case's deploy start, a `time.monotonic()` value) adds
+    `done_s` to each passed record: the same end point as `elapsed_s` (the passing poll's `observed`,
+    before any stable_seconds), in seconds after it.
     """
     read_deadline = time.monotonic() + timeout
     # Per spec: [rows or None, distinct rows or None, row count]. An exact spec on counting admins
@@ -204,6 +208,7 @@ def assert_diff(admins: dict, specs: list[dict], timeout: int, poll: float = 2.0
     # reads targets in full: a count that still matches proves nothing about a changed row.
     stable_for = max((float(s.get("stable_seconds", 0)) for s in specs), default=0.0)
     passed = passed_at = None   # (elapsed, upper) of the first passing poll, and when it passed
+    done = {}                   # {"done_s": ...} with done_clock, from the first passing poll
     # A source read inside a poll (the lazy read below) can take minutes. When it delays the last
     # spec's observation in the passing poll, or delayed the poll before it, the time is late by
     # up to that read: report it as an upper bound rather than as a measurement.
@@ -246,7 +251,7 @@ def assert_diff(admins: dict, specs: list[dict], timeout: int, poll: float = 2.0
                 return [
                     build_assertion_result(type="diff", status="passed", spec=s, target=s["target"], db=db,
                                             detail="ok", expected=exp, actual=act, elapsed_s=elapsed,
-                                            elapsed_upper_bound=upper)
+                                            elapsed_upper_bound=upper, **done)
                     for s, (ok, d, exp, act) in zip(specs, results)
                 ]
             if any(unread) and now >= max(deadline, passed_at + stable_for):
@@ -275,6 +280,8 @@ def assert_diff(admins: dict, specs: list[dict], timeout: int, poll: float = 2.0
             # quantisation. A failed poll is a count where `diff_counts_rows` allows it.
             elapsed = observed - zero
             upper = (first and clock_start is not None) or lazy_read_before_last or lazy_before
+            if done_clock is not None:
+                done = {"done_s": observed - done_clock}
             if stable_for > 0:
                 passed, passed_at = (elapsed, upper), time.monotonic()
                 time.sleep(min(poll or 0.05, stable_for))
@@ -282,7 +289,7 @@ def assert_diff(admins: dict, specs: list[dict], timeout: int, poll: float = 2.0
             return [
                 build_assertion_result(type="diff", status="passed", spec=s, target=s["target"], db=db,
                                         detail="ok", expected=exp, actual=act, elapsed_s=elapsed,
-                                        elapsed_upper_bound=upper)
+                                        elapsed_upper_bound=upper, **done)
                 for s, (ok, d, exp, act) in zip(specs, results)
             ]
         first, lazy_before = False, lazy_in_poll

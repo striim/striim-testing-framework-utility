@@ -31,11 +31,14 @@ _TEST_KEYS = {
     "name", "nodeid", "status", "topology", "services", "duration", "skip_reason",
     "assertions",
 }
+# OPTIONAL, present only with SLT_RESOURCE_SAMPLING=1: the case's container CPU/memory and Striim
+# JVM heap/GC per window (livetest/resources.py). Absent, every record is as before.
+_TEST_OPTIONAL_KEYS = {"resources"}
 _ASSERTION_KEYS = {"type", "target", "db", "spec", "status", "detail", "expected", "actual"}
 # §85.3. OPTIONAL, and declared rather than smuggled: _require_keys refuses any key it has not
 # been told about, so an undeclared extra field fails validation at the call site. Absent on every
 # assertion type but `diff`, and absent on a diff that never converged.
-_ASSERTION_OPTIONAL_KEYS = {"elapsed_s", "elapsed_upper_bound"}
+_ASSERTION_OPTIONAL_KEYS = {"elapsed_s", "elapsed_upper_bound", "done_s"}
 _VALUE_ALLOWED_KEYS = {"kind", "rows", "count", "size", "truncated"}
 
 
@@ -234,11 +237,19 @@ def _validate_assertion(a, ctx: str) -> None:
         if a["elapsed_upper_bound"] is not True or "elapsed_s" not in a:
             raise SchemaError(f"{ctx}: 'elapsed_upper_bound' must be true and sit beside "
                               f"'elapsed_s', got {a.get('elapsed_upper_bound')!r}")
+    if "done_s" in a:
+        # SLT_RESOURCE_SAMPLING only: when the first passing poll observed the target, in seconds
+        # after the case's deploy started. The end of the case's `run` and `work` windows.
+        if a["type"] not in ("diff", "data") or a["status"] != "passed":
+            raise SchemaError(f"{ctx}: 'done_s' belongs to a passed diff or data assertion, "
+                              f"got type {a['type']!r} status {a['status']!r}")
+        if not _is_number(a["done_s"]) or a["done_s"] < 0:
+            raise SchemaError(f"{ctx}: 'done_s' must be a non-negative number, got {a['done_s']!r}")
 
 
 def _validate_test(t, ctx: str) -> None:
     t = _require_dict(t, ctx)
-    _require_keys(t, _TEST_KEYS, ctx)
+    _require_keys(t, _TEST_KEYS, ctx, _TEST_OPTIONAL_KEYS)
 
     if not isinstance(t["name"], str) or not t["name"]:
         raise SchemaError(f"{ctx}: 'name' must be a non-empty string")
@@ -258,6 +269,10 @@ def _validate_test(t, ctx: str) -> None:
         raise SchemaError(f"{ctx}: 'assertions' must be a list")
     for i, a in enumerate(t["assertions"]):
         _validate_assertion(a, f"{ctx}.assertions[{i}]")
+    if "resources" in t:
+        r = _require_dict(t["resources"], f"{ctx}.resources")
+        _require_keys(r, {"sampler", "done_from", "windows"}, f"{ctx}.resources")
+        _require_dict(r["windows"], f"{ctx}.resources.windows")
 
 
 def validate(doc: dict) -> None:
@@ -322,6 +337,7 @@ def build_assertion_result(
     actual: dict | None = None,
     elapsed_s: float | None = None,
     elapsed_upper_bound: bool = False,
+    done_s: float | None = None,
     max_rows: int = 200,
     max_bytes: int = 65536,
 ) -> dict:
@@ -376,6 +392,11 @@ def build_assertion_result(
         record["elapsed_s"] = round(float(elapsed_s), 3)
         if elapsed_upper_bound:
             record["elapsed_upper_bound"] = True
+    # SLT_RESOURCE_SAMPLING only; omitted otherwise, so the record is byte-identical when it is off.
+    if done_s is not None:
+        if isinstance(done_s, bool) or not isinstance(done_s, (int, float)):
+            raise SchemaError(f"build_assertion_result(): 'done_s' must be a number, got {done_s!r}")
+        record["done_s"] = round(max(0.0, float(done_s)), 3)
     _validate_assertion(record, "build_assertion_result()")
     return record
 
