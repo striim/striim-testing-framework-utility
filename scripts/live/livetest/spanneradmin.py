@@ -2,6 +2,7 @@ from __future__ import annotations
 import os
 import re
 import json
+import threading
 import time
 from livetest.sqlutil import coerce_cell
 
@@ -51,6 +52,26 @@ def _jsonify(v):
 # per call leaks until the process hits EMFILE ("Too many open files"), which surfaces as
 # grpc core noise (completion_queue.cc / wakeup_fd_pipe.cc) rather than a Python error.
 _CLIENTS: dict = {}
+_ENV_LOCK = threading.Lock()
+
+
+def _with_emulator_env(emulator: str, make):
+    """``make()`` with SPANNER_EMULATOR_HOST set to ``emulator``, then the variable as it was.
+
+    google-cloud-spanner's Client reads the variable once, in its constructor, and dials that
+    emulator for its whole life. Setting it for the process (the old ``setdefault``) kept the first
+    emulator for every later Client, so a worker that had reached the stack's emulator would build its
+    own emulator's Client against the stack's (livetest.spanner_worker)."""
+    with _ENV_LOCK:
+        prior = os.environ.get("SPANNER_EMULATOR_HOST")
+        os.environ["SPANNER_EMULATOR_HOST"] = emulator
+        try:
+            return make()
+        finally:
+            if prior is None:
+                os.environ.pop("SPANNER_EMULATOR_HOST", None)
+            else:
+                os.environ["SPANNER_EMULATOR_HOST"] = prior
 
 # The emulator's refusal of a schema change while another, or a read-write transaction, is in progress.
 _CONCURRENT = "concurrent schema change operation or read-write transaction is already in progress"
@@ -77,11 +98,10 @@ class SpannerAdmin:
         if self._client is not None:
             return self._client
         emulator = self.dsn["emulator_host"]
-        os.environ.setdefault("SPANNER_EMULATOR_HOST", emulator)
         key = (self.dsn["project"], emulator)
         if key not in _CLIENTS:
             from google.cloud import spanner
-            _CLIENTS[key] = spanner.Client(project=self.dsn["project"])
+            _CLIENTS[key] = _with_emulator_env(emulator, lambda: spanner.Client(project=self.dsn["project"]))
         return _CLIENTS[key]
 
     def _db(self):

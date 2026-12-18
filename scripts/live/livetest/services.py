@@ -563,6 +563,33 @@ def compose_down(defn: ServiceDef, compose_run=None) -> None:
         raise ServiceError(f"docker compose down failed for {defn.name}: "
                            f"{(getattr(r, 'stderr', '') or '').strip()[-500:]}")
 
+def docker_base(defn: ServiceDef, env: dict) -> dict:
+    """The connection settings of ``defn``'s Docker container: its ``docker_defaults``, the published
+    host ports its ``docker_env`` names, the admin host and the host the Striim app uses
+    (``view_host``). ``resolve`` and the per-worker Spanner emulators (``spanner_worker``) share it."""
+    base = dict(defn.docker_defaults)
+    # Honor the same env vars compose.yaml interpolates for published host ports. Without this the
+    # emulator moves and the admin client does not: SLT_SPANNER_GRPC_HOST_PORT=9110 publishes on
+    # 9110 while SpannerAdmin keeps dialing 9010, and every requires: [spanner] test errors.
+    for key, envname in defn.docker_env.items():
+        override = (env.get(envname) or "").strip()
+        if override:
+            base[key] = override
+    # The service container publishes its port on the DOCKER HOST. When the test process itself runs
+    # in a container (a containerized test runner), docker_defaults' "localhost"
+    # is that test container — not the host — so the admin/pytest connection is refused (DPY-6005 /
+    # ECONNREFUSED). SLT_SERVICES_HOST (e.g. host.docker.internal) is the docker-host gateway the
+    # containerized console already uses to reach Striim; honor it for the admin base host too.
+    # Unset (pytest running ON the docker host) leaves the localhost default unchanged.
+    svc_host = (env.get("SLT_SERVICES_HOST") or "").strip()
+    if svc_host and base.get("host") in (None, "localhost", "127.0.0.1"):
+        base["host"] = svc_host
+    # Host the Striim APP uses to reach this service: localhost for a native/host
+    # Striim, host.docker.internal for a containerized Striim (SLT_STRIIM_VIEW_HOST).
+    base["view_host"] = env.get("SLT_STRIIM_VIEW_HOST", base.get("host", "localhost"))
+    return base
+
+
 def resolve(name: str, env: dict, started: set, compose_up=None, post_up=None, progress=None) -> ResolvedService:
     defn = load_service(name)
     from livetest.service_env import require_env, RegistryError
@@ -596,27 +623,7 @@ def resolve(name: str, env: dict, started: set, compose_up=None, post_up=None, p
         else:
             base["view_host"] = host
         return ResolvedService(name=name, mode="live", base=base, started=False)
-    # docker mode
-    base = dict(defn.docker_defaults)
-    # Honor the same env vars compose.yaml interpolates for published host ports. Without this the
-    # emulator moves and the admin client does not: SLT_SPANNER_GRPC_HOST_PORT=9110 publishes on
-    # 9110 while SpannerAdmin keeps dialing 9010, and every requires: [spanner] test errors.
-    for key, envname in defn.docker_env.items():
-        override = (env.get(envname) or "").strip()
-        if override:
-            base[key] = override
-    # The service container publishes its port on the DOCKER HOST. When the test process itself runs
-    # in a container (a containerized test runner), docker_defaults' "localhost"
-    # is that test container — not the host — so the admin/pytest connection is refused (DPY-6005 /
-    # ECONNREFUSED). SLT_SERVICES_HOST (e.g. host.docker.internal) is the docker-host gateway the
-    # containerized console already uses to reach Striim; honor it for the admin base host too.
-    # Unset (pytest running ON the docker host) leaves the localhost default unchanged.
-    svc_host = (env.get("SLT_SERVICES_HOST") or "").strip()
-    if svc_host and base.get("host") in (None, "localhost", "127.0.0.1"):
-        base["host"] = svc_host
-    # Host the Striim APP uses to reach this service: localhost for a native/host
-    # Striim, host.docker.internal for a containerized Striim (SLT_STRIIM_VIEW_HOST).
-    base["view_host"] = env.get("SLT_STRIIM_VIEW_HOST", base.get("host", "localhost"))
+    base = docker_base(defn, env)
     first = defn.container not in started
     if first:
         def _do_up():
