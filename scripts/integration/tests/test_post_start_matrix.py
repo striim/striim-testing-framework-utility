@@ -30,7 +30,7 @@ def test_pre_start_with_a_matrix_still_loads(tmp_path):
 
 
 def test_a_reader_case_cannot_be_an_expect_error_case(tmp_path):
-    # Why _expect_error needs no post-start seed hook: no source case ever reaches it.
+    # Why _expect_error needs no post-start seed hook: a source case with expect_error is refused when it asks for one.
     with pytest.raises(ManifestError):
         _load(tmp_path, "source: {max_ticks: 5, seed_when: post_start}\n"
                         "assert:\n  expect_error: refused for a reason\n")
