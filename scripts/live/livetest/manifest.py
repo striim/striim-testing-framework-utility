@@ -86,8 +86,8 @@ _ALTER_RECOMPILE_KEYS = {"type", "app", "file", "delay_before_stop", "interrupt"
 # The keys each block entry's parser reads; anything else is refused at load, naming the key.
 # `source_db`/`target_db` are the deprecated ddl/seed route keys, still read (with a warning).
 _FILE_ENTRY_KEYS = {"file", "db", "source_db", "target_db", "local"}
-_SERVER_FILE_KEYS = {"file", "dest", "when", "load"}
-_GENERATE_KEYS = {"kind", "workload", "dest", "when"}
+_SERVER_FILE_KEYS = {"file", "dest", "when", "load", "on_agent"}
+_GENERATE_KEYS = {"kind", "workload", "dest", "when", "on_agent"}
 _CONCURRENT_KEYS = {"db", "file", "loop_interval"}
 _STOP_START_CYCLE_KEYS = {"type", "cycles", "delay_before_stop", "stop_duration", "concurrent"}
 # How alter_recompile takes the app down before the swap: STOP (no flush) or QUIESCE (the drain).
@@ -473,7 +473,27 @@ def _external_source(file: str) -> bool:
 _GS_URL = re.compile(r"gs://[^/\s]+/\S+\Z")
 
 
-def _normalize_server_files(raw, path=None) -> list:
+class AgentServerFile(tuple):
+    """A `server_files` entry with `on_agent: true`: placed on the agent, not the app nodes. It
+    unpacks and compares as the (file, dest, when, load) tuple every other entry is; the runner
+    reads ``getattr(entry, "on_agent", False)``."""
+    on_agent = True
+
+
+def _on_agent(item, key: str, path, topology: str) -> bool:
+    # `on_agent: true` places the entry's files on the agent, for a reader deployed
+    # `IN ${SOURCE_GROUP}`. Only a topology that guarantees an agent has one to place them on.
+    v = item.get("on_agent", False)
+    if not isinstance(v, bool):
+        raise ManifestError(f"{path}: '{key}' on_agent must be true or false, got {v!r}: {item!r}")
+    if v and topology not in ("cluster", "agent"):
+        raise ManifestError(
+            f"{path}: '{key}' on_agent: true needs 'topology: cluster' (the only topology with an "
+            f"agent); this case's topology is {topology!r}: {item!r}")
+    return v
+
+
+def _normalize_server_files(raw, path=None, topology: str = "single", lifecycle: bool = False) -> list:
     # server_files: place a test-dir file onto the Striim server before deploy or after
     # RUNNING. Each entry is {file (test-relative), dest, when, load}. Normally dest is
     # a literal server path. `load: true` (pre_deploy entries only) is different: dest
@@ -484,7 +504,8 @@ def _normalize_server_files(raw, path=None) -> list:
     # prebuilt jar with no buildable op:/udf: module in-repo. That method UNLOADs first
     # (best-effort, a no-op if nothing's loaded yet) then LOADs, so it's safe on both a
     # fresh cluster and a re-run against an already-loaded namespace (a raw in-TQL LOAD
-    # would conflict on the latter). Returns (file, dest, when, load) tuples.
+    # would conflict on the latter). Returns (file, dest, when, load) tuples; an
+    # `on_agent: true` entry's is an AgentServerFile.
     if raw is None:
         return []
     if not isinstance(raw, list):
@@ -524,6 +545,18 @@ def _normalize_server_files(raw, path=None) -> list:
             if src.startswith("gs://") and "${" not in src and not _GS_URL.match(src):
                 raise ManifestError(
                     f"{path}: 'server_files' file {src!r} must be gs://<bucket>/<object>: {item!r}")
+        if _on_agent(item, "server_files", path, topology):
+            if load:
+                raise ManifestError(
+                    f"{path}: 'server_files' on_agent: true cannot be combined with load: a jar is "
+                    f"registered on the servers; an OP the agent needs is an op: entry with "
+                    f"on_agent: true: {item!r}")
+            if lifecycle:
+                raise ManifestError(
+                    f"{path}: 'server_files' on_agent: true is not supported in a lifecycle case: "
+                    f"its owned directory exists on the app nodes only: {item!r}")
+            out.append(AgentServerFile((src, item["dest"], when, load)))
+            continue
         out.append((src, item["dest"], when, load))
     return out
 
@@ -552,7 +585,7 @@ def _normalize_load(raw, item):
         f"'server_files' load must be true/false or one of "
         f"{sorted(VALID_SERVER_FILE_LOADS)} (\'op\' is accepted for \'open_processor\'): {item!r}")
 
-def _normalize_generate(raw, source_dir, path) -> list:
+def _normalize_generate(raw, source_dir, path, topology: str = "single") -> list:
     # generate: run a data GENERATOR at a lifecycle point and place its output onto the
     # Striim server -- the dynamic analog of `server_files:` (static test-dir files), so a
     # test ships a ~30-line workload.yaml instead of committed binary fixtures. Each entry
@@ -604,7 +637,9 @@ def _normalize_generate(raw, source_dir, path) -> list:
                 f"({wpath} is not under {sdir})")
         if not wpath.is_file():
             raise ManifestError(f"{path}: 'generate' workload file not found: {wpath}")
-        out.append({"kind": kind, "workload": wpath, "dest": dest, "when": when})
+        # `on_agent` is carried only when set, so the common shape stays as it was.
+        out.append({"kind": kind, "workload": wpath, "dest": dest, "when": when,
+                    **({"on_agent": True} if _on_agent(item, "generate", path, topology) else {})})
     return out
 
 def _normalize_uploads(raw, path, label: str = "op.upload") -> list:
@@ -1978,8 +2013,9 @@ def load_manifest(path: Path) -> TestManifest:
         purpose=purpose,
         modules=modules,
         op_uploads=op_uploads,
-        server_files=_normalize_server_files(raw.get("server_files"), path),
-        generate_specs=_normalize_generate(raw.get("generate"), source_dir, path),
+        server_files=_normalize_server_files(raw.get("server_files"), path, topology=topology,
+                                             lifecycle=_slt_lc_spec is not None),
+        generate_specs=_normalize_generate(raw.get("generate"), source_dir, path, topology=topology),
         persistent_stream_names=persistent_stream_names,
         source_dir=source_dir,
         local_files=local_files,

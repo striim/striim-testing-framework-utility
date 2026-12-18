@@ -21,6 +21,20 @@ When a halt happens while the app runs and the cluster's server log cannot be re
 fails instead of passing unchecked. If such a case starts failing with "the node log could not be
 read", fix the stack (the app nodes' containers must answer `docker exec`), not the case.
 
+### Spanner change streams in `lifecycle:` cases
+
+A `lifecycle:` case's Spanner `ddl:` file that runs `CREATE CHANGE STREAM` is refused before it
+runs unless the stream's name starts with `${TID}` and is unqualified (unquoted lowercase on
+`spanner-postgres`). Rename such a stream. A stream that a run of an older framework leaked is
+not removed by the new cleanup; drop it by hand or recreate the emulator.
+
+### `${TID}` in serial integration runs
+
+A serial integration or perf run now renders `${TID}`/`${TID_ORACLE}` as a random id, as a
+parallel one does, and no longer drops the shared Postgres schemas. A case or script that names a
+table without `${TID}` gets no cleanup of it: add `${TID}` to the name. Tables that earlier serial
+runs left on Oracle or Spanner are not removed; drop them by hand or recreate the containers.
+
 ### One rebuild of every operator jar
 
 The live tier now keeps a `<jar>.sources` record as the integration tier does. The first live run

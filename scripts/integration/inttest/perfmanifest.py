@@ -111,8 +111,13 @@ class PerfJvmSpec:
 
 @dataclass(frozen=True)
 class PerfCorrectnessSpec:
-    """Normalized `performance.correctness:` block. `mode` defaults to `"sampled"`."""
+    """Normalized `performance.correctness:` block. `mode` defaults to `"sampled"`.
+
+    `events_per_replay` (mode `disabled` only) is the number of events every measured replay must
+    emit, for an operator whose output no fixed expected file can hold (a cyclic generator's
+    sequence keeps rising across replays). None: no count is asserted."""
     mode: str = DEFAULT_CORRECTNESS_MODE
+    events_per_replay: int | None = None
 
 
 @dataclass(frozen=True)
@@ -239,11 +244,21 @@ def _normalize_correctness(raw, path) -> PerfCorrectnessSpec:
         return PerfCorrectnessSpec()
     if not isinstance(raw, dict):
         raise PerfManifestError(f"{path}: 'performance.correctness' must be a mapping, got {raw!r}")
-    _reject_unknown_keys(raw, {"mode"}, "'performance.correctness'", path)
+    _reject_unknown_keys(raw, {"mode", "events_per_replay"}, "'performance.correctness'", path)
     mode = raw.get("mode", DEFAULT_CORRECTNESS_MODE)
     if mode not in _CORRECTNESS_MODES:
         raise PerfManifestError(f"{path}: 'performance.correctness.mode' must be one of {sorted(_CORRECTNESS_MODES)}, got {mode!r}")
-    return PerfCorrectnessSpec(mode=mode)
+    count = raw.get("events_per_replay")
+    if count is not None:
+        if isinstance(count, bool) or not isinstance(count, int) or count < 1:
+            raise PerfManifestError(
+                f"{path}: 'performance.correctness.events_per_replay' must be a positive integer, "
+                f"got {count!r}")
+        if mode != "disabled":
+            raise PerfManifestError(
+                f"{path}: 'performance.correctness.events_per_replay' is for mode 'disabled'; with "
+                f"mode {mode!r} the expected file already fixes the count of a replay")
+    return PerfCorrectnessSpec(mode=mode, events_per_replay=count)
 
 
 def _normalize_metrics(raw, path) -> PerfMetricsSpec:
@@ -338,10 +353,10 @@ def _normalize_performance(raw, test_dir: Path, path, *, is_source: bool = False
 def _perf_target_block(raw: dict, path) -> dict:
     """The `target:` block as the shared normalizer should see it in perf mode.
 
-    Perf drives a writer through PerformanceProcessor, which honours only
-    `target.distribution_id`: it always attaches a position and never restarts. So a key that
-    asks for something else is refused here rather than silently measuring the recovery path
-    with no restart. `target.input` is not read in perf mode (the driver is fed
+    Perf drives a writer through PerformanceProcessor, which honours `target.distribution_id`
+    and `target.positions` (false drives the no-recovery path: null positions, RECOVERY off) and
+    never restarts. So a key that asks for a restart or mid-run SQL is refused here rather than
+    silently measuring without it. `target.input` is not read in perf mode (the driver is fed
     `performance.input`), so it is optional here; when absent the shared normalizer, which
     requires it, is handed `performance.input` instead."""
     target = raw.get("target")
@@ -356,13 +371,15 @@ def _perf_target_block(raw: dict, path) -> dict:
         refused.append("'restart_after' (perf never restarts the writer)")
     if "mid_run" in target:
         refused.append("'mid_run' (perf runs no SQL between events)")
-    if target.get("positions") is False:
-        refused.append("'positions: false' (perf always attaches a position)")
+    if "background_failure" in target:
+        refused.append("'background_failure' (perf asserts no application-manager report)")
+    if "failed_stop_after" in target:
+        refused.append("'failed_stop_after' (perf never stops the writer)")
     if refused:
         raise manifest_mod.ManifestError(
             f"{path}: perf mode does not support {', '.join(refused)} in 'target:'. Only "
-            f"'distribution_id' changes what a perf target case measures; measure recovery in the "
-            f"regression tier instead")
+            f"'distribution_id' and 'positions' change what a perf target case measures; measure "
+            f"recovery in the regression tier instead")
     if "input" not in target:
         performance = raw.get("performance")
         perf_input = performance.get("input") if isinstance(performance, dict) else None
@@ -406,6 +423,10 @@ def load_perf_manifest(path) -> PerfManifest:
             f"{path}: top-level 'timeout' is not read in a perf case -- a measured iteration is "
             f"bounded by 'performance.timeout' (default {DEFAULT_TIMEOUT} s); move it there")
     _reject_unknown_keys(raw, {"performance"} | _TEST_MANIFEST_KEYS, "top level", path)
+    if "app" in raw:
+        raise PerfManifestError(
+            f"{path}: perf mode does not drive an Open Processor's App ('app:'); it measures the "
+            f"core. Drop the block, or move the case to the regression tier")
 
     perf_dir = path.parent
     try:
@@ -414,6 +435,10 @@ def load_perf_manifest(path) -> PerfManifest:
         raise PerfManifestError(str(e)) from e
     performance = _normalize_performance(raw.get("performance"), perf_dir, path,
                                          is_source=source is not None)
+    if raw.get("target") is not None and performance.correctness.events_per_replay is not None:
+        raise PerfManifestError(
+            f"{path}: 'performance.correctness.events_per_replay' has no meaning for a 'target:' "
+            f"case: a writer emits no events, and the target checks show what it wrote")
 
     try:
         properties = manifest_mod._normalize_properties(raw.get("properties"), path)

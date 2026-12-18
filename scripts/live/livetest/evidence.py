@@ -198,9 +198,28 @@ def host_id(hostname: str | None = None) -> str:
 
 
 def redact_text(text, secrets, *, home: str | None = None, hostname: str | None = None):
+    """Strip URL userinfo, redact ``secrets``, replace the home prefix with ``~`` and the host name with its hash.
+    The home and host are replaced before any secret they contain (a host named ``<user>'s-MacBook-Pro`` and the
+    secret ``<user>``), so the hash covers the whole name; a secret that is not part of them is redacted first, so
+    replacing them never splits a secret that contains them."""
     if not isinstance(text, str):
         return text
     text = _USERINFO.sub(r"\g<s>", text)
+    home = str(Path.home()) if home is None else home
+    hostname = socket.gethostname() if hostname is None else hostname
+    places = {}                                       # what each is replaced with, home first
+    if home and len(home) > 1 and home in text:
+        places[home] = "~"
+    if hostname and len(hostname) >= 3 and hostname in text:
+        places[hostname] = host_id(hostname)
+    inside = [s for s in secrets if s and any(s in p for p in places)]
+    text = _redact_secrets(text, [s for s in secrets if s not in inside])
+    for place, replacement in places.items():
+        text = text.replace(place, replacement)
+    return _redact_secrets(text, inside)
+
+
+def _redact_secrets(text: str, secrets) -> str:
     for secret in secrets:
         if not secret or secret not in text:
             continue
@@ -212,12 +231,6 @@ def redact_text(text, secrets, *, home: str | None = None, hostname: str | None 
             text = _assignment_pattern(secret).sub(lambda m: m.group("pre") + REDACTED, text)
             if len(secret) >= _TOKEN_MIN_LEN:         # ... or a whole token, never inside an identifier (slt-striim)
                 text = _secret_pattern(secret).sub(REDACTED, text)
-    home = str(Path.home()) if home is None else home
-    if home and len(home) > 1 and home in text:
-        text = text.replace(home, "~")
-    hostname = socket.gethostname() if hostname is None else hostname
-    if hostname and len(hostname) >= 3 and hostname in text:
-        text = text.replace(hostname, host_id(hostname))
     return text
 
 

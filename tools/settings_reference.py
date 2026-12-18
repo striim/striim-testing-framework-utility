@@ -124,6 +124,12 @@ SECTIONS = (
         ("SLT_OP_RETRY_FAILED", "unset", "`1`: retry loading an Open Processor jar that already failed "
                                          "twice at the same bytes in this run."),
         ("SLT_RECOVER_RESTORE_TIMEOUT", "`600`", "Seconds a `recover:` phase allows for its restore."),
+        ("SLT_RESOURCE_SAMPLING", "unset (off)",
+         "`1`: sample container CPU and memory (`docker stats`, every container) and the Striim JVMs' heap, "
+         "GC and CPU (their JMX exporters, every 5 s) for the whole run, and add each case's figures per "
+         "window to its record in the `.slt.json` sidecar as `resources` "
+         "([ENGINE.md](internals/ENGINE.md#resource-sampling)). Refused in a parallel run and with "
+         "`SLT_SERVICES_HOST` set. A sampling error is recorded, never fails a case."),
         ("SLT_STACK_PREFIX", "unset", "Run a second, independent stack on the same machine: its "
                                       "containers and cleanup carry this prefix. Lowercase letters, digits and dashes, starting "
                                       "with a letter or digit."),

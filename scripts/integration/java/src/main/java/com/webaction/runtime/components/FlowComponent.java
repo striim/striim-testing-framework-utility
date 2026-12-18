@@ -21,7 +21,11 @@ public abstract class FlowComponent {
     private final MetaInfo.MetaObject info;
     private Flow flow;
 
-    /** Set while the component's flow is stopping. Never set by this tier. */
+    /**
+     * The stop flag. The platform's {@code stop()} sets it around {@code stopImpl()} and clears it
+     * after; a {@code stopImpl()} that throws leaves it set. This tier sets it only for
+     * {@code target.failed_stop_after:} (TargetCore.failStopAndResume).
+     */
     protected volatile boolean isStopping;
 
     /**
@@ -103,14 +107,35 @@ public abstract class FlowComponent {
         return info == null ? null : info.getFullName();
     }
 
-    /** Whether the component's flow is stopping. False throughout a tier run. */
+    private boolean recoveryEnabled;
+
+    /** Set by the platform from the application's RECOVERY setting. */
+    public void setRecoveryEnabled(final boolean isRecoveryEnabled) {
+        this.recoveryEnabled = isRecoveryEnabled;
+    }
+
+    /** Whether the application runs with RECOVERY; false unless set. */
+    public boolean isRecoveryEnabled() {
+        return recoveryEnabled;
+    }
+
+    /**
+     * Whether the component's flow is stopping: the flow's flag when the component is in a flow,
+     * else its own, as the real class (5.4.0.6G, cfr).
+     */
     public boolean isStopping() {
+        if (flow != null) {
+            return flow.isStopping();
+        }
         return isStopping;
     }
 
-    /** Set by the platform around {@code stop()}. */
+    /** Sets the component's flag and, when it is in a flow, the flow's, as the real class. */
     public void setIsStopping(final boolean isStopping) {
         this.isStopping = isStopping;
+        if (flow != null) {
+            flow.setIsStopping(isStopping);
+        }
     }
 
     /**

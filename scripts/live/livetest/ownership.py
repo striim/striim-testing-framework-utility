@@ -15,6 +15,11 @@ computed name or an unresolved intent:
   case's own views and foreign keys are gone before what they read. Anything else that still depends
   on an owned relation makes Postgres refuse the drop: the relation is left in place and the cleanup
   fails as ``not-owned-dependent``, naming the dependent.
+* **Spanner.** Tables and change streams a ``spanner-google|postgres`` DDL file creates in a
+  ``lifecycle:`` case are acquired by exact, unqualified name (``spanner-table``,
+  ``spanner-change-stream``); a stream must carry the case prefix. Streams drop before tables, since a
+  stream naming a table blocks its drop. Only the attempt that created them deletes them; reset and
+  replay leave a prior attempt's table or stream as a gap.
 * **Vertica.** Tables a ``vertica-source|target`` or ``vertica-eon-source|target`` DDL file creates are
   acquired like Postgres tables, in the route's own schema only (``vertica-table``), and dropped with
   ``CASCADE`` (their projections). Only the attempt that created them deletes them; reset and replay
@@ -58,6 +63,7 @@ import posixpath
 import re
 import socket
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
@@ -84,7 +90,7 @@ UNSUPPORTED_KINDS = ("engine-tables", "topic", "bucket", "upload")   # not acqui
 FILE_KINDS = ("file-output", "server-file", "owned-dir")
 # Views before tables, and within each kind the reverse of creation order: a view or foreign key can
 # only name a relation that already existed, so every owned dependent is dropped before what it reads.
-CLEANUP_ORDER = ("oracle-trigger", "namespace", "deployment-group", "pg-view", "pg-table", "bigquery-table", "bigquery-dataset", "pg-slot", "pg-function", "spanner-table", "vertica-table", "bigtable-table", "kafka-topic", "engine-tables", "topic", "bucket", "file-output",
+CLEANUP_ORDER = ("oracle-trigger", "namespace", "deployment-group", "pg-view", "pg-table", "bigquery-table", "bigquery-dataset", "pg-slot", "pg-function", "spanner-change-stream", "spanner-table", "vertica-table", "bigtable-table", "kafka-topic", "engine-tables", "topic", "bucket", "file-output",
                  "server-file", "owned-dir", "upload")
 FAULT_ALIASES = {"table": "pg-table", "slot": "pg-slot", "dir": "owned-dir", "file": "file-output"}
 DOCKER_TIMEOUT_S = 60.0         # every docker command is killed after this
@@ -100,6 +106,8 @@ _CREATE_SLOT = re.compile(r"pg_create_logical_replication_slot\s*\(\s*'([A-Za-z_
 _CREATE_VERTICA_TABLE = re.compile(r'CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?'
                                    r'((?:"?[A-Za-z_][A-Za-z0-9_$]*"?\.){0,2}"?[A-Za-z_][A-Za-z0-9_$]*"?)', re.I)
 _CREATE_ANY = re.compile(r"CREATE\s", re.I)
+# Matched at the start of a statement (comments already stripped); the name is validated by the caller.
+_CREATE_CHANGE_STREAM = re.compile(r"CREATE\s+CHANGE\s+STREAM\s+(?:IF\s+NOT\s+EXISTS\s+)?(\S+)", re.I)
 _UNSUPPORTED = re.compile(r"\bCREATE\s+(PUBLICATION|SCHEMA)\b", re.I)
 _SAFE_PATH = re.compile(r"^[A-Za-z0-9_./-]+\Z")
 _IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\Z")
@@ -296,6 +304,32 @@ def deployment_groups(client):
             raise OwnershipError("deployment-group-catalog-unparseable: missing server name")
         groups[group["name"]] = {s["name"] for s in servers}
     return groups
+
+
+# How long a group may take to list the members its CREATE or ALTER named.
+GROUP_MEMBERS_TIMEOUT = 30.0
+GROUP_MEMBERS_POLL = 0.25
+
+
+def _await_members(client, name, expected, problem, *, on_listed=None, now=time.monotonic, sleep=time.sleep) -> None:
+    """Wait until group ``name`` lists exactly ``expected``. Striim can answer CREATE DG and ALTER DG
+    before the catalog shows their result. Only servers still missing are waited for: a server
+    outside ``expected`` is refused at once, and so is an absent group, unless ``on_listed`` is given
+    (a group just created, which may be listed late). ``on_listed`` is called at the first read that
+    lists the group; absent after that is refused."""
+    deadline = now() + GROUP_MEMBERS_TIMEOUT
+    while True:
+        seen = deployment_groups(client).get(name)
+        if seen is not None and on_listed is not None:
+            on_listed()
+            on_listed = None
+        if seen == expected:
+            return
+        late = on_listed is not None if seen is None else seen < expected
+        if not late or now() >= deadline:
+            raise OwnershipError(f"deployment-group-membership: {problem}: {name} lists "
+                                 f"{'no such group' if seen is None else sorted(seen)}, expected {sorted(expected)}")
+        sleep(GROUP_MEMBERS_POLL)
 
 
 def namespace_present(client, ns: str):
@@ -586,7 +620,7 @@ class Ledger:
             cur = (now.get("routes") or {}).get(entry.get("db"))
             if not was or not cur or was != cur:
                 return "BigQuery endpoint/project/dataset binding changed or unreadable"
-        elif kind in ("spanner-table", "bigtable-table", "kafka-topic", "vertica-table"):
+        elif kind in ("spanner-table", "spanner-change-stream", "bigtable-table", "kafka-topic", "vertica-table"):
             # These backends expose no immutable incarnation id. Never replay a prior
             # attempt's delete using only a matching endpoint configuration.
             if entry["attempt"] != self.ident.attempt:
@@ -673,7 +707,9 @@ class Ledger:
                 if name in groups:
                     self._set(entry, "confirmed")
         if groups.get(name) != set(servers):
-            raise OwnershipError("deployment-group-membership: initial members differ")
+            # The CREATE succeeded, so the group is this attempt's as soon as a read lists it.
+            _await_members(client, name, set(servers), "initial members differ",
+                           on_listed=None if name in groups else lambda: self._set(entry, "confirmed"))
         return entry
 
     def expand_deployment_group(self, client, name, servers):
@@ -690,8 +726,7 @@ class Ledger:
             members = ",".join('"' + n + '"' for n in servers)
             client.deploy_tql(f"USE Global; ALTER DG {name} ADD ({members});")
         expected = before | set(servers)
-        if deployment_groups(client).get(name) != expected:
-            raise OwnershipError("deployment-group-membership: survivor is not eligible")
+        _await_members(client, name, expected, "survivor is not eligible")
         entry["servers"] = sorted(expected)
         self.persist()
 
@@ -745,17 +780,27 @@ class Ledger:
                     raise OwnershipError("spanner-postgres ownership requires unquoted lowercase table names "
                                          "without schema qualification; refused before DDL execution")
                 tables = list(dict.fromkeys(_check_table(t.strip('"')) for t in raw_tables))
+                streams = self._spanner_stream_names(sql, db, fname)
                 present = admin.list_owned_tables()
                 for table in tables:
                     if table in present:
                         raise OwnershipError(f"collision:spanner-table:{table} already exists before {fname}; left untouched")
-                intents = [self.add("spanner-table", table, db) for table in tables]
+                if streams:
+                    # GoogleSQL names are case-insensitive, so a stream differing only in case is the same one.
+                    present_streams = {s.lower() for s in admin.list_owned_change_streams()}
+                    for stream in streams:
+                        if stream.lower() in present_streams:
+                            raise OwnershipError(f"collision:spanner-change-stream:{stream} already exists before "
+                                                 f"{fname}; left untouched")
+                intents = ([self.add("spanner-table", table, db) for table in tables]
+                           + [self.add("spanner-change-stream", stream, db) for stream in streams])
                 try:
                     run_one(db, fname)
                 finally:
                     now = admin.list_owned_tables()
+                    now_streams = admin.list_owned_change_streams() if streams else set()
                     for entry in intents:
-                        if entry["name"] in now:
+                        if entry["name"] in (now_streams if entry["kind"] == "spanner-change-stream" else now):
                             self._set(entry, "confirmed")
                         else:
                             self._drop_entry(entry)
@@ -808,6 +853,32 @@ class Ledger:
                             self._drop_entry(e)
                 except Exception as exc:    # noqa: BLE001 - never mask the file's own exception
                     self.gaps.append(f"{db}: could not confirm objects of {fname} from the catalog: {exc}")
+
+    def _spanner_stream_names(self, sql, db, fname) -> list:
+        """The change streams a Spanner DDL file creates, in file order. Each must be an unqualified
+        name carrying the case prefix (unquoted lowercase on spanner-postgres); anything else is
+        refused before the file runs."""
+        from livetest.sqlutil import split_sql_statements
+        names = []
+        for statement in split_sql_statements(sql):     # as run_sql splits it, comments dropped
+            m = _CREATE_CHANGE_STREAM.match(statement)
+            if not m:
+                continue
+            name = m.group(1)
+            if "." in name:
+                raise OwnershipError(f"{db} change stream ownership requires names without schema qualification "
+                                     f"({name} in {fname}); refused before DDL execution")
+            if db == "spanner-postgres" and ('"' in name or name != name.lower()):
+                raise OwnershipError(f"spanner-postgres change stream ownership requires unquoted lowercase names "
+                                     f"({name} in {fname}); refused before DDL execution")
+            if not _IDENT.fullmatch(name):
+                raise OwnershipError(f"{db} change stream ownership requires a plain identifier ({name} in "
+                                     f"{fname}); refused before DDL execution")
+            if not name.lower().startswith(self.ident.tid.lower()):
+                raise OwnershipError(f"{db} change stream {name} in {fname} must start with the case prefix "
+                                     f"{self.ident.tid}; refused before DDL execution")
+            names.append(name)
+        return list(dict.fromkeys(names))
 
     def _vertica_ddl(self, sql, db, fname, admins, run_one):
         admin = _lifecycle._admin(admins, db)
@@ -1004,6 +1075,8 @@ class Ledger:
             make_catalog(_lifecycle._admin(admins, db)).run(f"DROP FUNCTION IF EXISTS {_quoted(name)}()", 30.0)
         elif kind in ("spanner-table", "bigtable-table"):
             _lifecycle._admin(admins, db).drop_owned_table(name)
+        elif kind == "spanner-change-stream":
+            _lifecycle._admin(admins, db).drop_owned_change_stream(name)
         elif kind == "kafka-topic":
             _lifecycle._admin(admins, db).delete_topic(name)
         elif kind == "vertica-table":
@@ -1071,6 +1144,8 @@ class Ledger:
             return bool(rows[0][0])
         if kind in ("spanner-table", "bigtable-table"):
             return name not in _lifecycle._admin(admins, db).list_owned_tables()
+        if kind == "spanner-change-stream":
+            return name not in _lifecycle._admin(admins, db).list_owned_change_streams()
         if kind == "kafka-topic":
             return not _lifecycle._admin(admins, db).topic_exists(name)
         if kind == "vertica-table":

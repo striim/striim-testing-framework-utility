@@ -47,6 +47,10 @@ All table names include tokens, allowing multiple tests to run in parallel witho
 - Postgres: `${PG_SOURCE_SCHEMA}.${TID}tablename` (e.g., `qasource.test_lookup_by_keycustomers`)
 - Oracle: `${ORACLE_SOURCE_SCHEMA}.${TID_ORACLE}TABLENAME` (e.g., `QASOURCE.T0A1B2C3CUSTOMERS`)
 
+In a `test.yaml` case both are one random id per case (`t<9 hex>_`, `T<9 HEX>_`), serial runs
+included. Setup and teardown drop only that prefix's Postgres, Oracle and Spanner tables; nothing
+drops the shared `qasource`/`qatarget` schemas.
+
 ### Cleanup
 
 After each test:
@@ -58,11 +62,9 @@ After each test:
   schema/user the way Postgres/Oracle have; the prefix is what keeps concurrent
   tests' tables apart). The YAML `requires:` pipeline instead drops this test's
   `${TID}`-prefixed tables imperatively (`IntYamlItem._teardown_db_isolation`, since
-  a raw `pytest.Item` gets no fixtures); a serial run (where `${TID}` is empty)
-  drops nothing there, so Spanner DDL fixtures authored for that pipeline must be
-  self-healing. With real Cloud Spanner (`INT_SPANNER_CREDENTIALS`, see SERVICES.md) a serial
-  run is refused, and `SpannerAdmin` refuses any statement or teardown prefix that is not this
-  test's `${TID}`. In both modes teardown also drops the prefix's change streams, views,
+  a raw `pytest.Item` gets no fixtures), in serial runs too: `${TID}` is never empty.
+  With real Cloud Spanner (`INT_SPANNER_CREDENTIALS`, see SERVICES.md) `SpannerAdmin`
+  refuses any statement or teardown prefix that is not this test's `${TID}`. In both modes teardown also drops the prefix's change streams, views,
   foreign keys, indexes and sequences, since each blocks `DROP TABLE` or outlives it.
   Whatever it cannot list or drop is named: a failure with real Spanner, a warning on the emulator.
 
@@ -106,6 +108,9 @@ Nothing needs setting inside this checkout. The keys, their precedence and the `
   build under `SLT_PROJECT_ROOT` when it is set, as the case jars are; a module missing there skips
   the test. The value must be absolute (a leading `~/` is expanded). Unset, they walk up from the
   shim's own `integration/java`.
+- Those tests build and use `target/*-<series>.jar` for the series of `STRIIM_HOME`
+  (`ModuleJars.ensureFreshJarForRelease`), and pass that release to Maven. A fixed series that
+  differs from `STRIIM_HOME`'s is refused rather than matched against a leftover jar.
 
 ## Environment Variables
 
@@ -148,14 +153,11 @@ For parallel execution, set `SLT_PARALLEL=1`.
 ### ⚠ One session at a time
 
 **Two pytest sessions cannot share this checkout, and the harness now refuses the second one.**
-In a serial run `${TID}` is the **empty string**, so every session addresses the *same* fixed
-table names in the *same* shared schemas — both sessions drop, recreate and truncate each other's
-fixtures mid-test. Service teardown compounds it: `ensure_up` registers only what it *started*, so
-a session that borrowed an already-running service has it destroyed, volume and all, when the
-owner finishes.
+Service teardown is why: `ensure_up` registers only what it *started*, so a session that
+borrowed an already-running service has it destroyed, volume and all, when the owner finishes.
 
-The failures this produces name the wrong thing every time — a unique-constraint violation, a
-missing table, a missing lookup row, in whichever module happened to be executing.
+The failures this produces name the wrong thing every time — a missing table, a missing
+lookup row, in whichever module happened to be executing.
 
 ```
 ERROR: another integration-test session is already running against this stack's services
@@ -180,7 +182,14 @@ mid-run leaves the file on disk with the lock free, and the next run proceeds. T
 "remove the stale lock" step, and there must never be one — see
 `test_session_guard_cannot_strand_future_runs_with_a_stale_file`.
 
-**The hermetic suite does not take it.** A session whose `-m` expression can select no
+**Only a session that needs a service takes it.** The lock is taken in
+`pytest_collection_finish`, once `-m`, `-k` and the plugin's own filters have run, and only when a
+selected item is marked `integration`, `docker` or a service. A run of unit tests alone (a project's
+hermetic gate that loads the plugin) neither waits for nor blocks a real session, and tears nothing
+down at session end; neither does a refused session. An xdist controller collects nothing, so it
+takes the lock in `pytest_configure`. A refusal exits 4 either way.
+
+**The hermetic suite keeps its state out of the shell's state directory.** A session whose `-m` expression can select no
 `integration` or `docker` item (the suite's own `-m 'not integration and not docker'`) touches no
 service, so `scripts/integration/conftest.py` points `SLT_STATE_DIR` at a temporary directory and
 drops `SLT_FRAMEWORK_HOME` and `INT_STACK_PREFIX` before the plugin's `pytest_configure` runs. A

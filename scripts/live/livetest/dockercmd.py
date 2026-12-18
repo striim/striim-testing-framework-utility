@@ -196,6 +196,14 @@ def _drain(proc):
         return None
 
 
+def start_streaming(argv, **kw):
+    """Start ``argv`` with no bound, for a reader that lasts the session (the resource sampler's
+    `docker stats`). Returns ``(proc, stop)``. It runs in a process group of its own (``_spawn``):
+    ``stop()`` ends the group, and the group ends with the caller if the caller dies."""
+    proc, anchor = _spawn(argv, **kw)
+    return proc, lambda: _stop(anchor, proc)
+
+
 # How long a stream stopped at its bound goes on handing over output that is still there: what the command
 # wrote before it was stopped, and anything a process outside its group (one that detached itself) writes.
 _LATE_S = 2.0

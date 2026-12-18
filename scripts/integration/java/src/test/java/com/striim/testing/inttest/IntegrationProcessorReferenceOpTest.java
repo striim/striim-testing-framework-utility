@@ -40,7 +40,7 @@ class IntegrationProcessorReferenceOpTest {
         // every module automatically (ReferenceOp add-sources it into its own
         // compilation via pom.xml's add-common-source execution), so no explicit
         // extraSourceRoots argument is needed here.
-        Path jar = ModuleJars.ensureFreshJarForSeries(referenceOpDir, "5.4");
+        Path jar = ModuleJars.ensureFreshJarForRelease(referenceOpDir);
 
         String inputJson = """
                 [
@@ -94,7 +94,7 @@ class IntegrationProcessorReferenceOpTest {
         // every module automatically (ReferenceOp add-sources it into its own
         // compilation via pom.xml's add-common-source execution), so no explicit
         // extraSourceRoots argument is needed here.
-        Path jar = ModuleJars.ensureFreshJarForSeries(referenceOpDir, "5.4");
+        Path jar = ModuleJars.ensureFreshJarForRelease(referenceOpDir);
 
         WAEvent input = WAEventJsonFactory.readEvent(
                 new com.fasterxml.jackson.databind.ObjectMapper().readTree(

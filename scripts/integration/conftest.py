@@ -22,13 +22,14 @@ pytest_plugins = ["pytester"]
 
 
 # ---------------------------------------------------------------------------------------
-# The fixture further down runs per test, which is too late for one thing: the plugin takes the
-# session lock in pytest_configure, in the state directory SLT_STATE_DIR (else
-# SLT_FRAMEWORK_HOME) names. A unit run in a shell set up for a real stack therefore took that
-# stack's lock -- refused while a real session ran, blocking one while it ran itself, and
-# leaving lock files in that checkout. A session whose `-m` expression can select no
-# `integration` or `docker` item touches no service, so it coordinates in a temporary
-# directory of its own instead. Anything else is a real session and is left alone.
+# The fixture further down runs per test, which is too late for one thing: the plugin's
+# pytest_configure reads the state directory SLT_STATE_DIR (else SLT_FRAMEWORK_HOME) names. It
+# used to take the session lock there too, so a unit run in a shell set up for a real stack took
+# that stack's lock -- refused while a real session ran, blocking one while it ran itself, and
+# leaving lock files in that checkout. The plugin now takes the lock only once a selected item
+# reaches a service; this redirect still keeps every state file of a session whose `-m`
+# expression can select no `integration` or `docker` item in a temporary directory of its own.
+# Anything else is a real session and is left alone.
 # ---------------------------------------------------------------------------------------
 
 _SERVICE_MARKERS = ("integration", "docker")
@@ -60,7 +61,7 @@ def _selects_no_service_item(markexpr: str) -> bool:
 
 @pytest.hookimpl(tryfirst=True)
 def pytest_configure(config):
-    """Before the plugin's own pytest_configure takes the session lock."""
+    """Before the plugin's own pytest_configure reads the state directory."""
     if os.environ.get("PYTEST_XDIST_WORKER"):
         return          # the controller already redirected it, and the worker inherits that
     if not _selects_no_service_item(config.option.markexpr or ""):

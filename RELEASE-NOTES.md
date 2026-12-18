@@ -256,11 +256,103 @@ the last release; the release makes it that version's entry.
   directly, without its process group or its kill at the bound. A test that fakes the framework's
   Docker commands patches `livetest.dockercmd.run` (or passes `run=`), not `subprocess.run`.
 
+- **A `lifecycle:` case owns the Spanner change streams its `ddl:` creates.** A
+  `CREATE CHANGE STREAM` in a `spanner-google` or `spanner-postgres` DDL file is recorded in the
+  ownership ledger (`spanner-change-stream`), dropped by exact name before the case's tables at
+  cleanup, and verified gone. Before, the ledger dropped only the tables, so each run of such a
+  case leaked its stream, and Spanner allows at most three streams on a table or `FOR ALL`. The
+  stream's name must start with `${TID}` and be unqualified (unquoted lowercase on
+  `spanner-postgres`), and must not already exist in any case
+  (`collision:spanner-change-stream:<name>`); otherwise the file is refused before it runs. Since
+  the stream is dropped first, it may name the case's tables instead of `FOR ALL`. As for Spanner
+  tables, a prior attempt's stream is not dropped by a later attempt or by `replay`; it is a
+  named gap, removed by hand as [TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) shows. A case
+  without `lifecycle:` is unchanged.
+
+- **A serial integration run gets a `${TID}`, as a live run does.** `${TID}` and `${TID_ORACLE}`
+  are a fresh random id for each integration and perf case whether or not `SLT_PARALLEL` is set.
+  Before, a serial run rendered them empty: Postgres setup and teardown dropped both shared
+  schemas (`qasource`, `qatarget`) with everything in them, and Oracle and Spanner teardown
+  dropped nothing, so a case's tables and change streams stayed behind. Now every run drops
+  only its own prefix's tables. A case whose SQL names a table without `${TID}` no longer has it
+  cleaned up; real Cloud Spanner no longer refuses a serial run.
+- **The integration session lock is taken only when a selected item needs a service.** It is
+  taken after collection, once `-m`, `-k` and the plugin's filters have run, when a selected item
+  is marked `integration`, `docker` or a service. Before, loading the plugin took it, so a
+  project's unit gate that loads the plugin held the machine-wide lock and refused a real session
+  started beside it. A session that takes no lock, including a refused one, no longer tears down
+  the services another session recorded. An xdist controller still takes it at configure; a
+  refusal still exits 4.
+- **The Java shim's real-jar tests use the jar for `STRIIM_HOME`'s release.**
+  `IntegrationProcessorReferenceOpTest` and `UdfCoreReferenceUdfTest` call the new
+  `ModuleJars.ensureFreshJarForRelease`, which reads the series from the install's
+  `Platform-<version>.jar` and passes that release to Maven. Before, they asked for a `*-5.4.jar`
+  on every release, so on 5.2 they failed, or passed against a leftover 5.4 jar.
+  `ensureFreshJarForSeries` now refuses a series other than `STRIIM_HOME`'s and names it; a
+  project test that passes a fixed series should call `ensureFreshJarForRelease`. A build over
+  another series' jar runs `mvn clean package`. On 5.4 the same jar is used as before.
+
 **New**
 
 - **`INT_BIGTABLE_CREDENTIALS` names a real Cloud Bigtable key, validated like `INT_SPANNER_CREDENTIALS`.**
   Set, the project and instance must be given (no defaults) and the emulator settings, including
   `BIGTABLE_EMULATOR_HOST`, must be unset. The services still run the emulator; this only validates.
+- **Per-case container CPU, memory, heap and GC in the sidecar (`SLT_RESOURCE_SAMPLING=1`).** One
+  `docker stats` stream for every container, and the Striim JVMs' JMX exporters every 5 s plus at each
+  window start, summarised per case into `deploy`, `run`, `work` and `case` windows under a new optional
+  `resources` key of the case's `.slt.json` record. Containers outside the stack under test are summed
+  into `foreign_cpu_percent`; the framework records it and withholds nothing. A passed diff or data
+  record gains `done_s`, the end of `run`. Refused in a parallel run and with `SLT_SERVICES_HOST` set.
+  Off by default, and the sidecar is unchanged when off. See
+  [ENGINE.md](docs/internals/ENGINE.md#resource-sampling).
+- **`server_files:` and `generate:` entries can place files on the agent.** `on_agent: true` puts
+  the file on the agent instead of the app nodes, for a reader deployed `IN ${SOURCE_GROUP}`. It
+  needs `topology: cluster` and is refused at load otherwise, with `load:`, and in a `lifecycle:`
+  case. See [`on_agent:`](docs/TEST-YAML.md#on_agent--a-file-on-the-agent).
+- **Public names for building and loading a module's jar from your own Python.**
+  `inttest.plugin.op_build_lock(module)` and `op_build_lock_path(module)` give the integration
+  engine's per-module build lock; `livetest.plugin.module_build_lock({"jar": module})` gives the
+  live engine's, and `livetest.plugin.register_op_jar(client, built, mode="docker")` uploads and
+  loads an OP jar as a live run does. The earlier private names (`_op_build_lock_path`,
+  `_module_build_lock`, `_register_op_jar`) still work. See
+  [Building a jar from your own Python](docs/TESTING-YOUR-JAVA.md#building-a-jar-from-your-own-python).
+
+- **A perf case can assert how many events each replay emits.**
+  `performance.correctness.events_per_replay: N`, with `mode: disabled`, fails an iteration
+  unless every measured replay emitted exactly `N` events. It is for an operator whose output no
+  fixed expected file can hold, such as a reader over a cyclic generator. It is refused with
+  `full` or `sampled`, which already fix the count, and for a `target:` case.
+
+- **Integration `assert.data` can assert which events share a generated value.**
+  `relabel_fields: [<field path>]` replaces each distinct value of the field with its first-seen
+  ordinal (`#1`, `#2`, …) on both the emitted events and the golden before comparing. A golden can
+  then say that BEGIN, the rows and COMMIT of one transaction carry one `metadata.TxnID` and the
+  next transaction another, without holding the ids.
+
+- **An integration `target:` case can fail a STOP and RESUME with the writer left running.**
+  `target.failed_stop_after: N` (or a list) sets the application flow's stop flag and leaves it
+  set, moves the flow's start count, and replays from the writer's durable position into the same
+  writer instance, as a STOP that fails in another component and the RESUME after it do on
+  5.4.0.6G (field's R17 path B). `assert.restarts_in_place:` counts the writer's clears of that
+  flag (run report `restartsInPlace`, with `failedStops` and `stopFlagSetAtEnd`). The harness's
+  `FlowComponent` stand-in now reads and clears the flow's flag as the platform class does
+  ([docs/INTEGRATION-TESTS.md](docs/INTEGRATION-TESTS.md)).
+- **An integration case can drive an Open Processor's App.** `app: {input, await_log,
+  await_seconds}` starts the App the jar's manifest names as the platform's `OpenProcessor` does
+  (`setOpenProcessor`, `init`, `start`), feeds the input as one batch, holds it until its output
+  carries `await_log`, and closes it. `assert.sent:` counts what it sent; with `expect_log:` this
+  asserts an OP's `EnableMetrics` MON line, which only the App logs
+  ([docs/INTEGRATION-TESTS.md](docs/INTEGRATION-TESTS.md)).
+- **An integration `target:` case can fail a background thread of the writer and assert the
+  report.** `target.background_failure: [{after, via, message}]` ends a thread made through the
+  writer's own background-failure sink (`backgroundFailureSink()`, as field's `AbstractWriterApp`
+  declares it) with an injected `Error`. `assert.app_manager:` lists what the writer told the
+  application manager (`notifyAppMgr`), which the harness now records for such a case instead of
+  refusing ([docs/INTEGRATION-TESTS.md](docs/INTEGRATION-TESTS.md)).
+- **A strict Kafka `data` read waits for a topic the app creates.** A `project: kafka_record` exact
+  read of a topic that does not exist yet (one the app creates on its first record) is re-read until
+  the timeout instead of failing at once; a lifecycle case still fails it, as `exact-topic-missing`.
+  Other topic metadata errors still fail the read ([docs/TEST-YAML.md](docs/TEST-YAML.md)).
 - **`setup: kafka:` creates topics before deploy.** Each entry is `{topic, partitions, replication,
   config}`; the topic is owned by the run like a `setup: bigtable:` table: refused if it exists,
   deleted at teardown, kept by `SLT_KEEP_RESOURCES`. Needs `requires: [kafka]`
@@ -375,6 +467,33 @@ the last release; the release makes it that version's entry.
 
 **Checks and fixes**
 
+- **Live failures after an OP-loader recovery restart are reported as downstream of it.** When an
+  `exclusive` serial run restarted the app nodes to clear a poisoned OP class loader and the
+  cluster did not come back, every later case failed on its own with `ConnectionResetError`. The
+  next case now waits up to 300 s for the cluster to accept connections; if it does not, it and
+  every later case fail at once with `[slt-downstream]`, naming the case that restarted the nodes
+  and when. A later failure on a connection error carries the same note, and the terminal summary
+  lists those cases under `OP-loader recovery`.
+- **Live-tier Spanner DDL is retried when the emulator refuses a concurrent schema change.** Cases
+  run in parallel (`-n`) failed at DDL setup with `FAILED_PRECONDITION ... a concurrent schema change
+  operation or read-write transaction is already in progress`. That refusal is now retried with
+  backoff for up to 120 s, and the error then says how long it was retried. Teardown's drops retry
+  it too, for up to 30 s each and 45 s for a case's whole Spanner teardown. Any other DDL error fails
+  as before.
+- **Evidence hashes the whole host name when it contains a secret.** On a host named after its user
+  (`<user>'s-MacBook-Pro`), with the user name also a secret value, evidence showed
+  `[redacted]'s-MacBook-Pro` instead of the host's hash, and the home prefix could stay unreplaced.
+  The home and host are now replaced before the secrets inside them; a secret that contains them is
+  still redacted whole.
+- **The integration `RetriableWriter` stand-in reopens the writer at `init`, as the platform's does.**
+  Outside the retry loop `init` now sets `isClosed = false` (5.4.0.6G does the same). A writer that
+  closes and re-inits itself after `target.failed_stop_after:` (field's restart in place, R17 path
+  B) was left closed, and every event after the restart was dropped.
+- **A `deployment_groups:` case no longer fails when Striim lists a new group's servers late.**
+  Striim can answer `CREATE DG` before it lists the group or the server it named, and the case failed
+  with `deployment-group-membership: initial members differ`. The framework now waits up to 30 s
+  for the group's declared servers, after the create and after `add_after_deploy`. Any other
+  server still fails at once.
 - The integration tier's platform stand-ins gain what a writer's restart filter calls:
   `MutableStemma.DropDuplicatesStemmaProcessor.process` (the platform's duplicate test for a root
   stemma), `Stemma.getParents` (none), `MultiMutableStemma.removeMutableStemma`, and

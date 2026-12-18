@@ -29,7 +29,7 @@ A test is a folder containing a `test.yaml` (this schema) plus whatever it refer
 | `example` | string | no | none | app directory, relative to the project root (`SLT_PROJECT_ROOT`, this clone when unset), with or without an OP/UDF. When set, `tql`/`ddl`/`seed`/`upload` are read from THERE; only `expected/*.csv` and entries marked [`local: true`](#local-true--test-only-files-beside-an-example) stay test-local. Absent → everything is relative to the test dir (self-contained regression style) |
 | `op` | mapping \| list | no | none | build + upload OpenProcessor jar(s), registered via `LOAD OPEN PROCESSOR` — single mapping or a list, see below |
 | `udf` | mapping \| list | no | none | build + upload UDF jar(s), registered via a global `LOAD` (`client.load_jar`) — single mapping or a list, see below |
-| `server_files` | list | no | `[]` | place test-dir files onto the Striim server before deploy or after RUNNING, or upload and register a prebuilt jar (`load:`, from the test dir or outside it) — see below |
+| `server_files` | list | no | `[]` | place test-dir files onto the Striim server before deploy or after RUNNING, or upload and register a prebuilt jar (`load:`, from the test dir or outside it); `on_agent: true` places a file on the agent — see below |
 | `timeout` | number | no | `120` | seconds an `assert:` tier polls before failing. A bare number of seconds, not a duration string: `90s` is refused. The loader keeps the whole seconds (`2.9` is `2`) and does not check the range |
 | `fixture_timeout` | number | no | unset | Opt-in Postgres fixture statement deadline in seconds, independent of assertion `timeout`; positive finite value up to `2147483.647`, applies to DDL/slot setup and seed SQL including action seeds. Overrides `SLT_PG_FIXTURE_TIMEOUT`; if both are unset, server statement/lock policy is retained. An enabled budget also sets the lock deadline to min(15 seconds, half the statement budget). Concurrent action DML retains its previous unbounded behavior. |
 | `tags` | list[string] | no | `[]` | free-form labels (e.g. `[op, oracle, p1]`). `striim-test run` does not select by tag. In a direct pytest run of the engine, `-k p1` uses case-insensitive substring matching against paths, tags and markers, while `-m tag_p1` selects the exact tag marker (case is preserved). Markers are registered automatically as `tag_<name>`, replacing each character outside ASCII letters, digits and `_` with `_` (e.g. `slow-path` becomes `tag_slow_path`); tags that sanitise to the same name share a marker |
@@ -46,7 +46,7 @@ A test is a folder containing a `test.yaml` (this schema) plus whatever it refer
 | `lifecycle` | mapping | no | none | how the framework knows the app is ready and has finished, before any assertion runs, and that the run cleans up only what it created. See **`lifecycle:`** below |
 | `depth` | string | no | `regression` | one of `smoke`, `gate`, `regression`, `fault`, `customer`, `measure`, `canary`; becomes the pytest marker `depth_<value>`, for selecting with `-m`; a manifest without `depth:` is marked `depth_regression`. A manifest the loader refuses (a misspelt depth among other mistakes) is a collection error, reported whatever `-m` selects |
 | `diff_poll` | number | no | `2` | seconds between the reads of an `assert.diff` poll; must be greater than 0 |
-| `generate` | list | no | `[]` | run a data generator and place its output on the Striim server: entries `{kind, workload, dest, when}`. `kind` is `ggtrail` (GoldenGate trail files from a `workload.yaml`); `workload` is relative to `source_dir` (the test dir, or `example:`'s dir if set); `dest` is a server directory; `when` defaults to `post_start` |
+| `generate` | list | no | `[]` | run a data generator and place its output on the Striim server: entries `{kind, workload, dest, when}`. `kind` is `ggtrail` (GoldenGate trail files from a `workload.yaml`); `workload` is relative to `source_dir` (the test dir, or `example:`'s dir if set); `dest` is a server directory; `when` defaults to `post_start`; `on_agent: true` places the output on the agent (see `server_files:`) |
 
 `placement` is also a valid `xfail.tiers` entry. It is excluded from the default
 tiers and must be explicitly opted into: a failure to prove placement must not be
@@ -754,8 +754,8 @@ Only `name`, `flow`, `servers` and optional `add_after_deploy` are accepted.
 tokens, and agents cannot mix with app servers. Malformed declarations fail
 `invalid-deployment-group`; unreadable catalogs fail
 `deployment-group-catalog-unparseable`; existing names fail
-`collision:deployment-group`; changed membership fails
-`deployment-group-membership`; wrong initial owners fail
+`collision:deployment-group`; changed membership, or a group that does not list its
+named servers within 30 s (apart from the case timeout), fails `deployment-group-membership`; wrong initial owners fail
 `deployment-group-initial-placement`. The initial owner proof retries read errors
 under the case timeout and records its allowed/observed owners, last read error
 and bounded native replies as a `recovery` record with `phase: initial-placement`,
@@ -1446,7 +1446,7 @@ existing parsing and comparison behavior.
   Missing paths stay absent; null stays null. Every decoded Avro frame is counted.
   `order: sequence` follows consumed record order and needs no `order_by`; use one partition
   when the test requires a single total order. Wire bytes and decoded rows are bounded.
-  An incomplete captured Kafka snapshot fails rather than returning a matching subset. Each partition is bounded by its captured high offset; later messages cannot hide unread captured rows. Missing or erroneous topic metadata is a read failure.
+  An incomplete captured Kafka snapshot fails rather than returning a matching subset. Each partition is bounded by its captured high offset; later messages cannot hide unread captured rows. A topic that does not exist yet (one the app creates on its first record), or has no leader yet, is re-read until the timeout, then fails (`exact-topic-missing`); a lifecycle case, read once after completion, fails at once. Other erroneous topic metadata is a read failure.
   Other routes are refused at load (`exact-route-unsupported`).
 - `file`: Docker mode only; the file is read from the cluster's nodes. No matching output file fails
   (`exact-file-missing`), even with a header-only golden. With `order: sequence` the
@@ -1666,7 +1666,7 @@ file gives: fill any `NOT NULL` columns there.
   observations.
 
 **Clean-up (`reset: owned`).** The run records each object before it creates it, and removes only
-those, by exact name: Postgres tables and replication slots, BigQuery tables, acquired Spanner sink tables and Kafka topics, the namespace, and `${OWNED_DIR}`. An
+those, by exact name: Postgres tables and replication slots, BigQuery tables, acquired Spanner tables and change streams, Kafka topics, the namespace, and `${OWNED_DIR}`. An
 object with the same name that the run did not create is left alone and fails the run
 (`collision:<kind>:<name>`). Tables on other database engines are not tracked and are reported as unverified.
 With `--keep-resources` nothing is removed. Replay can remove the saved Postgres/file
@@ -1789,6 +1789,13 @@ Owned `spanner-postgres` DDL requires unquoted lowercase, unqualified table name
 Mixed-case, quoted or schema-qualified names are refused before executing DDL,
 so catalog confirmation and cleanup always refer to the same table name.
 
+A change stream that a `lifecycle:` case's Spanner `ddl:` creates (`CREATE CHANGE STREAM`,
+with or without `IF NOT EXISTS`) is owned the same way: its name must start with `${TID}`
+and be unqualified (unquoted lowercase on `spanner-postgres`), and a stream of that name,
+in any case, must not exist yet (`collision:spanner-change-stream:<name>`). Cleanup drops
+it before the case's tables, so a stream may name a table (`FOR ${TID}Orders`) as well as
+`FOR ALL`.
+
 ## Infrastructure ownership (`SLT_INFRA_OWNERSHIP`)
 
 Not a `test.yaml` key, but it decides what a test can assume. Every live run declares it in `.env`
@@ -1819,6 +1826,10 @@ in the server log since the case started), only an `exclusive` serial run restar
 and retries. Any other run fails the case with `[slt-op-poisoned]`; restart the app nodes with
 `python -m livetest.preflight --restart-app-nodes` once nothing else runs on the cluster. Under
 `shared` that command refuses (exit 2) while another live run is registered on the cluster.
+After that restart, the next case waits up to 300 seconds for the cluster to accept connections. If
+it does not, that case and every later one fail at once with `[slt-downstream]`, naming the case that
+restarted the nodes and when. A later case that fails on a connection error gets the same note on its
+failure line, and the terminal summary lists those cases under an `OP-loader recovery` heading.
 
 `recover: {mode: kill}` kills every app-node container when `node:` is absent, so on a shared cluster it kills the other
 tests running there too. Give such a test `disabled_parallel:`, and do not run it on a cluster others
@@ -1905,8 +1916,34 @@ server_files:
   - file: fixtures/input.csv     # test-dir-relative
     dest: /tmp/input.csv         # server-side path (docker-cp'd or filesystem-copied, mode-aware)
     when: pre_deploy             # optional; pre_deploy (default) | post_start
+    on_agent: false              # optional; true places it on the agent instead
 ```
 Each entry needs `file` and `dest`; `when` must be `pre_deploy` or `post_start`.
+
+### `on_agent:` — a file on the agent
+
+A file goes to the app nodes (`slt-striim`, `slt-node`). A reader deployed to the agent
+(`IN ${SOURCE_GROUP}`) reads the agent's filesystem, so its input needs `on_agent: true`. The same
+key on a `generate:` entry places the generator's output there.
+
+<!-- snippet: fragment -->
+```yaml
+topology: cluster
+server_files:
+  - file: fixtures/input.csv
+    dest: /tmp/${NS}/input.csv
+    on_agent: true
+```
+
+- `on_agent` is `true` or `false` (default). `true` is refused at load unless `topology` is
+  `cluster`, the only topology with an agent.
+- The file is placed on the agent only, not on the app nodes.
+- Refused with `load:` (a jar is registered on the servers; an OP the agent needs is an `op:` entry
+  with `on_agent: true`) and in a `lifecycle:` case (its owned directory exists on the app nodes
+  only).
+- The ownership ledger does not record the agent copy. At setup the exact `dest` is removed from
+  the agent, so a `post_start` drop is new to a tailing reader; teardown leaves it in place.
+- Docker mode only: against your own Striim the case fails when it places the file.
 
 ### `load:` — a prebuilt jar
 
@@ -2071,6 +2108,10 @@ duplicated target row passes.
 that no longer equals (a late or duplicated row) fails the run. These reads are full reads, not
 counts, and a read that raises "not readable yet" counts neither way. The reported `elapsed_s` is
 still the time of the first pass. A typed `exact:` diff refuses `stable_seconds`.
+
+With `SLT_RESOURCE_SAMPLING=1` a passed diff or data record also carries `done_s`: the same first-pass
+point, in seconds after the case's deploy started. It ends the case's `run` and `work` windows in the
+sidecar's `resources` block ([ENGINE.md](internals/ENGINE.md#resource-sampling)).
 
 For a typed Spanner diff, both endpoints name the table within the selected
 service database, and every non-text column is declared. This checks counted
@@ -2612,10 +2653,10 @@ What `${TID}` renders to depends on the tier:
   `"t"` + 9 hex of a sha256 of the run id, the xdist worker and the case name, with the trailing
   `_` separator baked in (`${TID}users` → `t1a2b3c4d_users`). The three differ only in case, and
   two runs of one case get different values.
-- **Integration cases:** `${TID}`/`${TID_ORACLE}` are empty in a serial integration run
-  (`${TID}users` → `users`) and a fresh random id of the same shape in a parallel one.
+- **Integration cases:** `${TID}`/`${TID_ORACLE}` are a fresh random id of the same shape for
+  each case, serial runs included.
 
-None of them is a readable test-name slug. Write every test so it works with either rendering:
+None of them is a readable test-name slug. Write every test so it works with any rendering:
 
 - **Every DB object name carries `${TID}`** — tables in ddl/seed/TQL and `assert` targets are
   `${TID}<name>`, and `${TID_ORACLE}<NAME>` for Oracle (unquoted identifiers uppercase; also for
