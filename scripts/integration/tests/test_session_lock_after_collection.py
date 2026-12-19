@@ -37,6 +37,11 @@ def run(pytester, monkeypatch, tmp_path):
     for var in ("INT_STACK_PREFIX", "INT_ALLOW_CONCURRENT_SESSIONS", "PYTEST_XDIST_WORKER",
                 "SLT_PARALLEL", "SLT_INFRA_OWNERSHIP", "INT_KEEP_SERVICES", "SLT_KEEP_SERVICES"):
         monkeypatch.delenv(var, raising=False)
+    # An empty project root: the inner session must not read a real checkout's .env, whose
+    # INT_STACK_PREFIX would scope the lock name away from `go.lock` below.
+    root = tmp_path / "project"
+    root.mkdir()
+    monkeypatch.setenv("SLT_PROJECT_ROOT", str(root))
     monkeypatch.setenv("SLT_LOCK_DIR", str(locks))
     monkeypatch.setenv("SLT_STATE_DIR", str(state))
     monkeypatch.setenv("INT_EMPTY_SELECTION_OK", "1")
