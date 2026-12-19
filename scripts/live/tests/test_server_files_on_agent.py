@@ -10,7 +10,16 @@ import pytest
 from livetest import plugin, stack, striimfile
 from livetest.manifest import AgentServerFile, ManifestError, _normalize_server_files, load_manifest
 
-AGENT = stack.agent_container()
+# The prefix is pinned for every test here: `stack` reads SLT_STACK_PREFIX from os.environ at call
+# time, and a value set by the session (a checkout's .env) would otherwise differ from the one in
+# force when this module was imported, so the expected name and the code's name would disagree.
+_PREFIX = "t"
+AGENT = stack.agent_container({"SLT_STACK_PREFIX": _PREFIX})
+
+
+@pytest.fixture(autouse=True)
+def _pinned_prefix(monkeypatch):
+    monkeypatch.setenv("SLT_STACK_PREFIX", _PREFIX)
 DOCKER = SimpleNamespace(mode="docker")
 NATIVE = SimpleNamespace(mode="native")
 
