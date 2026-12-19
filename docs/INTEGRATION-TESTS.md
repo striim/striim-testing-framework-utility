@@ -515,8 +515,10 @@ assert:
 
 - **`assert.data[].input` is rejected, not ignored**: a reader pulls, so an input fixture would
   never be read, and its author would be asserting against events they believe they supplied.
-- **`source:` requires `assert.data`.** A smoke-only case never drives the operator at all, so the
-  reader would be ticked zero times and the block would sit dead.
+- **`source:` requires `assert.data` or `assert.expect_error`.** A smoke-only case never drives the
+  operator at all, so the reader would be ticked zero times and the block would sit dead.
+  `expect_error` drives it too, so a reader case can assert the refusal or halt its source produces;
+  it cannot be combined with `seed_when: post_start`.
 - **There is deliberately no timeout or wait key.** The budget is a COUNT, so a slow machine takes
   longer to run the case but cannot change its outcome. A wall-clock predicate would make the
   machine a participant in the assertion, and the case flaky.

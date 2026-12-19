@@ -396,6 +396,15 @@ public final class WAEventJsonFactory {
         if (value instanceof DateTime dt) {
             return dt.getMillis();
         }
+        // java.time: the bare MAPPER has no JavaTimeModule, so it refuses these too. An Instant (a
+        // reader's TimeStamp/OPERATION_TS metadata, or a Timestamp column under ReturnDateTimeAs
+        // Instant) collapses to epoch millis like the DateTime above; a LocalDate to ISO yyyy-MM-dd.
+        if (value instanceof java.time.Instant instant) {
+            return instant.toEpochMilli();
+        }
+        if (value instanceof java.time.LocalDate date) {
+            return date.toString();
+        }
         if (value instanceof byte[] bytes) {
             // Symmetric with the {"$hex": ...} reader. Without this Jackson renders a byte[] as
             // BASE64, so a fixture round trip would not return what it stated -- and a base64

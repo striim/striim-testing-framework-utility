@@ -65,10 +65,11 @@ def check_predates_manifest(spec, recover, seed_files) -> None:
         raise CheckpointHistorySpecError(
             "'assert.checkpoint_history.predates' cannot use 'recover.app': it reads ${APP}'s "
             "checkpoint history, not the interrupted application's")
-    if recover.get("times", 1) != 1 or "node" in recover or not recover.get("expect_running", True):
+    if (recover.get("times", 1) != 1 or "node" in recover or not recover.get("expect_running", True)
+            or recover.get("expect_halt")):
         raise CheckpointHistorySpecError(
-            "'assert.checkpoint_history.predates' needs 'recover:' with times: 1, no 'node:' "
-            "and expect_running: true")
+            "'assert.checkpoint_history.predates' needs 'recover:' with times: 1, no 'node:', "
+            "expect_running: true and no expect_halt")
     named = [f for _db, f, when, _a in seed_files if f == seed and when == "post_start"]
     if len(named) != 1:
         raise CheckpointHistorySpecError(
