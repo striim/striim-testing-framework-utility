@@ -607,8 +607,7 @@ def ensure_release_striim_source(env=None) -> str | None:
         return None
 
     try:
-        native_only = paths.parse_flag("SLT_STRIIM_NATIVE_ONLY",
-                                       paths.setting("SLT_STRIIM_NATIVE_ONLY", target_env))
+        native_only = paths.parse_flag("SLT_STRIIM_NATIVE_ONLY", paths.setting("SLT_STRIIM_NATIVE_ONLY", target_env))
     except paths.FlagError as exc:
         return str(exc)
     if native_only:
