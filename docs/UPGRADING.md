@@ -7,6 +7,17 @@ Review the changes below before reusing services started by an older framework.
 What `main` has changed since v0.3.2. Each heading is something to check before moving your pin
 past it. [RELEASE-NOTES.md](../RELEASE-NOTES.md) lists every change.
 
+### Upgrading a pip-installed `striim-test`
+
+When using the released launcher wheel (`pip install "striim-testing-framework-utility==<version>"`),
+each release unpacks into its own versioned directory under
+`${XDG_DATA_HOME:-~/.local/share}/striim-test/<version>+<digest>/` on Linux
+(`~/Library/Application Support/striim-test/...` on macOS). Upgrading or uninstalling the wheel
+never removes an older version's working copy so running or stopped containers keep their bind
+mounts. After stopping containers that used an older release, run `striim-test cleanup --dry-run`
+and `striim-test cleanup` to reclaim old releases, old repaired generations and staging directories.
+Clone installs (`pip install -e`) are unaffected.
+
 ### Unknown keys in assertion specs (breaking)
 
 A misspelt or unknown key inside an `assert:` spec (`data`, `diff`, `file`, `gcs`, `json`) or in

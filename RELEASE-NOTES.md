@@ -5,6 +5,18 @@ the last release; the release makes it that version's entry.
 
 ## Unreleased
 
+**New features**
+
+- **Pip-installable `striim-test` CLI launcher wheel.** Teams running tests from their own consumer
+  repository can install a released launcher wheel (`pip install "striim-testing-framework-utility==<version>"`)
+  instead of maintaining a framework clone alongside their repo. Each release unpacks its verified
+  payload into a per-project working copy under the user data directory, keeps versions side by side
+  across upgrades and uninstalls, binds Striim via `.env` (`STRIIM_URL`) or a shell-exported
+  `SLT_STRIIM_DEPS_MANIFEST` (Docker mode), and adds `striim-test repair` (fresh generation beside a
+  modified copy) and `striim-test cleanup [--dry-run]` (removes unused old generations, old releases
+  and staging dirs while skipping leased and container-referenced trees). Clone mode (`pip install -e`)
+  is unchanged.
+
 **Breaking changes and changed behaviour**
 
 - **Misspelt or unknown keys in an assertion spec are refused at load.** This covers keys inside
