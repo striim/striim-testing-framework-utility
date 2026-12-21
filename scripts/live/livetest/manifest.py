@@ -42,6 +42,7 @@ VALID_MANIFEST_KEYS = {
     "kafka_cleanup_topics", "depth", "tokens", "transactions", "snapshot_observer", "audit", "deployment_groups",
     "lifecycle",   # C7.2
     "exact",   # C8.1
+    "spanner_emulator",
 }
 
 # `tokens:` may not shadow a token the harness sets itself. The fixed names mirror plugin.py's
@@ -86,8 +87,8 @@ _ALTER_RECOMPILE_KEYS = {"type", "app", "file", "delay_before_stop", "interrupt"
 # The keys each block entry's parser reads; anything else is refused at load, naming the key.
 # `source_db`/`target_db` are the deprecated ddl/seed route keys, still read (with a warning).
 _FILE_ENTRY_KEYS = {"file", "db", "source_db", "target_db", "local"}
-_SERVER_FILE_KEYS = {"file", "dest", "when", "load"}
-_GENERATE_KEYS = {"kind", "workload", "dest", "when"}
+_SERVER_FILE_KEYS = {"file", "dest", "when", "load", "on_agent"}
+_GENERATE_KEYS = {"kind", "workload", "dest", "when", "on_agent"}
 _CONCURRENT_KEYS = {"db", "file", "loop_interval"}
 _STOP_START_CYCLE_KEYS = {"type", "cycles", "delay_before_stop", "stop_duration", "concurrent"}
 # How alter_recompile takes the app down before the swap: STOP (no flush) or QUIESCE (the drain).
@@ -473,7 +474,27 @@ def _external_source(file: str) -> bool:
 _GS_URL = re.compile(r"gs://[^/\s]+/\S+\Z")
 
 
-def _normalize_server_files(raw, path=None) -> list:
+class AgentServerFile(tuple):
+    """A `server_files` entry with `on_agent: true`: placed on the agent, not the app nodes. It
+    unpacks and compares as the (file, dest, when, load) tuple every other entry is; the runner
+    reads ``getattr(entry, "on_agent", False)``."""
+    on_agent = True
+
+
+def _on_agent(item, key: str, path, topology: str) -> bool:
+    # `on_agent: true` places the entry's files on the agent, for a reader deployed
+    # `IN ${SOURCE_GROUP}`. Only a topology that guarantees an agent has one to place them on.
+    v = item.get("on_agent", False)
+    if not isinstance(v, bool):
+        raise ManifestError(f"{path}: '{key}' on_agent must be true or false, got {v!r}: {item!r}")
+    if v and topology not in ("cluster", "agent"):
+        raise ManifestError(
+            f"{path}: '{key}' on_agent: true needs 'topology: cluster' (the only topology with an "
+            f"agent); this case's topology is {topology!r}: {item!r}")
+    return v
+
+
+def _normalize_server_files(raw, path=None, topology: str = "single", lifecycle: bool = False) -> list:
     # server_files: place a test-dir file onto the Striim server before deploy or after
     # RUNNING. Each entry is {file (test-relative), dest, when, load}. Normally dest is
     # a literal server path. `load: true` (pre_deploy entries only) is different: dest
@@ -484,7 +505,8 @@ def _normalize_server_files(raw, path=None) -> list:
     # prebuilt jar with no buildable op:/udf: module in-repo. That method UNLOADs first
     # (best-effort, a no-op if nothing's loaded yet) then LOADs, so it's safe on both a
     # fresh cluster and a re-run against an already-loaded namespace (a raw in-TQL LOAD
-    # would conflict on the latter). Returns (file, dest, when, load) tuples.
+    # would conflict on the latter). Returns (file, dest, when, load) tuples; an
+    # `on_agent: true` entry's is an AgentServerFile.
     if raw is None:
         return []
     if not isinstance(raw, list):
@@ -524,6 +546,18 @@ def _normalize_server_files(raw, path=None) -> list:
             if src.startswith("gs://") and "${" not in src and not _GS_URL.match(src):
                 raise ManifestError(
                     f"{path}: 'server_files' file {src!r} must be gs://<bucket>/<object>: {item!r}")
+        if _on_agent(item, "server_files", path, topology):
+            if load:
+                raise ManifestError(
+                    f"{path}: 'server_files' on_agent: true cannot be combined with load: a jar is "
+                    f"registered on the servers; an OP the agent needs is an op: entry with "
+                    f"on_agent: true: {item!r}")
+            if lifecycle:
+                raise ManifestError(
+                    f"{path}: 'server_files' on_agent: true is not supported in a lifecycle case: "
+                    f"its owned directory exists on the app nodes only: {item!r}")
+            out.append(AgentServerFile((src, item["dest"], when, load)))
+            continue
         out.append((src, item["dest"], when, load))
     return out
 
@@ -552,7 +586,7 @@ def _normalize_load(raw, item):
         f"'server_files' load must be true/false or one of "
         f"{sorted(VALID_SERVER_FILE_LOADS)} (\'op\' is accepted for \'open_processor\'): {item!r}")
 
-def _normalize_generate(raw, source_dir, path) -> list:
+def _normalize_generate(raw, source_dir, path, topology: str = "single") -> list:
     # generate: run a data GENERATOR at a lifecycle point and place its output onto the
     # Striim server -- the dynamic analog of `server_files:` (static test-dir files), so a
     # test ships a ~30-line workload.yaml instead of committed binary fixtures. Each entry
@@ -604,7 +638,9 @@ def _normalize_generate(raw, source_dir, path) -> list:
                 f"({wpath} is not under {sdir})")
         if not wpath.is_file():
             raise ManifestError(f"{path}: 'generate' workload file not found: {wpath}")
-        out.append({"kind": kind, "workload": wpath, "dest": dest, "when": when})
+        # `on_agent` is carried only when set, so the common shape stays as it was.
+        out.append({"kind": kind, "workload": wpath, "dest": dest, "when": when,
+                    **({"on_agent": True} if _on_agent(item, "generate", path, topology) else {})})
     return out
 
 def _normalize_uploads(raw, path, label: str = "op.upload") -> list:
@@ -872,6 +908,31 @@ def _normalize_recover(raw, path) -> dict | None:
         except ValueError as e:
             raise ManifestError(f"{path}: {e}") from e
     return result
+
+
+def _check_recover_halt(raw: dict, recover: dict, contains: tuple, path) -> None:
+    """`recover:` with `expect_halt: true`: the app must halt because of the restart. The restore
+    does not wait for RUNNING, so every key that assumes the app comes back is refused."""
+    why = "with 'expect_halt: true' the restored app is expected to halt, not to run"
+    if not contains:
+        raise ManifestError(
+            f"{path}: 'recover' with 'expect_halt: true' requires 'expect_halt_contains' -- "
+            f"without it a halt for any reason would pass")
+    if recover["times"] != 1:
+        raise ManifestError(
+            f"{path}: 'recover.times: {recover['times']}' cannot be combined with 'expect_halt: "
+            f"true' -- {why}, so there is no second cycle to interrupt")
+    rec_raw = raw.get("recover") or {}
+    refused = [f"recover.{k}" for k in ("expect_running", "settle", "sentinel", "node") if k in rec_raw]
+    if any(w == "post_recover" for _db, _f, w, _a in
+           _normalize_file_specs(raw.get("seed"), "seed", path, allow_when=True)):
+        refused.append("a 'when: post_recover' seed")
+    if raw.get("action"):
+        refused.append("'action'")
+    if refused:
+        raise ManifestError(
+            f"{path}: 'recover' with 'expect_halt: true' cannot be combined with "
+            f"{', '.join(refused)} -- {why}")
 
 
 def _extract_persistent_streams(tql_content: str) -> list[str]:
@@ -1191,6 +1252,7 @@ class TestManifest:
     tags: list[str] = field(default_factory=list)
     disabled: object = None             # truthy => skip (a non-empty string is the reason / ticket ref)
     disabled_parallel: object = None    # truthy => skip, but ONLY under _parallel() (SLT_PARALLEL/xdist); no-op serially
+    spanner_emulator: str = "shared"    # "per_worker" => its own emulator per xdist worker under SLT_PARALLEL (livetest.spanner_worker)
     xfail: dict = field(default_factory=dict)  # {reason: str, strict: bool, tiers: [...]} => expected to fail ON THOSE ASSERTION TIERS ONLY (never a setup failure)
     recover: dict | None = None         # {mode, after, settle, expect_running} => interrupt the app after seeding, restore it, THEN assert
     expect_halt: bool = False           # True => the app is EXPECTED to reach a terminal HALT after seeding (raise-path tests)
@@ -1300,6 +1362,37 @@ def _check_assert_specs(assert_, path) -> None:
                 raise ManifestError(f"{path}: assert.{tier}[{i}]: {e}") from None
 
 
+# A Spanner adapter on Google's client in the Striim JVM. It reaches the emulator through the JVM-wide
+# SPANNER_EMULATOR_HOST, which names the stack's one emulator, never a worker's.
+_GOOGLE_CLIENT_ADAPTER = re.compile(r"\bSpanner\w*(?:Writer|Reader)\b", re.IGNORECASE)
+
+
+def _spanner_emulator(raw, requires, tql_path, path) -> str:
+    """`spanner_emulator:` -- `shared` (the default) or `per_worker` (livetest.spanner_worker).
+    `per_worker` needs `requires: [spanner]` and an app that reaches Spanner only through JDBC
+    URLs: a Spanner reader or writer in the case's TQL is refused."""
+    value = raw.get("spanner_emulator", "shared")
+    from livetest.spanner_worker import MODES
+    if value not in MODES:
+        raise ManifestError(f"{path}: 'spanner_emulator' must be one of {list(MODES)}, got {value!r}")
+    if value == "shared":
+        return value
+    if "spanner" not in requires:
+        raise ManifestError(f"{path}: 'spanner_emulator: per_worker' needs 'spanner' in 'requires'")
+    try:
+        text = tql_path.read_text()
+    except OSError:
+        text = ""
+    text = re.sub(r"/\*.*?\*/|--[^\n]*", "", text, flags=re.DOTALL)   # a comment naming one is no use
+    found = _GOOGLE_CLIENT_ADAPTER.search(text)
+    if found:
+        raise ManifestError(
+            f"{path}: 'spanner_emulator: per_worker' cannot serve {found.group(0)}: Google's Spanner client "
+            f"in the Striim JVM reaches the stack's one emulator (SPANNER_EMULATOR_HOST); only JDBC URLs "
+            f"(${{SPANNER_GSQL_URL}}, ${{SPANNER_PG_URL}}) reach a worker's own")
+    return value
+
+
 def load_manifest(path: Path) -> TestManifest:
     path = Path(path)
     try:
@@ -1399,14 +1492,13 @@ def load_manifest(path: Path) -> TestManifest:
         raise ManifestError(
             f"{path}: a 'seed' entry has 'when: post_recover' but "
             f"'recover.expect_running' is false")
-    # Mutually exclusive, and rejected rather than ordered: `expect_halt` asserts the app
-    # reaches a TERMINAL status and stays there, while `recover` asserts it comes back to
-    # RUNNING. There is no consistent reading of a manifest asking for both, and picking one
-    # silently would make the other key a no-op.
+    # `recover` + `expect_halt`: the restart is what halts the app (a resume the source refuses).
+    # The interruption runs as usual on a RUNNING app; the restore starts the app but does not
+    # wait for RUNNING, and the expect_halt step then requires a terminal status whose reason,
+    # logged after the interruption, contains expect_halt_contains.
     if recover and expect_halt:
-        raise ManifestError(
-            f"{path}: 'recover' and 'expect_halt' are mutually exclusive -- one expects the "
-            f"app to return to RUNNING, the other expects it to stay terminal")
+        _check_recover_halt(raw, recover, expect_halt_contains, path)
+        recover["expect_halt"] = True
 
     assert_ = raw.get("assert")
     # `expect_halt: true` is itself an assertion (the app must reach a terminal HALT), so a
@@ -1478,7 +1570,7 @@ def load_manifest(path: Path) -> TestManifest:
     # A recover phase whose result nothing inspects proves nothing: the app was interrupted
     # and restarted, and no claim was made about what survived. `smoke: true` alone does not
     # count -- it only re-asserts RUNNING, which `recover` already waits for.
-    if recover and not (set(assert_ or {}) - {"smoke"}):
+    if recover and not expect_halt and not (set(assert_ or {}) - {"smoke"}):
         raise ManifestError(
             f"{path}: 'recover' requires an assertion beyond 'smoke' -- the point of the "
             f"phase is what survived the interruption, and smoke only re-checks RUNNING")
@@ -1638,6 +1730,7 @@ def load_manifest(path: Path) -> TestManifest:
             xfail["tiers"] = sorted(XFAIL_TIERS_DEFAULT)
 
     source_dir = _root(example) if example else path.parent
+    spanner_emulator = _spanner_emulator(raw, requires, source_dir / tql, path)
     # Every ddl/seed/upload name with its `local:` flag, gathered as each block is parsed.
     file_refs: list = []
     ddl_files = _normalize_file_specs(raw.get("ddl"), "ddl", path, refs_out=file_refs)
@@ -1916,6 +2009,11 @@ def load_manifest(path: Path) -> TestManifest:
             recover=bool(recover), lifecycle=raw.get("lifecycle") is not None)
     except ValueError as e:
         raise ManifestError(str(e)) from None
+    if recover and recover.get("expect_halt") and any(
+            s["when"] == "post_recover" for s in transaction_steps):
+        raise ManifestError(
+            f"{path}: 'recover' with 'expect_halt: true' cannot be combined with a "
+            f"'when: post_recover' transaction step -- the restored app is expected to halt")
     # C7.2: the lifecycle block is validated at load, before any
     # provisioning (and offline through `striim-test validate`).
     from livetest import lifecycle as _slt_lifecycle
@@ -1970,6 +2068,7 @@ def load_manifest(path: Path) -> TestManifest:
         tags=list(tags),
         disabled=disabled,
         disabled_parallel=disabled_parallel,
+        spanner_emulator=spanner_emulator,
         xfail=xfail,
         recover=recover,
         expect_halt=expect_halt,
@@ -1978,8 +2077,9 @@ def load_manifest(path: Path) -> TestManifest:
         purpose=purpose,
         modules=modules,
         op_uploads=op_uploads,
-        server_files=_normalize_server_files(raw.get("server_files"), path),
-        generate_specs=_normalize_generate(raw.get("generate"), source_dir, path),
+        server_files=_normalize_server_files(raw.get("server_files"), path, topology=topology,
+                                             lifecycle=_slt_lc_spec is not None),
+        generate_specs=_normalize_generate(raw.get("generate"), source_dir, path, topology=topology),
         persistent_stream_names=persistent_stream_names,
         source_dir=source_dir,
         local_files=local_files,

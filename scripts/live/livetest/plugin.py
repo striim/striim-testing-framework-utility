@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import types
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -41,6 +42,7 @@ from livetest.assertions.jmx import JmxSpecError, assert_jmx, parse_jmx_specs, r
 from livetest.assertions.halt import (NODE_LOG_BOUNDARY, assert_halt, accept_expected_halt,
                                      skipped_by_startup_halt)
 from livetest import recovery
+from livetest import poisonrecovery as _poison
 from livetest import outage
 from livetest import appactions
 from livetest import tryout as _tryout
@@ -54,7 +56,9 @@ from livetest import prestart as _prestart
 from livetest.services import (
     resolve, compose_down, ServiceError, DockerUnavailable, derive_per_test_base,
     clear_provision_registry, ensure_provisioned_once, forget_provisioned,
+    ResolvedService, docker_base,
 )
+from livetest import spanner_worker as _spanner_worker
 from livetest.pgclient import PgAdmin
 from livetest.oraadmin import OraAdmin
 from livetest.mssqladmin import MssqlAdmin
@@ -77,6 +81,7 @@ from livetest import releases as _releases
 from livetest import infra as _slt_infra   # infrastructure ownership, C7.1
 from livetest import lifecycle as _slt_lifecycle   # lifecycle witnesses, C7.2-C7.3
 from livetest import evidence as _slt_evidence     # evidence envelope, C7.4
+from livetest import resources as _slt_resources   # SLT_RESOURCE_SAMPLING
 from livetest import ownership as _slt_ownership   # ownership ledger, C7.6
 
 _STATE_DIR = paths.state_dir()
@@ -376,6 +381,9 @@ def pytest_configure(config):
             "(${TID}/${TID_ORACLE}, kafka/gcs derived names) so parallel runs are supported, "
             "but you must opt in explicitly: set SLT_PARALLEL=1 to allow pytest-xdist "
             "(-n/--dist). Without it the guard stays on.")
+    _refused = _slt_resources.refusal(os.environ, numprocesses=nprocs, dist=dist)
+    if _refused:
+        raise pytest.UsageError("livetest: " + _refused)
     # A malformed STRIIM_API_TIMEOUT is a configuration error: refuse the run now, not when the
     # first client is built after provisioning, where it would read as a missing cluster.
     from livetest.striim import striim_api
@@ -1036,12 +1044,15 @@ def _node_log_marks(ctx, run=None) -> dict:
     return marks
 
 
-def _node_log_since(ctx, marks: dict, run=None, nbytes: int = 20000, errors: list | None = None) -> str:
+def _node_log_since(ctx, marks: dict, run=None, nbytes: int = 2_000_000, errors: list | None = None) -> str:
     """Each app node's server log from `marks` onward.
 
-    A node without a mark is not read: its tail would include earlier cases' text. Falls back
-    to the fixed tail when the log is now SHORTER than the mark -- it rotated or was truncated
-    mid-test, so everything in it was written after the mark. A node that could not be read
+    A node without a mark is not read: its tail would include earlier cases' text. Reads the
+    last `nbytes` when the log is now SHORTER than the mark -- it rotated, was truncated, or the
+    node restarted (recover: mode: kill) mid-test, so everything in it was written after the
+    mark. The bound is generous: after a restart the halt reason sits behind the node's start-up
+    output and the crash's stack traces, which a 20 KB tail lost (field BigtableCdcReader
+    retention-restart-halts, 2026-12-05); records are still filtered to `${NS}`. A node that could not be read
     contributes nothing; when `errors` is given, why is appended to it, one entry per node.
     Nodes are joined by NODE_LOG_BOUNDARY, so a log record never runs from one node's text into
     the next.
@@ -1863,11 +1874,28 @@ def build_modules(m: TestManifest, release: dict, report=None) -> list:
         builts.append((mod, built))
     return builts
 
-def _module_build_lock(mod) -> FileLock:
-    """The per-module build lock: held while a module's jar is built and read."""
+def module_build_lock(mod) -> FileLock:
+    """The per-module build lock: held while a module's jar is built and read.
+
+    Public: a test repo's own tooling that builds a module's jar takes this lock around
+    `opartifacts.build_jar`, so it does not tear a jar a live run is building. `mod` is a dict
+    with the module's path under `"jar"` (e.g. `{"jar": "java/OpenProcessors/FooOp"}`)."""
     lock_path = stack.lock_path(_BUILD_LOCK.replace(
         ".lock", "-" + opartifacts.module_name(mod["jar"]) + ".lock"))
     return FileLock(str(lock_path), mode=lockdir.file_mode())
+
+
+_module_build_lock = module_build_lock       # the earlier private name; kept for callers
+
+
+def register_op_jar(client, built, *, mode: str = "docker") -> None:
+    """Upload and LOAD an OP jar once across processes, as a live run does (_register_op_jar).
+
+    Public: for a test repo's own tooling. `client` is a connected Striim client, `built` the
+    `BuiltArtifact` that `opartifacts.build_jar` returned (made content-addressed with
+    `opartifacts.content_addressed` for an OP, as `build_modules` does), and `mode` the cluster's
+    mode, "docker" or "native" (the only part of a run's context the registration reads)."""
+    _register_op_jar(types.SimpleNamespace(mode=mode), client, built)
 
 
 def _register_op_jar(ctx, client, built) -> None:
@@ -2221,12 +2249,19 @@ def _generated_dest(dest: str, name: str) -> str:
     # file lands in it under its own basename.
     return f"{dest.rstrip('/')}/{name}"
 
+def _agent_kw(on_agent) -> dict:
+    # The placement calls' `on_agent` keyword, passed only when set, so an app-node entry's
+    # calls are exactly what they were before the key existed.
+    return {"on_agent": True} if on_agent else {}
+
 def _ensure_generate_dirs(m: TestManifest, tokens: dict, ctx) -> None:
     # Create every generate: dest dir on the server before deploy -- including post_start
     # specs -- so a FileReader watching it sees the directory at deploy time (the same
     # reason the server_files loop ensure_server_dir's every dest whatever its `when`).
+    # An `on_agent: true` spec's dir is made on the agent.
     for spec in m.generate_specs:
-        ensure_server_dir(ctx, _generated_dest(render(spec["dest"], tokens), ".keep"))
+        ensure_server_dir(ctx, _generated_dest(render(spec["dest"], tokens), ".keep"),
+                          **_agent_kw(spec.get("on_agent")))
 
 def _run_generate_specs(m: TestManifest, when: str, tokens: dict, ctx, report=None) -> list:
     # Run each generate: spec declared for THIS lifecycle point and place everything it
@@ -2250,8 +2285,8 @@ def _run_generate_specs(m: TestManifest, when: str, tokens: dict, ctx, report=No
             files.append(produced["def_file"])
         for src in files:
             dest = _generated_dest(rdest, Path(src).name)
-            ensure_server_dir(ctx, dest)
-            place_server_file(ctx, src, dest)
+            ensure_server_dir(ctx, dest, **_agent_kw(spec.get("on_agent")))
+            place_server_file(ctx, src, dest, **_agent_kw(spec.get("on_agent")))
             placed.append(dest)
     return placed
 
@@ -2420,7 +2455,35 @@ class LiveYamlFile(pytest.File):
         yield LiveItem.from_parent(self, name=self.path.parent.name, manifest_path=self.path,
                                    services=[s for s in m.requires if isinstance(s, str)],
                                    depth=m.depth,
-                                   tags=[t for t in m.tags if isinstance(t, str)])
+                                   tags=[t for t in m.tags if isinstance(t, str)],
+                                   spanner_emulator=m.spanner_emulator)
+
+def _resolve_worker_spanner(config, defn, env, progress=None):
+    """This xdist worker's own Spanner emulator (``spanner_emulator: per_worker``), resolved like the
+    stack's (``services.docker_base``) on the worker's ports. A failure fails the case: running it on
+    the shared emulator instead would contend with its siblings in the parallel pass."""
+    if defn.live_override_env and (env.get(defn.live_override_env) or "").strip():
+        pytest.fail(f"spanner_emulator: per_worker needs the Docker emulator, and {defn.live_override_env} "
+                    f"names an existing one; run this case in the serial pass (-m \"live and spanner\") "
+                    f"or unset {defn.live_override_env}", pytrace=False)
+    try:
+        plan = _spanner_worker.ensure(defn, env, progress=progress)
+    except _spanner_worker.WorkerEmulatorError as e:
+        pytest.fail(f"service spanner (per-worker emulator): {e}", pytrace=False)
+    infra = _slt_infra.of(config)
+    if infra is not None and not any(s.get("container") == plan.container for s in infra.services):
+        infra.services.append({"name": "spanner", "container": plan.container, "status": "run-owned"})
+    return ResolvedService(name="spanner", mode="docker",
+                           base=_spanner_worker.base_for(docker_base(defn, env), plan), started=False)
+
+
+def _slt_teardown_worker_spanner(config) -> None:
+    """Remove the per-worker Spanner emulators this process started, whatever else is kept: they
+    are run-owned (livetest.spanner_worker), and a failed removal is a failed teardown."""
+    for container, error in _spanner_worker.teardown():
+        print(f"[slt] WARNING: failed to remove per-worker Spanner emulator {container!r}: {error}")
+        _slt_infra.teardown_failed(config, f"service {container}", RuntimeError(error))
+
 
 def _prepare_service(defn, env, mode):
     why = _prestart.prepare_selected(defn, env, mode)
@@ -2435,11 +2498,15 @@ def _abandon_snapshot(observer, records, reason):
 
 
 class LiveItem(pytest.Item):
-    def __init__(self, *, manifest_path, services=(), depth=None, tags=(), **kw):
+    def __init__(self, *, manifest_path, services=(), depth=None, tags=(), spanner_emulator="shared", **kw):
         super().__init__(**kw)
         self.manifest_path = manifest_path
         self.add_marker(pytest.mark.live)
         consumer_markers = _registered_markers(self.config) if services else set()
+        if spanner_emulator == "per_worker":
+            # Beside `spanner`, which it keeps: a runner's parallel pass selects it with
+            # -m "live and (not spanner or spanner_per_worker)" (docs/internals/ENGINE.md).
+            services = [*services, _spanner_worker.MARKER]
         for svc in services:
             if svc not in _SERVICE_MARKERS and svc not in consumer_markers:
                 # A consumer's own service: register its marker here, since a generated
@@ -2465,7 +2532,27 @@ class LiveItem(pytest.Item):
     def runtest(self):
         self._slt_cleanup_active = False
         self._slt_interrupted = False
-        return _interrupt_teardown(self._runtest, self)
+        if not _slt_resources.enabled(os.environ):
+            return _interrupt_teardown(self._runtest, self)
+        return self._runtest_sampled()
+
+    def _runtest_sampled(self):
+        """runtest under SLT_RESOURCE_SAMPLING=1: the case's call-phase stamps, and its windows
+        recorded for the sidecar however the case ends."""
+        sampler = _slt_resources.session(self.config, os.environ)
+        if sampler is None:
+            return _interrupt_teardown(self._runtest, self)
+        sampler.start()
+        self._slt_res_marks = {}
+        _slt_resources.mark(self, "call_start", scrape=True)
+        try:
+            return _interrupt_teardown(self._runtest, self)
+        finally:
+            _slt_resources.mark(self, "call_end")
+            try:
+                sampler.record_case(self.nodeid, self._slt_res_marks, list(getattr(self, "_slt_records", [])))
+            except Exception as e:
+                sampler.errors.append(f"{self.nodeid}: windows: {e!r}")
 
     def _runtest(self):
         self._slt_records = []          # per-assertion structured records for the .slt.json sidecar
@@ -2633,9 +2720,12 @@ class LiveItem(pytest.Item):
                     self._slt_infra_skip = "service"
                     pytest.skip(f"service {svc} unavailable: {_why}")
                 try:
-                    resolved = _slt_infra.resolve_service(  # shared-service adapter
-                        _slt_infra.of(self.config), svc, os.environ, self.config._slt_started,
-                        resolve, progress=_report)
+                    if svc == "spanner" and _spanner_worker.active(m.spanner_emulator, os.environ):
+                        resolved = _resolve_worker_spanner(self.config, defn, os.environ, _report)
+                    else:
+                        resolved = _slt_infra.resolve_service(  # shared-service adapter
+                            _slt_infra.of(self.config), svc, os.environ, self.config._slt_started,
+                            resolve, progress=_report)
                 except DockerUnavailable as e:
                     if getattr(defn, "unavailable_policy", "skip") == "fail":
                         pytest.fail(f"service {svc} unavailable (no Docker): {e}", pytrace=False)
@@ -2855,7 +2945,11 @@ class LiveItem(pytest.Item):
                     self._slt_inputs.record("ddl" if any(_f == fname for _d, _f in m.ddl_files) else "seed", fname,
                                             _slt_sql, path=m.file_path(fname))
 
-            client = StriimClient.from_url(ctx.url, ctx.user, ctx.password)
+            # After an OP-loader recovery restart, confirm the cluster accepts connections before
+            # this case runs; if it never does, fail now with [slt-downstream] naming the event.
+            client = _poison.before_case(
+                self.config, m.name, lambda: StriimClient.from_url(ctx.url, ctx.user, ctx.password),
+                _sp.wait_cluster_ready) or StriimClient.from_url(ctx.url, ctx.user, ctx.password)
             if ctx.mode == "docker":
                 try:
                     client.api.post_tungsten_line("ALTER CLUSTER DISABLE RESOURCE_LIMIT_POLICY;")
@@ -3108,8 +3202,14 @@ class LiveItem(pytest.Item):
             # and the golden will not match. Emptied BEFORE generate: runs, so generated files
             # placed afterwards survive. `load: true` entries are skipped: their dest is an
             # uploaded jar's NAME, not a server path.
-            for _sf, _dest, _when, _load in m.server_files:
-                if not _load and m.lifecycle is None:
+            for _entry in m.server_files:
+                _sf, _dest, _when, _load = _entry
+                if getattr(_entry, "on_agent", False):
+                    # The ledger records the app nodes only: an agent copy is reset by its exact
+                    # path instead (on_agent is refused with load: and in a lifecycle case).
+                    from livetest.striimfile import remove_agent_file
+                    remove_agent_file(ctx, render(_dest, tokens))
+                elif not _load and m.lifecycle is None:
                     # the exact rendered path, never a parent-directory wipe
                     ledger.claim_exact_file(ctx, render(_dest, tokens), "server-file")
             # alter_recompile's server_files too: a copy left by an earlier attempt would be in
@@ -3126,7 +3226,10 @@ class LiveItem(pytest.Item):
             # Place server files: ensure every dest's parent dir exists now (so a
             # FileReader sees the directory at deploy even for a post_start drop), and
             # copy the pre_deploy ones. post_start ones are dropped after RUNNING below.
-            for _sf, _dest, _when, _load in m.server_files:
+            # An `on_agent: true` entry goes to the agent instead of the app nodes.
+            for _entry in m.server_files:
+                _sf, _dest, _when, _load = _entry
+                _on_agent = _agent_kw(getattr(_entry, "on_agent", False))
                 _rdest = render(_dest, tokens)
                 if _load:
                     # load: true doesn't place at a literal server path (`/opt/striim/...`
@@ -3156,12 +3259,12 @@ class LiveItem(pytest.Item):
                             opartifacts.upload_artifacts(ctx, [_jtmp])
                             client.load_jar(_jtmp.name)
                     continue
-                ensure_server_dir(ctx, _rdest)
+                ensure_server_dir(ctx, _rdest, **_on_agent)
                 if _when == "pre_deploy":
                     # F6: the staged bytes are the bytes placed and the bytes recorded
                     _staged = _slt_evidence.stage_on(m, "server-file", _sf, m.source_dir / _sf)
                     try:
-                        place_server_file(ctx, _staged, _rdest)
+                        place_server_file(ctx, _staged, _rdest, **_on_agent)
                     finally:
                         _slt_evidence.unstage(_staged)
             # OP-loader poisoning recovery: a prior OP crash can corrupt the shared,
@@ -3214,6 +3317,7 @@ class LiveItem(pytest.Item):
             # §85.3: a diff's `elapsed_s` runs from here (the TQL import starts the app), or from
             # the last post_start input below, not from its own first poll.
             _diff_clock = time.monotonic()
+            _slt_resources.mark(self, "deploy_start", scrape=True)
 
             def _accept_halt(exc):
                 if isinstance(exc, uiform.UiFormError):
@@ -3225,8 +3329,10 @@ class LiveItem(pytest.Item):
                 # would fold a failed record into the sidecar. Catch, record, re-raise: the
                 # test still fails (a propagating exception is the only pass/fail gate),
                 # and .slt.json still shows why.
+                # Under `recover:` the halt must follow the restore: a deploy/startup refusal
+                # is then an ordinary failure, not the expected outcome.
                 try:
-                    return accept_expected_halt(m.expect_halt, exc,
+                    return accept_expected_halt(m.expect_halt and not m.recover, exc,
                                                 contains=m.expect_halt_contains,
                                                 skipped=tuple(skipped_by_startup_halt(m)))
                 except AssertionFailed as af:
@@ -3237,6 +3343,7 @@ class LiveItem(pytest.Item):
                 try:
                     _deploy_tql_once_retrying(
                         client, _rendered_tql(m, tokens, upload_renames), ns, m.name)
+                    _slt_resources.mark(self, "deploy_end", scrape=True)
                     deployed = True
                     client.await_running(app, timeout=min(m.timeout, 90),
                                          progress=_hb("waiting for app RUNNING"))
@@ -3264,7 +3371,7 @@ class LiveItem(pytest.Item):
                             raise RuntimeError(f"[slt-op-poisoned] {m.name}: OP class-loader poisoned; {_refusal}")
                         print(f"[slt] {m.name}: OP class-loader poisoned (prior OP crash) — "
                               f"restarting app nodes and retrying the deploy once")
-                        _sp.restart_app_nodes(client)
+                        _poison.restart(self.config, m.name, client, _sp.restart_app_nodes)
                         client.teardown_namespace(ns)
                         # Re-upload + UNLOAD/LOAD is a jar swap like any other, so it needs
                         # the exclusive reload lock -- without it this path stayed the exact
@@ -3300,6 +3407,7 @@ class LiveItem(pytest.Item):
                         _in_use.__enter__()
                         in_use_held = True
                         _deploy_case_tql(client, _rendered_tql(m, tokens, upload_renames))
+                        _slt_resources.mark(self, "deploy_end", scrape=True)
                         deployed = True
                         _diff_clock = time.monotonic()   # the restart and redeploy are not lag
                     elif not deployed:
@@ -3317,6 +3425,7 @@ class LiveItem(pytest.Item):
                 try:
                     _deploy_tql_once_retrying(
                         client, _rendered_tql(m, tokens, upload_renames), ns, m.name)
+                    _slt_resources.mark(self, "deploy_end", scrape=True)
                     deployed = True
                 except Exception as e:
                     expect_halt_early = _accept_halt(e)
@@ -3523,12 +3632,14 @@ class LiveItem(pytest.Item):
                     # Drop post_start server files after RUNNING (a FileReader tailing the dir
                     # picks up the newly-appeared file — the file-CDC analog of post_start seed).
                     if any(w == "post_start" for _, _, w, _ in m.server_files) and _await_running_for_seed():
-                        for _sf, _dest, _when, _load in m.server_files:
+                        for _entry in m.server_files:
+                            _sf, _dest, _when, _load = _entry
                             if _when == "post_start":
                                 # F6: the staged bytes are the bytes placed and the bytes recorded
                                 _staged = _slt_evidence.stage_on(m, "server-file", _sf, m.source_dir / _sf)
                                 try:
-                                    place_server_file(ctx, _staged, render(_dest, tokens))
+                                    place_server_file(ctx, _staged, render(_dest, tokens),
+                                                      **_agent_kw(getattr(_entry, "on_agent", False)))
                                 finally:
                                     _slt_evidence.unstage(_staged)
                         _diff_clock = time.monotonic()
@@ -3596,7 +3707,15 @@ class LiveItem(pytest.Item):
                                     raise _fault_progress.ProgressError("progress-deadline during source observations")
                                 if _fault_target is not None:
                                     _fault_target.check_owner(left)
+                                if _rc.get("expect_halt"):
+                                    recovery.require_running_before_interrupt(
+                                        client, dict.fromkeys([_rc_app, *smoke_apps]))
                             def _issue_interrupt():
+                                nonlocal log_marks
+                                if _rc.get("expect_halt"):
+                                    # The halt reason must be logged after the interruption:
+                                    # the expect_halt step reads the node log from here.
+                                    log_marks = _node_log_marks(ctx)
                                 # The last checkpoint read before the command (predates only).
                                 if _cp_witness is not None and _i == 0:
                                     _cp_witness.capture("interrupt")
@@ -3624,6 +3743,7 @@ class LiveItem(pytest.Item):
                                     client, ctx, _rc_app, _rc["mode"], timeout=m.timeout,
                                     settle=_settle,
                                     expect_running=_rc["expect_running"],
+                                    expect_halt=_rc.get("expect_halt", False),
                                     record=self._slt_records.append,
                                     report=lambda msg: _report(m.name, msg),
                                     progress=_hb(f"recover: waiting for app RUNNING{_tag}"),
@@ -4118,7 +4238,8 @@ class LiveItem(pytest.Item):
                             self._slt_records += assert_data(
                                 admin, group, m.dir, timeout=m.timeout, poll=m.diff_poll,
                                 status_probe=_terminal_probe, db=_spec_route(group[0]),
-                                progress=_hb("asserting data"), tokens=tokens)
+                                progress=_hb("asserting data"), tokens=tokens,
+                                **_slt_resources.done_clock(self))
                         ran = True
                     if m.assert_.get("diff"):
                         _report(m.name, "asserting: diff")
@@ -4134,7 +4255,8 @@ class LiveItem(pytest.Item):
                         # a legacy diff.exact true is also recorded as a legacy-text/1 comparison.
                         self._slt_records += _slt_exact.legacy_diff(
                             assert_diff, admin_map, specs, collector=self._slt_data, **diff_kwargs(m, _diff_clock),
-                            status_probe=_terminal_probe, progress=_hb("asserting diff"))
+                            status_probe=_terminal_probe, progress=_hb("asserting diff"),
+                            **_slt_resources.done_clock(self))
                         ran = True
                     if m.assert_.get("file"):
                         _report(m.name, "asserting: file")
@@ -4246,7 +4368,9 @@ class LiveItem(pytest.Item):
                     # after the last tier closes that window (skipped under expect_halt).
                     if ran:
                         _terminal_probe(after_last=True)
+                    _slt_resources.mark(self, "assert_end")
                 except AssertionFailed as e:
+                    _slt_resources.mark(self, "assert_end")
                     self._slt_records.extend(e.records)
                     raise
             if not ran:
@@ -4410,8 +4534,15 @@ class LiveItem(pytest.Item):
         # The failure text reaches the terminal and junit, outside the evidence redactor: a server error
         # can quote the rendered TQL, credentials included. Known secrets and URL userinfo are masked
         # here too (home and host name are kept: they are this machine's own report).
-        return _slt_evidence.redact_text(f"[{self.name}] {excinfo.value}", _slt_evidence.known_secrets(),
-                                         home="", hostname="")
+        text = f"[{self.name}] {excinfo.value}"
+        # A failure after an OP-loader recovery restart names that event, so the summary does not
+        # read as independent failures. On the last line: evidence keeps the last line.
+        note = _poison.downstream_note(self.config, self.name, excinfo.value)
+        if note or isinstance(excinfo.value, _poison.DownstreamOfRecovery):
+            _poison.note_downstream(self.config, self.nodeid)
+        if note:
+            text += f" {note}"
+        return _slt_evidence.redact_text(text, _slt_evidence.known_secrets(), home="", hostname="")
 
     def reportinfo(self):
         return self.path, 0, f"live: {self.name}"
@@ -4608,6 +4739,7 @@ def pytest_testnodedown(node, error):
 
 
 def pytest_unconfigure(config):
+    _slt_resources.stop(config)
     # Releases the exclusive endpoint lease or the shared marker, even after a session error.
     _slt_infra.release(config)
 
@@ -4728,6 +4860,11 @@ def _slt_report_xpasses(terminalreporter) -> None:
 
 def pytest_terminal_summary(terminalreporter, exitstatus, config):
     _slt_report_xpasses(terminalreporter)
+    lines = _poison.summary_lines(config)
+    if lines:
+        terminalreporter.write_sep("=", "OP-loader recovery")
+        for line in lines:
+            terminalreporter.write_line(line)
 
 
 def _slt_write_sidecar(config):
@@ -4737,6 +4874,7 @@ def _slt_write_sidecar(config):
     results = getattr(config, "_slt_results", None)
     if not path or not results:
         return
+    _slt_resources.attach(config, results)
     try:
         write_sidecar(path, list(results.values()))
     except Exception as e:
@@ -4804,6 +4942,7 @@ def _slt_case_recorder(config):
 @pytest.hookimpl(tryfirst=True)
 def pytest_sessionfinish(session, exitstatus):
     config = session.config
+    _slt_resources.stop(config)  # every sample is in before the sidecar summarises it, and before teardown
     _slt_write_sidecar(config)   # before any early-return below, so KEEP_SERVICES still emits it
     # Before the teardown early-returns below, for the same reason the sidecar is: a run that
     # proved nothing must say so whether or not services are being kept. Assigned only on a
@@ -4824,6 +4963,7 @@ def pytest_sessionfinish(session, exitstatus):
     # shared cluster + services out from under its siblings — teardown is deferred to the
     # operator / next serial run, or, in an exclusive run, to the controller (from the workers' reports).
     _slt_report_worker_teardown(config)
+    _slt_teardown_worker_spanner(config)
     unaccounted = not _skip_shared_teardown(os.environ) and _slt_exclusive_stack_unaccounted(config, exitstatus)
     if unaccounted and (paths.flag("SLT_KEEP_RESOURCES") or paths.flag("SLT_KEEP_RESOURCES_ON_ERROR")):
         # A crash or an interrupt is a failure, so either keep setting keeps the stack.

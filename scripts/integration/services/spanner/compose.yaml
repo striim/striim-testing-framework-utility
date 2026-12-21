@@ -10,13 +10,16 @@
 # Parallel stacks: INT_STACK_PREFIX namespaces the compose project (which owns the
 # network/volume names) and every container_name below — unset/empty, both interpolate
 # to today's exact names (mirrors scripts/live's SLT_STACK_PREFIX pattern).
-name: ${INT_STACK_PREFIX:+${INT_STACK_PREFIX}-}int-spanner
+# INT_SPANNER_WORKER_SUFFIX is set only by the engine (inttest/spanner_worker.py), for a
+# per-xdist-worker emulator (`spanner_emulator: per_worker`): it names a separate project and
+# container, int-spanner-gw0 and so on. Unset, both names are unchanged.
+name: ${INT_STACK_PREFIX:+${INT_STACK_PREFIX}-}int-spanner${INT_SPANNER_WORKER_SUFFIX:+-${INT_SPANNER_WORKER_SUFFIX}}
 services:
   int-spanner:
     # Pinned for reproducibility — same version scripts/live validated against.
     # Re-pin deliberately when upgrading.
     image: gcr.io/cloud-spanner-emulator/emulator:1.5.55
-    container_name: ${INT_STACK_PREFIX:+${INT_STACK_PREFIX}-}int-spanner
+    container_name: ${INT_STACK_PREFIX:+${INT_STACK_PREFIX}-}int-spanner${INT_SPANNER_WORKER_SUFFIX:+-${INT_SPANNER_WORKER_SUFFIX}}
     # Measured ceilings (a limits sampler re-derives them). mem_limit
     # raised to 2g after an OOMKill at 512m in a perf-tier run.
     cpus: ${INT_SPANNER_CPUS:-0.5}

@@ -72,12 +72,15 @@ Start from your repository's `.env.example`. `striim-test doctor` lists the sett
 |---|---|---|---|
 | `SLT_PARALLEL` | shell | unset | `1`: allow pytest-xdist (`-n`) and give each test its own name tokens. `striim-test run --parallel` sets it. |
 | `SLT_RUN_DISABLED` | shell | unset | `1`: run tests marked `disabled:` or `disabled_parallel:`. |
+| `SLT_SPANNER_WORKER_GRPC_BASE_PORT` | shell | `9310` | A parallel run's per-worker Spanner emulators (`spanner_emulator: per_worker`): worker `gw<N>` publishes gRPC on this port plus N. Give a second run on the machine its own. |
+| `SLT_SPANNER_WORKER_REST_BASE_PORT` | shell | `9410` | The same, for the emulators' REST port. |
 | `SLT_UI_FORM` | shell | unset | Save every component of each case's app as the Flow Designer would, between the TQL's `CREATE`s and its first `DEPLOY`/`START APPLICATION`, so a value only the UI sends reaches the adapter. `replay`: re-save over the UI's websocket call, one `[slt] ui-form` line per value it changes. `browser`: re-save in the Flow Designer with headless Chromium; the case fails if the UI or the server refuses Save or the UI sends a different form from `replay`. Needs the `ui` extra (`pip install -e '.[ui]'`; `browser` also `playwright install chromium`). `drop_recreate_app` and `alter_recompile` actions deploy as written. |
 | `SLT_SKIP_VERIFY` | shell | unset | `1`: run each test until it is RUNNING with its data flowed, then skip every assertion and the `recover:` phase and report it skipped. For debugging by hand, with `SLT_KEEP_RESOURCES=1`. |
 | `SLT_EMULATORS` | shell | unset | `1`: opt in to every service that declares `opt_in_env`. |
 | `SLT_PRE_UP` | shell, `.env`, machine | unset | `0`: turn off every service's `pre_up` hook. |
 | `SLT_OP_RETRY_FAILED` | shell | unset | `1`: retry loading an Open Processor jar that already failed twice at the same bytes in this run. |
 | `SLT_RECOVER_RESTORE_TIMEOUT` | shell | `600` | Seconds a `recover:` phase allows for its restore. |
+| `SLT_RESOURCE_SAMPLING` | shell | unset (off) | `1`: sample container CPU and memory (`docker stats`, every container) and the Striim JVMs' heap, GC and CPU (their JMX exporters, every 5 s) for the whole run, and add each case's figures per window to its record in the `.slt.json` sidecar as `resources` ([ENGINE.md](internals/ENGINE.md#resource-sampling)). Refused in a parallel run and with `SLT_SERVICES_HOST` set. A sampling error is recorded, never fails a case. |
 | `SLT_STACK_PREFIX` | shell, `.env` | unset | Run a second, independent stack on the same machine: its containers and cleanup carry this prefix. Lowercase letters, digits and dashes, starting with a letter or digit. |
 | `SLT_JDK<release>_HOME` | shell | on macOS, the JDK `java_home` finds | The JDK that builds Open Processor and UDF jars for that Java release, for example `SLT_JDK17_HOME`. Off macOS the JDK comes only from here. |
 | `SLT_PREBUILT_JAR_<MODULE>` | shell | unset: build the module | A jar to test in place of building that module, for example `SLT_PREBUILT_JAR_REFERENCEOP` for `ReferenceOp`; a folder is searched for the module's jar. Wins over the next two ([TESTING-YOUR-JAVA.md](TESTING-YOUR-JAVA.md)). |
@@ -193,6 +196,7 @@ To use your own database instead of the container the framework starts, set its 
 | Setting | Where | Docker default | What it does |
 |---|---|---|---|
 | `SLT_MINIO_HOST_PORT` | shell, `.env` | `19000` | Host port the container publishes; change it when the port is in use. |
+| `SLT_MINIO_CPUS` | shell, `.env`, machine | `0.5` | CPUs the container may use. |
 | `SLT_MINIO_MEM_LIMIT` | shell, `.env`, machine | `512m` | Memory limit of the container. |
 
 ### SQL Server (`mssql`)
@@ -384,6 +388,8 @@ The integration engine's own settings ([INTEGRATION-TESTS.md](INTEGRATION-TESTS.
 | `INT_EMPTY_SELECTION_OK` | shell | unset | `1`: a run whose `-m` deselects every item exits 0, not 5 (for a runner's marker-split passes). |
 | `INT_VARIANT_ITEMS` | shell | unset: `1` | `1`: each variant group of a case is its own item (`case[variant]`), marked and provisioned for its services only. `0`: the whole case is one item. |
 | `INT_VARIANT_WORKERS` | shell | unset: `1`, serial | With `INT_VARIANT_ITEMS=0`: how many of a case's variants drive at once. Variants on one service share a worker; Spanner variants run alone, after the others. |
+| `INT_SPANNER_WORKER_GRPC_BASE_PORT` | shell | `19310` | A parallel run's per-worker Spanner emulators (`spanner_emulator: per_worker`): worker `gw<N>` publishes gRPC on this port plus N. Give a second run on the machine its own. |
+| `INT_SPANNER_WORKER_REST_BASE_PORT` | shell | `19410` | The same, for the emulators' REST port. |
 | `INT_EXTRA_CLASSPATH` | shell | unset | Jars added to the harness classpath, such as a JDBC driver kept elsewhere. |
 | `INT_PG_ALLOW_DESTRUCTIVE_RESET` | shell | unset | `1`: allow the Postgres reset, a cascading drop of the test schemas, on a database other than the sandbox `intdb`. |
 | `INT_ALLOW_CONCURRENT_SESSIONS` | shell | unset | `1`: allow a second integration session on the same stack at the same time. |
@@ -438,6 +444,7 @@ The integration engine's own settings ([INTEGRATION-TESTS.md](INTEGRATION-TESTS.
 | Setting | Where | Docker default | What it does |
 |---|---|---|---|
 | `INT_MINIO_HOST_PORT` | shell, `.env` | `19100` | Host port the container publishes; change it when the port is in use. |
+| `INT_MINIO_CPUS` | shell, `.env`, machine | `0.5` | CPUs the container may use. |
 | `INT_MINIO_MEM_LIMIT` | shell, `.env`, machine | `512m` | Memory limit of the container. |
 
 ### MySQL, integration (`mysql`)

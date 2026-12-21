@@ -14,6 +14,7 @@ a missing file is a runtime concern for the slice that actually opens it.
 """
 from __future__ import annotations
 
+import dataclasses
 import itertools
 import re
 from dataclasses import dataclass, field
@@ -55,6 +56,7 @@ DEFAULT_TIMEOUT = 120
 _TEST_MANIFEST_KEYS = frozenset({
     "name", "op", "udf", "properties", "password_properties", "purpose", "requires", "ddl",
     "seed", "timeout", "disabled", "types", "source", "target", "variants", "matrix", "setup",
+    "app", "spanner_emulator",
 })
 
 #: `seed:` runs before the reader is driven (the default) or after its source has started.
@@ -163,7 +165,12 @@ class DataAssertion:
     `unordered: true` multiset compare: it needs no key, but it cannot say WHICH event differs
     (only that the bags differ), and it lets a case stay green while the operator's output
     order becomes genuinely arbitrary. Naming the key is the honest form -- the case states what
-    makes its output a set, and the diff stays positional and readable."""
+    makes its output a set, and the diff stays positional and readable.
+
+    `relabel_fields` replaces each distinct value of a named path with its first-seen ordinal
+    (`#1`, `#2`, ...) on both sides before comparing, after any `sort_by`. The golden then asserts
+    which events share a value the operator generates afresh each run (a transaction id), and
+    which do not."""
     input: str | None
     match: str
     input_path: Path | None
@@ -171,6 +178,7 @@ class DataAssertion:
     ignore_fields: tuple = ()
     project: tuple = ()
     sort_by: tuple = ()
+    relabel_fields: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -216,6 +224,14 @@ class AssertSpec:
     # What the writer handed to the exception store: a list of lists of input ordinals,
     # one inner list per notification, in order. `[]` asserts NOTHING reached the store.
     exception_store: list | None = None
+    # What the writer told the application manager (`notifyAppMgr`): a list of
+    # {"exception": ..., "message": ...} entries, one per report, in order. `[]` asserts NONE.
+    # Present means the harness models the application manager for this case.
+    app_manager: list | None = None
+    # How many times the writer cleared the stop flag a `target.failed_stop_after:` left set
+    # (its restart in place, R17 path B).
+    restarts_in_place: int | None = None
+    sent: int | None = None                           # `app:` case: events the App sent
     jmx: JmxSpec | None = None                        # MBean attributes after the drive
     junit: JunitSpec | None = None                    # the module's JUnit tests, run against the services
 
@@ -310,6 +326,55 @@ class TargetSpec:
     distribution_id: str | None = None
     timezone: str | None = None
     system_properties: tuple[tuple[str, str], ...] = ()   # (name, value), sorted by name
+    background_failure: tuple["BackgroundFailureStep", ...] = ()   # injected, by ordinal
+    #: Ordinals after which a STOP fails elsewhere and the application is RESUMEd with the writer
+    #: left running (R17 path B); ascending. None never does.
+    failed_stop_after: tuple[int, ...] | None = None
+    #: Model the application manager (accept and record `notifyAppMgr`). Set by `load_manifest`
+    #: from `assert.app_manager:`, not written by the author.
+    app_manager: bool = False
+
+
+@dataclass(frozen=True)
+class AppSpec:
+    """Normalized `app:` block: drive an Open Processor's App (the class the jar's manifest names)
+    as the platform's `OpenProcessor` does -- `setOpenProcessor`, `init`, `start`, the input as one
+    batch through `run()`, then `close()` -- rather than its core.
+
+    `await_log` holds the started App until its standard output or error carries that text (up to
+    `await_seconds`), for what the App does on its own clock: the `EnableMetrics` MON line is first
+    logged on its schedule's first tick, 15 s after the start.
+    """
+    input: str | None = None
+    input_path: Path | None = None
+    await_log: str | None = None
+    await_seconds: int = 30
+
+
+_APP_KEYS = {"input", "await_log", "await_seconds"}
+
+
+#: `target.background_failure[].via` values: the sink's `newThread`, or its `guard` on an executor.
+BACKGROUND_FAILURE_ROUTES = ("thread", "executor")
+
+
+@dataclass(frozen=True)
+class BackgroundFailureStep:
+    """One `target.background_failure:` entry -- fail a background thread of the writer after
+    event `after`, through the writer's own background-failure sink.
+
+    The harness asks the writer for its sink (`backgroundFailureSink()`, as field's
+    `AbstractWriterApp` declares it) and makes a thread with the sink's `newThread` (`via: thread`)
+    or wraps a task with its `guard` and runs it on an executor (`via: executor`). Either ends on
+    an `InjectedBackgroundFailure` (an `Error`) carrying `message`. What the writer then tells the
+    application manager is asserted with `assert.app_manager:`, which this key requires.
+
+    `after` counts events the way `restart_after:` does. Each entry fires once, the first time the
+    driver passes its ordinal; a restart that replays past it does not fire it again.
+    """
+    after: int
+    via: str = "thread"
+    message: str | None = None
 
 
 @dataclass(frozen=True)
@@ -410,9 +475,11 @@ class TestManifest:
     udf: object = None                          # UdfSpec | None
     source: object = None                       # SourceSpec | None; set => drive `op` as a reader
     target: object = None                       # TargetSpec | None; set => drive `op` as a target
+    app: object = None                          # AppSpec | None; set => drive `op`'s App
     matrix: dict = field(default_factory=dict)  # property name -> the values to cross-product
     variants: list = field(default_factory=list) # list[Variant]; the CONNECTION axis
     bigtable_setup: list = field(default_factory=list)  # list[BigtableSetup]; `setup: bigtable:`
+    spanner_emulator: str = "shared"            # "per_worker" => its xdist worker's own emulator (inttest.spanner_worker)
 
     def runs(self) -> list:
         """Every (variant, permutation) this case executes -- the two axes composed.
@@ -475,6 +542,33 @@ def _normalize_op(raw, path) -> OpRef | None:
     if unknown:
         raise ManifestError(f"{path}: 'op' has unknown key(s) {unknown} (allowed: ['jar'])")
     return OpRef(jar=_normalize_module_ref(raw.get("jar"), "op", path))
+
+
+# A Spanner reader or writer on Google's client. The engine cannot tell whether such an operator dials
+# the emulator its properties name or the JVM-wide SPANNER_EMULATOR_HOST; a JDBC URL names its own.
+_GOOGLE_CLIENT_MODULE = re.compile(r"\bSpanner\w*?(?:Writer|Reader)\w*", re.IGNORECASE)
+
+
+def _spanner_emulator(value, requires, op, udf, path) -> str:
+    """`spanner_emulator:` -- `shared` (the default) or `per_worker` (inttest.spanner_worker).
+    `per_worker` needs `requires: [spanner]` and an operator that reaches Spanner only through
+    the JDBC URL tokens: a module named as a Spanner reader or writer is refused."""
+    from livetest.spanner_worker import MODES
+    if value not in MODES:
+        raise ManifestError(f"{path}: 'spanner_emulator' must be one of {list(MODES)}, got {value!r}")
+    if value == "shared":
+        return value
+    if "spanner" not in requires:
+        raise ManifestError(f"{path}: 'spanner_emulator: per_worker' needs 'spanner' in 'requires'")
+    for ref in (getattr(op, "jar", None), getattr(udf, "jar", None)):
+        found = _GOOGLE_CLIENT_MODULE.search(ref or "")
+        if found:
+            raise ManifestError(
+                f"{path}: 'spanner_emulator: per_worker' cannot serve {found.group(0)}: an operator on "
+                f"Google's Spanner client may reach the JVM-wide SPANNER_EMULATOR_HOST rather than a "
+                f"worker's emulator; only JDBC URLs (${{SPANNER_GSQL_URL}}, ${{SPANNER_PG_URL}}) are "
+                f"known to reach it")
+    return value
 
 
 def _require_exactly_one_of_op_udf(op, udf, path) -> None:
@@ -596,12 +690,12 @@ def _normalize_file_specs(raw, field_name: str, test_dir: Path, path) -> list:
         f"{path}: '{field_name}' must be a string or a list of {{file, db}}, got {raw!r}")
 
 
-_DATA_ASSERTION_KEYS = {"input", "match", "ignore_fields", "project", "sort_by"}
+_DATA_ASSERTION_KEYS = {"input", "match", "ignore_fields", "project", "sort_by", "relabel_fields"}
 
 _SOURCE_KEYS = {"max_ticks", "expect_events", "seed_when"}
 
 _TARGET_KEYS = {"input", "restart_after", "positions", "distribution_id", "timezone",
-                "mid_run", "system_properties"}
+                "mid_run", "system_properties", "background_failure", "failed_stop_after"}
 
 _SYSTEM_PROPERTY_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]*")
 
@@ -635,7 +729,8 @@ def _normalize_field_paths(item: dict, key: str, idx: int, path) -> tuple:
 
 
 _ASSERT_TIERS = {"smoke", "data", "gcs_objects", "target", "expect_error", "expect_log", "monitor",
-                 "jmx", "acked", "restarts", "replayed", "exception_store", "junit"}
+                 "jmx", "acked", "restarts", "replayed", "exception_store", "app_manager",
+                 "restarts_in_place", "sent", "junit"}
 
 
 _TOO_BROAD = {"error", "exception", "failed", "failure"}
@@ -662,7 +757,7 @@ _TOKEN_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 
 def _normalize_assert(raw, test_dir: Path, path, *, is_source: bool = False,
-                      is_target: bool = False) -> AssertSpec:
+                      is_target: bool = False, is_app: bool = False) -> AssertSpec:
     if not isinstance(raw, dict) or not raw:
         raise ManifestError(f"{path}: 'assert' is required and must be a non-empty mapping")
     # A misspelled tier would otherwise check nothing and still pass.
@@ -741,6 +836,23 @@ def _normalize_assert(raw, test_dir: Path, path, *, is_source: bool = False,
                         f"{path}: 'assert.data[{i}]' sorts by {missing}, which 'project' "
                         f"excludes from the comparison -- project onto the sort key too, or "
                         f"sort by a projected field")
+            relabel_fields = _normalize_field_paths(item, "relabel_fields", i, path)
+            overlap = sorted(set(relabel_fields) & set(ignore_fields))
+            if overlap:
+                raise ManifestError(
+                    f"{path}: 'assert.data[{i}]' relabels {overlap} but also declares them in "
+                    f"'ignore_fields' -- a relabelled field is compared, an ignored one is not")
+            overlap = sorted(set(relabel_fields) & set(sort_by))
+            if overlap:
+                raise ManifestError(
+                    f"{path}: 'assert.data[{i}]' relabels {overlap} and sorts by them in "
+                    f"'sort_by' -- a value too volatile for the golden cannot order the events")
+            if relabel_fields and project:
+                missing = sorted(set(relabel_fields) - set(project))
+                if missing:
+                    raise ManifestError(
+                        f"{path}: 'assert.data[{i}]' relabels {missing}, which 'project' excludes "
+                        f"from the comparison -- project onto them too")
             if ignore_fields and project:
                 raise ManifestError(
                     f"{path}: 'assert.data[{i}]' declares both 'ignore_fields' and 'project' "
@@ -752,6 +864,7 @@ def _normalize_assert(raw, test_dir: Path, path, *, is_source: bool = False,
                 input_path=None if inp is None else (test_dir / inp).resolve(),
                 match_path=(test_dir / match).resolve(),
                 ignore_fields=ignore_fields, project=project, sort_by=sort_by,
+                relabel_fields=relabel_fields,
             ))
 
     objects_raw = raw.get("gcs_objects")
@@ -952,12 +1065,22 @@ def _normalize_assert(raw, test_dir: Path, path, *, is_source: bool = False,
     restarts = _normalize_target_count(raw, "restarts", is_target, path)
     replayed = _normalize_target_count(raw, "replayed", is_target, path)
     exception_store = _normalize_exception_store(raw, is_target, path)
+    app_manager = _normalize_app_manager(raw, is_target, path)
+    restarts_in_place = _normalize_target_count(raw, "restarts_in_place", is_target, path)
+    sent = raw.get("sent")
+    if sent is not None:
+        if not is_app:
+            raise ManifestError(
+                f"{path}: 'assert.sent' needs an 'app:' block -- it reads what the App sent")
+        if isinstance(sent, bool) or not isinstance(sent, int) or sent < 0:
+            raise ManifestError(
+                f"{path}: 'assert.sent' must be a non-negative integer event count, got {sent!r}")
 
     junit = _normalize_junit(raw.get("junit"), path)
 
     if (not data and not smoke and not target and acked is None
             and restarts is None and replayed is None and expect_error is None and not monitor
-            and junit is None):
+            and junit is None and restarts_in_place is None and sent is None):
         # ⚠ `expect_log` is DELIBERATELY not enough on its own, and this branch is where that is
         # decided. A log-only case proves the operator SAID something without proving it DID
         # anything -- and a warning is emitted on a run that otherwise succeeds, so "warned" only
@@ -978,7 +1101,9 @@ def _normalize_assert(raw, test_dir: Path, path, *, is_source: bool = False,
 
     if expect_error is not None and (data or acked is not None or monitor
                                      or restarts is not None or replayed is not None
-                                     or exception_store is not None or jmx is not None):
+                                     or exception_store is not None or jmx is not None
+                                     or app_manager is not None or restarts_in_place is not None
+                                     or sent is not None):
         # A failed drive produces NO RUN REPORT -- driveTarget throws before writing one -- so
         # `acked`, `monitor`, `restarts` and `replayed` have nothing to read, and `data` is an
         # OpenProcessor's emitted events, which likewise do not exist.
@@ -989,7 +1114,8 @@ def _normalize_assert(raw, test_dir: Path, path, *, is_source: bool = False,
         # Forbidding it made the most important assertion about a failure unwritable.
         raise ManifestError(
             f"{path}: 'assert.expect_error' cannot be combined with "
-            f"'data'/'acked'/'monitor'/'restarts'/'replayed'/'exception_store'/'jmx' -- a failed drive writes no run "
+            f"'data'/'acked'/'monitor'/'restarts'/'replayed'/'exception_store'/'app_manager'/"
+            f"'restarts_in_place'/'sent'/'jmx' -- a failed drive writes no run "
             f"report, so there is nothing for those to read. 'assert.target:' IS allowed, and is "
             f"how a rollback is proved: query the table and the checkpoint row after the failure.")
 
@@ -999,7 +1125,7 @@ def _normalize_assert(raw, test_dir: Path, path, *, is_source: bool = False,
             f"{path}: 'assert.expect_log' is never evaluated beside 'assert.expect_error' -- the "
             f"failure path does not check what the operator logged. Put the expected text in "
             f"'expect_error', or move 'expect_log' to a case whose run succeeds.")
-    if expect_log and not data and not is_target:
+    if expect_log and not data and not is_target and not is_app:
         # The log is read only from a drive: the `data:` drive or the `target:` drive. A
         # smoke-only op case never drives the operator, so the key would be declared and inert.
         raise ManifestError(
@@ -1010,6 +1136,7 @@ def _normalize_assert(raw, test_dir: Path, path, *, is_source: bool = False,
     return AssertSpec(data=data, smoke=smoke, gcs_objects=gcs_objects, target=target, acked=acked,
                       restarts=restarts, replayed=replayed, expect_error=expect_error,
                       expect_log=expect_log, monitor=monitor, exception_store=exception_store,
+                      app_manager=app_manager, restarts_in_place=restarts_in_place, sent=sent,
                       jmx=jmx, junit=junit)
 
 
@@ -1133,6 +1260,54 @@ def _normalize_exception_store(raw, is_target: bool, path) -> list | None:
             f"{path}: 'assert.exception_store' must be a list of lists of 1-based input ordinals "
             f"-- one inner list per notification, e.g. [[2, 3], [5]] -- got {value!r}")
     return [list(n) for n in value]
+
+
+_APP_MANAGER_KEYS = {"exception", "message"}
+
+
+def _normalize_app_manager(raw, is_target: bool, path) -> list | None:
+    """`assert.app_manager:` -- what the writer told the application manager, one entry per report.
+
+    Each entry names the reported exception's class (`exception`: the simple or the full name)
+    and/or a substring of its message (`message`). The list must match the reports exactly, in
+    order; `[]` asserts the writer reported nothing. Declaring the key is what makes the harness
+    model the application manager: without it, the stand-in refuses every report.
+    """
+    value = raw.get("app_manager")
+    if value is None:
+        return None
+    if not is_target:
+        raise ManifestError(
+            f"{path}: 'assert.app_manager' needs a 'target:' block -- the harness models the "
+            f"application manager for a writer only")
+    if not isinstance(value, list):
+        raise ManifestError(
+            f"{path}: 'assert.app_manager' must be a list of {{exception, message}} entries, one "
+            f"per report ([] asserts none), got {value!r}")
+    out = []
+    for i, entry in enumerate(value):
+        if not isinstance(entry, dict) or not entry:
+            raise ManifestError(
+                f"{path}: 'assert.app_manager[{i}]' must be a mapping with 'exception' and/or "
+                f"'message', got {entry!r}")
+        unknown = sorted(set(entry) - _APP_MANAGER_KEYS)
+        if unknown:
+            raise ManifestError(
+                f"{path}: unknown key(s) {unknown} in 'assert.app_manager[{i}]'; allowed: "
+                f"{sorted(_APP_MANAGER_KEYS)}")
+        for key in sorted(entry):
+            text = entry[key]
+            if not isinstance(text, str) or not text.strip():
+                raise ManifestError(
+                    f"{path}: 'assert.app_manager[{i}].{key}' must be a non-blank string, got "
+                    f"{text!r}")
+        message = entry.get("message")
+        if message is not None and message.strip().lower() in _TOO_BROAD:
+            raise ManifestError(
+                f"{path}: 'assert.app_manager[{i}].message' is too broad: {message!r} matches "
+                f"almost any report. Quote enough of the message to name the failure.")
+        out.append({k: entry[k] for k in sorted(entry)})
+    return out
 
 
 def _normalize_target_count(raw, key: str, is_target: bool, path) -> int | None:
@@ -1857,8 +2032,13 @@ def _normalize_target(raw, test_dir: Path, path) -> TargetSpec | None:
                 f"would turn this into a second UTC case that passes and proves nothing.")
 
     system_properties = _normalize_system_properties(raw.get("system_properties"), path)
+    background_failure = _normalize_background_failure(raw.get("background_failure"), path)
+    failed_stop_after = _normalize_failed_stop_after(raw.get("failed_stop_after"), positions,
+                                                     restart_after, path)
 
     return TargetSpec(
+        failed_stop_after=failed_stop_after,
+        background_failure=background_failure,
         timezone=timezone,
         system_properties=system_properties,
         input=input_file,
@@ -1900,6 +2080,124 @@ def _normalize_system_properties(raw, path) -> tuple:
                 f"boolean, got {value!r}")
         out.append((name, value))
     return tuple(sorted(out))
+
+
+def _normalize_failed_stop_after(raw, positions: bool, restart_after, path) -> tuple | None:
+    """`target.failed_stop_after:` -> ascending ordinals, or None. An int is a one-point list.
+    Whether each is within the input is checked by the driver, which reads it."""
+    if raw is None:
+        return None
+    points = raw if isinstance(raw, list) else [raw]
+    if not points:
+        raise ManifestError(
+            f"{path}: 'target.failed_stop_after' is an empty list. Omit the key, or name the "
+            f"event ordinal(s) after which a STOP fails and the application is RESUMEd.")
+    for point in points:
+        if isinstance(point, bool) or not isinstance(point, int) or point < 1:
+            raise ManifestError(
+                f"{path}: 'target.failed_stop_after' must be an event ordinal of at least 1, or a "
+                f"list of them, got {point!r}. It counts events the way 'restart_after' does.")
+    if len(set(points)) != len(points) or points != sorted(points):
+        raise ManifestError(
+            f"{path}: 'target.failed_stop_after' must be ascending without repeats, got {points}. "
+            f"The driver feeds events in order and fires each point once.")
+    if not positions:
+        raise ManifestError(
+            f"{path}: 'target.failed_stop_after' needs 'positions: true'. A writer tells a "
+            f"replay from new data by its position; with none the case proves nothing.")
+    both = sorted(set(points) & set(restart_after or ()))
+    if both:
+        raise ManifestError(
+            f"{path}: 'target.failed_stop_after' and 'target.restart_after' both name {both}: a "
+            f"failed STOP leaves the writer running and a restart closes it, so the two cannot "
+            f"happen at one point.")
+    return tuple(points)
+
+
+def _normalize_app(raw, test_dir: Path, path) -> AppSpec | None:
+    """The optional `app:` block (see AppSpec). An empty mapping (`app: {}`) is allowed: start,
+    close, nothing fed."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ManifestError(
+            f"{path}: 'app' must be a mapping (keys: {sorted(_APP_KEYS)}; {{}} for none), got "
+            f"{raw!r}")
+    unknown = sorted(set(raw) - _APP_KEYS)
+    if unknown:
+        raise ManifestError(
+            f"{path}: 'app' has unknown key(s) {unknown} (allowed: {sorted(_APP_KEYS)})")
+    input_file = raw.get("input")
+    if input_file is not None and (not isinstance(input_file, str) or not input_file):
+        raise ManifestError(
+            f"{path}: 'app.input' must be a non-empty WAEvent-JSON file path, got {input_file!r}")
+    await_log = raw.get("await_log")
+    if await_log is not None and (not isinstance(await_log, str) or not await_log.strip()):
+        raise ManifestError(
+            f"{path}: 'app.await_log' must be non-blank text the App prints, got {await_log!r}")
+    await_seconds = raw.get("await_seconds", 30)
+    if isinstance(await_seconds, bool) or not isinstance(await_seconds, int) or await_seconds < 1:
+        raise ManifestError(
+            f"{path}: 'app.await_seconds' must be an integer of at least 1, got {await_seconds!r}")
+    if "await_seconds" in raw and await_log is None:
+        raise ManifestError(
+            f"{path}: 'app.await_seconds' has no meaning without 'app.await_log'")
+    return AppSpec(input=input_file,
+                   input_path=(test_dir / input_file).resolve() if input_file else None,
+                   await_log=await_log, await_seconds=await_seconds)
+
+
+def app_to_wire(spec: AppSpec | None) -> dict | None:
+    """An `app:` block as the request JSON's `app` (Java `AppSpec`); the input travels as the
+    request's input file."""
+    if spec is None:
+        return None
+    return {"awaitLog": spec.await_log,
+            "awaitSeconds": spec.await_seconds if spec.await_log is not None else None}
+
+
+def _normalize_background_failure(raw, path) -> tuple:
+    """`target.background_failure:` -> a tuple of BackgroundFailureStep, non-descending by
+    `after`. Whether `after` is within the input is checked by the driver, which reads it."""
+    if raw is None:
+        return ()
+    if not isinstance(raw, list) or not raw:
+        raise ManifestError(
+            f"{path}: 'target.background_failure' must be a non-empty list of "
+            f"{{after, via, message}} entries, got {raw!r}")
+    steps: list[BackgroundFailureStep] = []
+    for entry in raw:
+        if not isinstance(entry, dict):
+            raise ManifestError(
+                f"{path}: each 'target.background_failure' entry must be a mapping with 'after', "
+                f"got {entry!r}")
+        unknown = set(entry) - {"after", "via", "message"}
+        if unknown:
+            raise ManifestError(
+                f"{path}: unknown key(s) {sorted(unknown)} in a 'target.background_failure' "
+                f"entry; allowed: after, via, message")
+        after = entry.get("after")
+        if isinstance(after, bool) or not isinstance(after, int) or after < 1:
+            raise ManifestError(
+                f"{path}: 'target.background_failure[].after' must be an event ordinal of at "
+                f"least 1, got {after!r}. It counts events the way 'restart_after' does.")
+        via = entry.get("via", "thread")
+        if via not in BACKGROUND_FAILURE_ROUTES:
+            raise ManifestError(
+                f"{path}: 'target.background_failure[].via' must be one of "
+                f"{list(BACKGROUND_FAILURE_ROUTES)}, got {via!r}")
+        message = entry.get("message")
+        if message is not None and (not isinstance(message, str) or not message.strip()):
+            raise ManifestError(
+                f"{path}: 'target.background_failure[].message' must be a non-blank string, got "
+                f"{message!r}")
+        steps.append(BackgroundFailureStep(after=after, via=via, message=message))
+    ordinals = [step.after for step in steps]
+    if ordinals != sorted(ordinals):
+        raise ManifestError(
+            f"{path}: 'target.background_failure' must be non-descending by 'after', got "
+            f"{ordinals}. The driver feeds events in order and injects as it passes each point.")
+    return tuple(steps)
 
 
 def _normalize_mid_run(raw, test_dir: Path, path: Path) -> tuple:
@@ -1974,6 +2272,11 @@ def target_to_wire(spec: TargetSpec | None) -> dict | None:
         "midRunAfter": [step.after for step in spec.mid_run] or None,
         "positions": spec.positions,
         "distributionId": spec.distribution_id,
+        "backgroundFailures": [
+            {"after": step.after, "via": step.via, "message": step.message}
+            for step in spec.background_failure] or None,
+        "appManager": spec.app_manager,
+        "failedStopAfter": list(spec.failed_stop_after) if spec.failed_stop_after else None,
     }
 
 
@@ -2076,8 +2379,40 @@ def load_manifest(path) -> TestManifest:
     matrix = _normalize_matrix(raw.get("matrix"), properties, path)
     variants = _normalize_variants(raw.get("variants"), test_dir, path)
     requires = _normalize_requires(raw.get("requires"), path)
+    spanner_emulator = _spanner_emulator(raw.get("spanner_emulator", "shared"), requires, op, udf, path)
+    app = _normalize_app(raw.get("app"), test_dir, path)
+    if app is not None and (source is not None or target is not None or udf is not None):
+        raise ManifestError(
+            f"{path}: 'app' cannot be combined with 'source', 'target' or 'udf' -- it drives an "
+            f"Open Processor's App, which none of those is")
     assert_ = _normalize_assert(raw.get("assert"), test_dir, path, is_source=source is not None,
-                                is_target=target is not None)
+                                is_target=target is not None, is_app=app is not None)
+    if assert_.restarts_in_place is not None and not target.failed_stop_after:
+        raise ManifestError(
+            f"{path}: 'assert.restarts_in_place' needs 'target.failed_stop_after' -- without a "
+            f"failed STOP nothing sets the flag a restart in place clears, and the count is 0 "
+            f"by construction")
+    if app is not None and app.await_log is not None:
+        timeout = _normalize_timeout(raw.get("timeout"), path)
+        if app.await_seconds >= timeout:
+            raise ManifestError(
+                f"{path}: 'app.await_seconds' ({app.await_seconds}) must be below the case's "
+                f"'timeout' ({timeout}) -- the drive would be killed before the wait could fail "
+                f"with its own message")
+    if app is not None and (assert_.data or assert_.jmx is not None):
+        raise ManifestError(
+            f"{path}: 'assert.data'/'assert.jmx' drive the operator's core; an 'app:' case drives "
+            f"its App. Assert what the App sent with 'assert.sent' and what it logged with "
+            f"'assert.expect_log'.")
+    # `background_failure` fails a thread; only `app_manager` says whether the writer reported it.
+    # Declaring the assertion is what makes the harness model the application manager.
+    if target is not None and target.background_failure and assert_.app_manager is None:
+        raise ManifestError(
+            f"{path}: 'target.background_failure' needs 'assert.app_manager:' -- it is what "
+            f"reads the report the injected failure should produce. Without it the stand-in "
+            f"refuses the report and the case would not show whether one was made.")
+    if target is not None and assert_.app_manager is not None:
+        target = dataclasses.replace(target, app_manager=True)
     if assert_.jmx is not None and udf is not None:
         raise ManifestError(
             f"{path}: 'assert.jmx' is supported for 'op:' cases only -- a UDF has no MBean")
@@ -2232,12 +2567,22 @@ def load_manifest(path) -> TestManifest:
             f"is committed while the FIRST permutation's reader runs; later permutations would "
             f"re-seed before their reader starts, which a change stream never sees. Give each "
             f"permutation its own case.")
-    if source is not None and not assert_.data:
+    # The post_start seed hook runs only for `assert.data` drives; `_expect_error` has none, so a
+    # post_start seed beside `expect_error` would never be committed.
+    if (source is not None and source.seed_when == "post_start"
+            and assert_.expect_error is not None):
         raise ManifestError(
-            f"{path}: 'source' needs 'assert.data' -- a smoke-only case never drives the "
-            f"operator, so the reader would be ticked zero times and the block would sit "
-            f"unused. Add an 'assert.data' entry (for a reader: a 'match' and no 'input'), "
-            f"or remove 'source'")
+            f"{path}: 'source.seed_when: post_start' cannot be combined with 'assert.expect_error'. "
+            f"The post-start seed is committed only while an 'assert.data' drive runs; an "
+            f"expect_error drive has no such hook. Use the default 'pre_start' seed.")
+    # `assert.expect_error` also drives the operator (plugin._expect_error passes `source`), so a
+    # reader case may assert the refusal or halt its source produces instead of its rows.
+    if source is not None and not assert_.data and assert_.expect_error is None:
+        raise ManifestError(
+            f"{path}: 'source' needs 'assert.data' or 'assert.expect_error' -- a smoke-only case "
+            f"never drives the operator, so the reader would be ticked zero times and the block "
+            f"would sit unused. Add an 'assert.data' entry (for a reader: a 'match' and no "
+            f"'input'), an 'assert.expect_error' for a refusal or halt, or remove 'source'")
     # A `gcs_objects` check reads ${GCS_BUCKET}, which only a `requires: [gcs]` test
     # provisions (plugin.py step 4b's `_ensure_gcs_bucket`) -- reject rather than let
     # the key sit silently dead, same policy as the password_properties cross-check
@@ -2280,6 +2625,8 @@ def load_manifest(path) -> TestManifest:
         udf=udf,
         source=source,
         target=target,
+        app=app,
         matrix=matrix,
         variants=variants,
+        spanner_emulator=spanner_emulator,
     )

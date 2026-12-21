@@ -104,34 +104,17 @@ def _random_id() -> str:
     return secrets.token_hex(5)[:9]
 
 
-def isolation_tokens(*, parallel: bool) -> dict[str, str]:
-    """${TID} / ${TID_ORACLE} per SPEC §6 / §13: empty in a serial run, a short
-    RANDOM id with a trailing "_" separator in a parallel run -- fresh every call,
-    NOT derived from the test's own name/nodeid (the original design, since
-    replaced: isolation only needs two DIFFERENT concurrent tests/runs to get
-    DIFFERENT values, which random already guarantees without a name's length
-    coming along for the ride). A name-derived id has no natural length bound --
-    a nested regression/ nodeid slugifies to 100+ characters -- which blows past
-    Spanner's 128-byte (GoogleSQL) / 63-byte (PostgreSQL-dialect) identifier
-    limits the instant it prefixes a real table name; ${TID_ORACLE} avoided this
-    historically only because it hashed the name down first, but ${TID} itself
-    never did, and nothing about EITHER token actually needs to be reproducible
-    across separate runs (a failed run's leftover resources are already kept
-    for manual debugging, never auto-matched by a later run's prefix-drop
-    teardown).
+def isolation_tokens() -> dict[str, str]:
+    """${TID} / ${TID_ORACLE}: a short RANDOM id with a trailing "_" separator, fresh every call,
+    serial and parallel runs alike (as the live tier's C7.5: a serial run is isolated too).
+    Isolation only needs two tests or runs to get different values, which random guarantees; a
+    name-derived id would have no length bound, and a nested nodeid slug blows past Spanner's
+    identifier limits once it prefixes a table name. Nothing needs the id to repeat across runs:
+    a failed run's leftovers are kept for debugging, never matched by a later run's teardown.
 
-    Deliberately takes no arguments but `parallel` -- this module must stay
-    usable outside pytest (plain scripts, unit tests); the pytest-side
-    `_parallel(os.environ)` -> `parallel` flag plumbing belongs to plugin.py.
-    ${TID} and ${TID_ORACLE} are the SAME random id, just cased differently --
-    lowercase "t"-led for ${TID} (Postgres/Spanner's lowercase-friendly
-    identifier conventions), uppercase "T"-led for ${TID_ORACLE} (matching
-    Oracle's own unquoted-identifier uppercase fold) -- one `secrets` call, not
-    two independent ones, since there's no reason for a single test's two
-    isolation tokens to carry unrelated random bodies.
+    ${TID} and ${TID_ORACLE} are the SAME id, cased for each dialect: lowercase "t"-led for
+    Postgres/Spanner, uppercase "T"-led for Oracle's unquoted-identifier fold.
     """
-    if not parallel:
-        return {"TID": "", "TID_ORACLE": ""}
     rid = _random_id()
     return {"TID": "t" + rid + "_", "TID_ORACLE": "T" + rid.upper() + "_"}
 
@@ -245,12 +228,16 @@ def _checked_profile(name: str, services_dir: Path) -> None:
         raise ServiceConfigError(f"service {name!r}: {e}") from e
 
 
-def _service_tokens(name: str, env: Mapping[str, str], services_dir: Path) -> dict[str, str]:
+def _service_tokens(name: str, env: Mapping[str, str], services_dir: Path,
+                    rebase=None) -> dict[str, str]:
     """The resolved `${TOKEN}` -> value map a single `requires:` entry publishes, per
-    its `service.yaml`'s `provides:` templates (SPEC §6)."""
+    its `service.yaml`'s `provides:` templates (SPEC §6). `rebase`, when given, maps the resolved
+    settings to the ones the tokens are built from (a per-worker Spanner emulator's ports)."""
     raw = _load_service_def(name, services_dir)
     _checked_profile(name, services_dir)
     base = _resolve_service_base(name, raw, env)
+    if rebase is not None:
+        base = rebase(base)
     provides = raw.get("provides") or {}
     try:
         tokens = {token: str(template).format(**base) for token, template in provides.items()}
@@ -281,26 +268,30 @@ def build_tokens(
     parallel: bool = False,
     env: Mapping[str, str] = os.environ,
     services_dir: Path | None = None,
+    rebase: Mapping | None = None,
 ) -> dict[str, str]:
     """Assemble the full per-test token table (SPEC §6):
 
     - `${TEST_DIR}`: absolute path of `test_dir`.
-    - `${TID}` / `${TID_ORACLE}`: `isolation_tokens(parallel=parallel)`.
+    - `${TID}` / `${TID_ORACLE}`: `isolation_tokens()`, never empty.
     - every `requires:` service's `provides:` tokens (merged in list order; a later
       service's token of the same name wins, matching dict.update semantics -- SPEC
       does not define a collision policy and none of postgres/oracle/spanner today
       publish overlapping names).
 
-    `parallel` is a plain value, not a pytest fixture -- see `isolation_tokens`.
+    `parallel` is accepted for existing callers and changes nothing: the TID is set either way.
     `env` defaults to `os.environ` (live, not a snapshot) so a var set after import is
     still honored; pass an explicit dict in tests for determinism.
+    `rebase` maps a service name to a function of its resolved settings (`_service_tokens`): the
+    engine moves `spanner` to a worker's own emulator this way (`inttest.spanner_worker`).
     """
     if isinstance(requires, str):
         requires = [requires]
     services_dir = Path(services_dir) if services_dir is not None else None
 
     tokens: dict[str, str] = {"TEST_DIR": str(Path(test_dir).resolve())}
-    tokens.update(isolation_tokens(parallel=parallel))
+    tokens.update(isolation_tokens())
     for name in requires:
-        tokens.update(_service_tokens(name, env, _services_root(name, services_dir)))
+        tokens.update(_service_tokens(name, env, _services_root(name, services_dir),
+                                      (rebase or {}).get(name)))
     return tokens

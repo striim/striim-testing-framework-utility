@@ -471,7 +471,11 @@ Google's Cloud Spanner emulator, with an instance and two databases: `gsql` (Goo
   already chooses the database. A two-part name is passed to SQL as written, not
   interpreted as a database override. Writer `Tables` uses its adapter-specific form above.
   Start with [07-spanner-exact](../samples/live/07-spanner-exact/README.md).
-- The emulator runs one read-write transaction at a time: run Spanner tests serially.
+- The emulator runs one read-write transaction at a time: run Spanner tests serially. A live
+  case that reaches Spanner only through `${SPANNER_GSQL_URL}`/`${SPANNER_PG_URL}` can set
+  `spanner_emulator: per_worker` to get an emulator per xdist worker in a parallel run
+  ([ENGINE.md](internals/ENGINE.md#parallel-runs-slt_parallel1)); so can an integration case on
+  those tokens ([INTEGRATION-ENGINE.md](internals/INTEGRATION-ENGINE.md#per-worker-spanner-emulators-spanner_emulator-per_worker)).
 
 ## Bigtable (`bigtable`)
 
@@ -665,8 +669,7 @@ What changes:
   `JOIN` in a view. One statement per entry, with no `;` and no comment (`#`, `--`, `/*`) inside
   it, and a `DROP` names one object. Anything else, `FOR ALL` change streams included, is
   refused. Each entry is checked before any of its statements run; an earlier entry's objects
-  are already there and are kept, because the case then failed. A serial run has an empty
-  `${TID}`, so it is refused.
+  are already there and are kept, because the case then failed.
 - What the module under test writes is not checked: its settings must use `${TID}` names too.
 - A failed case keeps its tables, as on the emulator; drop them by hand. A passing case whose
   teardown leaves any of its objects, cannot list one kind of them, or fails in any other way,

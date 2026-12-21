@@ -187,7 +187,7 @@ def test_real_ensure_is_not_retried(monkeypatch, key):
 def test_admins_for_refuses_real_mode_without_a_tid(tmp_path, real_env, monkeypatch):
     monkeypatch.setattr(spanneradmin, "ensure", lambda admin: pytest.fail("ensure must not run"))
     tok = {**_tokens(tmp_path, real_env), "TID": ""}
-    with pytest.raises(RealSpannerError, match="SLT_PARALLEL=1"):
+    with pytest.raises(RealSpannerError, match="needs a per-test"):
         spanneradmin.admins_for(tok)
 
 
@@ -302,7 +302,7 @@ def test_guard_refuses_statements_split_merged_into_one_entry(key, sql):
 def test_guard_refuses_everything_without_a_tid(key):
     db = MagicMock()
     admin = SpannerAdmin(_real_dsn(key, tid=""), database=db, client=object())
-    with pytest.raises(RealSpannerError, match="SLT_PARALLEL=1"):
+    with pytest.raises(RealSpannerError, match="needs a per-test"):
         admin.run_statements(["CREATE TABLE emp (id INT64) PRIMARY KEY (id)"])
     assert not db.method_calls
 

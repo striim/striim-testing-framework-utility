@@ -1810,6 +1810,19 @@ def test_l3_withheld_done_sentinel_fails_completion_on_its_deadline(run_case):
     assert _classify(module, "l1-capture-suppressed", run, "failed") is None
 
 
+def test_l3_fails_on_its_deadline_when_every_probe_statement_is_slow(run_case):
+    """A loaded host, made deterministic: each probe statement takes 0.3 s, so the completion wait's last read
+    starts with less time left than its statement takes and finishes after the deadline. The outcome is still
+    the completion deadline, not cancel-failed: the control does not depend on how fast a statement returns."""
+    module = _module()
+    run = run_case("cdc-sentinel", {"mirror": "live", "mirror_ops": 2, "slow_probe_s": 0.3})
+    env = _agree(run, "failed")
+    lc = env["lifecycle"]
+    assert lc["ready"]["reason"] == "satisfied"
+    assert lc["completion"]["kind"] == "sentinel" and lc["completion"]["reason"] == "deadline"
+    assert _classify(module, "l3-delete-empty-no-done", run, "failed") == "current-done-sentinel-not-observed"
+
+
 def test_l7_injected_cleanup_fault_fails_the_case_after_passing_assertions(run_case):
     module = _module()
     run = run_case("initial-load", {"initial_load": True}, env={"SLT_LIFECYCLE_FAULT": "cleanup:table"})

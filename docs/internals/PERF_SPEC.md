@@ -145,6 +145,7 @@ A case with no directory under `perf/` is not a performance test; there is nothi
 | `performance.timeout` | `900` | Per-measured-iteration wall-clock budget, in seconds, covering the whole operator subprocess (startup, warmup, measured window, teardown). Must be positive. A top-level `timeout:` key is refused in a perf case, naming this one: it was accepted and read by nothing. |
 | `performance.jvm` | none | JVM settings for the operator subprocess. |
 | `performance.correctness.mode` | `sampled` | `full`, `sampled`, or `disabled`. |
+| `performance.correctness.events_per_replay` | none | With `mode: disabled` only: the number of events every measured replay must emit (Section 6). A positive integer. Refused with `full` or `sampled`, and for a `target:` case. |
 | `performance.metrics.capture_cpu` | `true` | Enable CPU sampling. |
 | `performance.metrics.capture_memory` | `true` | Enable resident-memory sampling. |
 | `performance.gcs_prune_prefix` | none | Object-key prefix (rendered, e.g. `'${TID}gcsbw-perf-multi/'`) whose objects are deleted from the test bucket at every iteration's reset (Section 9). Must be non-empty; needs `gcs` in `requires:`. |
@@ -356,6 +357,8 @@ The set is computed once per pytest item, in pre-flight, from `N = len(expected)
 
 Skip record comparison entirely. The mandatory checks above still apply. `performance.expected` may be omitted.
 
+`correctness.events_per_replay: N` adds a count check for an operator whose output no fixed expected file can hold, such as a reader over a cyclic generator whose sequence keeps rising across replays. The compared replay must have emitted exactly `N` events and the measured window `N × run_size`; with the emission-count stability check, every measured replay emitted `N`. A missing count in the result, or a different one, fails the iteration. The report still shows `disabled` and `0` records compared.
+
 ### Expected-file requirement
 
 If `correctness.mode` is `full` or `sampled`, `performance.expected` is required (validated at collection time). A configuration with no expected file must state `mode: disabled` explicitly; the absence of an expected file never silently downgrades the mode.
@@ -447,10 +450,10 @@ Before every measured iteration, the runner resets:
 
 Test DDL in a test repo is not idempotent (plain `CREATE TABLE`), so "reset" cannot mean "re-run `ddl:` in place". The reset is the full per-test isolation cycle the integration tier already performs once per test, performed instead once per measured iteration:
 
-- **Postgres**: `ensure_setup()` the fixed `qasource`/`qatarget` schemas (idempotent), then — in a serial run — `reset_schemas()`, dropping every table in both `CASCADE` and recreating the schemas, or — in a parallel run (`${TID}` non-empty) — `reset_test_objects(TID)`, dropping only this test's `${TID}`-prefixed objects; then run `ddl:` followed by `seed:`. `POSTGRES_SOURCE_SCHEMA`/`POSTGRES_TARGET_SCHEMA` are NOT overridden per test or per iteration; they stay at their fixed `qasource`/`qatarget` defaults (see [Integration engine](INTEGRATION-ENGINE.md#token-isolation)). Per-iteration isolation, where it matters, is by `${TID}` table-name prefix, not a per-test/per-iteration schema.
-- **Oracle**: drop every source/target table under the per-test prefix — only when `${TID_ORACLE}` is non-empty, i.e. in a parallel run; a serial run has no prefix and drops nothing before `ddl:` — then run `ddl:` followed by `seed:`.
+- **Postgres**: `ensure_setup()` the fixed `qasource`/`qatarget` schemas (idempotent), then `reset_test_objects(TID)`, dropping only this test's `${TID}`-prefixed objects (`${TID}` is never empty); then run `ddl:` followed by `seed:`. `POSTGRES_SOURCE_SCHEMA`/`POSTGRES_TARGET_SCHEMA` are NOT overridden per test or per iteration; they stay at their fixed `qasource`/`qatarget` defaults (see [Integration engine](INTEGRATION-ENGINE.md#token-isolation)). Per-iteration isolation, where it matters, is by `${TID}` table-name prefix, not a per-test/per-iteration schema.
+- **Oracle**: drop every source/target table under the per-test `${TID_ORACLE}` prefix, then run `ddl:` followed by `seed:`.
 - **Bigtable**: after `ddl:` and `seed:`, each `setup: bigtable:` table is dropped, re-created with its families and GC rules, and seeded. A case that requires `bigtable` also gets `BIGTABLE_EMULATOR_HOST` (the run's emulator host and gRPC port) in the operator subprocess's environment, as the regression tier sets it for its driver JVM.
-- **Spanner**: ensure the emulator databases exist (`isolation: none`, no per-iteration drop). **GCS**: ensure the bucket exists (same), then — when the case declares `performance.gcs_prune_prefix` — delete every object under the rendered prefix, so each iteration writes into an empty folder. The bucket is shared, so the prefix is declared rather than derived (`${TID}` is empty in a serial run); a case declares its writer's `FolderName` plus `/`. **SQL Server**: no reset branch in either tier; a case relies on its own `DROP TABLE IF EXISTS` DDL.
+- **Spanner**: ensure the emulator databases exist (`isolation: none`, no per-iteration drop). **GCS**: ensure the bucket exists (same), then — when the case declares `performance.gcs_prune_prefix` — delete every object under the rendered prefix, so each iteration writes into an empty folder. The bucket is shared, so the prefix is declared rather than derived; a case declares its writer's `FolderName` plus `/`. **SQL Server**: no reset branch in either tier; a case relies on its own `DROP TABLE IF EXISTS` DDL.
 
 The reset is outside the measured interval. Its wall-clock cost (reset plus the Section 10 liveness probe) is recorded per iteration as `reset_duration_seconds`, so an expensive seed is visible rather than mysterious.
 

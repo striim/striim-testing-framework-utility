@@ -34,7 +34,8 @@ jobs:
           - name: live
             directory: scripts/live
             markers: "not live"
-            max-skips: 40
+            # 42: spanner_emulator has no framework example (no stock adapter qualifies).
+            max-skips: 42
           - name: integration
             directory: scripts/integration
             markers: "not integration and not docker"

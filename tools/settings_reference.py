@@ -107,6 +107,10 @@ SECTIONS = (
         ("SLT_PARALLEL", "unset", "`1`: allow pytest-xdist (`-n`) and give each test its own name tokens. "
                                   "`striim-test run --parallel` sets it."),
         ("SLT_RUN_DISABLED", "unset", "`1`: run tests marked `disabled:` or `disabled_parallel:`."),
+        ("SLT_SPANNER_WORKER_GRPC_BASE_PORT", "`9310`",
+         "A parallel run's per-worker Spanner emulators (`spanner_emulator: per_worker`): worker `gw<N>` "
+         "publishes gRPC on this port plus N. Give a second run on the machine its own."),
+        ("SLT_SPANNER_WORKER_REST_BASE_PORT", "`9410`", "The same, for the emulators' REST port."),
         ("SLT_UI_FORM", "unset",
          "Save every component of each case's app as the Flow Designer would, between the TQL's "
          "`CREATE`s and its first `DEPLOY`/`START APPLICATION`, so a value only the UI sends reaches "
@@ -124,6 +128,12 @@ SECTIONS = (
         ("SLT_OP_RETRY_FAILED", "unset", "`1`: retry loading an Open Processor jar that already failed "
                                          "twice at the same bytes in this run."),
         ("SLT_RECOVER_RESTORE_TIMEOUT", "`600`", "Seconds a `recover:` phase allows for its restore."),
+        ("SLT_RESOURCE_SAMPLING", "unset (off)",
+         "`1`: sample container CPU and memory (`docker stats`, every container) and the Striim JVMs' heap, "
+         "GC and CPU (their JMX exporters, every 5 s) for the whole run, and add each case's figures per "
+         "window to its record in the `.slt.json` sidecar as `resources` "
+         "([ENGINE.md](internals/ENGINE.md#resource-sampling)). Refused in a parallel run and with "
+         "`SLT_SERVICES_HOST` set. A sampling error is recorded, never fails a case."),
         ("SLT_STACK_PREFIX", "unset", "Run a second, independent stack on the same machine: its "
                                       "containers and cleanup carry this prefix. Lowercase letters, digits and dashes, starting "
                                       "with a letter or digit."),
@@ -214,6 +224,10 @@ SECTIONS = (
         ("INT_VARIANT_WORKERS", "unset: `1`, serial",
          "With `INT_VARIANT_ITEMS=0`: how many of a case's variants drive at once. Variants on one "
          "service share a worker; Spanner variants run alone, after the others."),
+        ("INT_SPANNER_WORKER_GRPC_BASE_PORT", "`19310`",
+         "A parallel run's per-worker Spanner emulators (`spanner_emulator: per_worker`): worker `gw<N>` "
+         "publishes gRPC on this port plus N. Give a second run on the machine its own."),
+        ("INT_SPANNER_WORKER_REST_BASE_PORT", "`19410`", "The same, for the emulators' REST port."),
         ("INT_EXTRA_CLASSPATH", "unset", "Jars added to the harness classpath, such as a JDBC driver kept "
                                          "elsewhere."),
         ("INT_PG_ALLOW_DESTRUCTIVE_RESET", "unset",
@@ -284,7 +298,8 @@ NOT_SETTINGS = {"SLT_BIGQUERY_GOMEMLIMIT", "STRIIM_RELEASE", "STRIIM_VERSION", "
                 "STRIIM_PRIMARY_SERVER", "STRIIM_SECONDARY_SERVER", "STRIIM_AGENT_SERVER",
                 "PYTEST_XDIST_WORKER", "JAVA_HOME", "SPANNER_EMULATOR_HOST", "KAFKA_BROKER_ID",
                 "KAFKA_ZOOKEEPER_CONNECT", "BIGTABLE_EMULATOR_HOST",
-                "SLT_BIND_GATEWAY"}
+                "SLT_BIND_GATEWAY", "SLT_SPANNER_WORKER_SUFFIX",
+                "INT_SPANNER_WORKER_SUFFIX"}
 
 NAMES = {"postgres": "PostgreSQL", "oracle": "Oracle", "mssql": "SQL Server", "sqlserver": "SQL Server",
          "mysql": "MySQL", "mariadb": "MariaDB", "vertica": "Vertica", "vertica-eon": "Vertica Eon mode",

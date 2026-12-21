@@ -122,7 +122,7 @@ def _require_tid(tid: str) -> None:
     if not _TID.match(tid or ""):
         raise RealSpannerError(
             f"real Spanner needs a per-test ${{TID}} (got {tid!r}) so that only this test's objects "
-            "are created and dropped: run in parallel mode (SLT_PARALLEL=1)")
+            "are created and dropped; build the tokens with tokens.build_tokens, which always sets one")
 
 
 _PART = r'(?:"[^"]+"|`[^`]+`|[A-Za-z_][\w$#]*)'
@@ -240,15 +240,19 @@ class SpannerAdmin:
             return self._client
         if self.real:
             return self._real_client()
-        os.environ.setdefault("SPANNER_EMULATOR_HOST", self.dsn["emulator_host"])
         from google.cloud import spanner
+        # SPANNER_EMULATOR_HOST only while the Client is built (it reads it once, in its
+        # constructor): set for the process, the first emulator reached would win for every later
+        # Client, and a worker's own emulator (inttest.spanner_worker) would get the stack's.
+        from livetest.spanneradmin import _with_emulator_env
 
-        return spanner.Client(project=self.dsn["project"])
+        return _with_emulator_env(self.dsn["emulator_host"],
+                                  lambda: spanner.Client(project=self.dsn["project"]))
 
     def _real_client(self):
-        # Checked again here, not only at settings time: an emulator admin earlier in this
-        # process may have set it (`setdefault` above), and Google's client would then quietly
-        # talk to the emulator with the real project's names.
+        # Checked again here, not only at settings time: something else in this process (the
+        # shell, a test) may have set it, and Google's client would then quietly talk to the
+        # emulator with the real project's names.
         if os.environ.get("SPANNER_EMULATOR_HOST"):
             raise RealSpannerError("real Spanner: SPANNER_EMULATOR_HOST is set in this process, "
                                    "which sends Google's client to an emulator; unset it")

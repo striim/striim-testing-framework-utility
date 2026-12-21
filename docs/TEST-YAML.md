@@ -29,16 +29,17 @@ A test is a folder containing a `test.yaml` (this schema) plus whatever it refer
 | `example` | string | no | none | app directory, relative to the project root (`SLT_PROJECT_ROOT`, this clone when unset), with or without an OP/UDF. When set, `tql`/`ddl`/`seed`/`upload` are read from THERE; only `expected/*.csv` and entries marked [`local: true`](#local-true--test-only-files-beside-an-example) stay test-local. Absent → everything is relative to the test dir (self-contained regression style) |
 | `op` | mapping \| list | no | none | build + upload OpenProcessor jar(s), registered via `LOAD OPEN PROCESSOR` — single mapping or a list, see below |
 | `udf` | mapping \| list | no | none | build + upload UDF jar(s), registered via a global `LOAD` (`client.load_jar`) — single mapping or a list, see below |
-| `server_files` | list | no | `[]` | place test-dir files onto the Striim server before deploy or after RUNNING, or upload and register a prebuilt jar (`load:`, from the test dir or outside it) — see below |
+| `server_files` | list | no | `[]` | place test-dir files onto the Striim server before deploy or after RUNNING, or upload and register a prebuilt jar (`load:`, from the test dir or outside it); `on_agent: true` places a file on the agent — see below |
 | `timeout` | number | no | `120` | seconds an `assert:` tier polls before failing. A bare number of seconds, not a duration string: `90s` is refused. The loader keeps the whole seconds (`2.9` is `2`) and does not check the range |
 | `fixture_timeout` | number | no | unset | Opt-in Postgres fixture statement deadline in seconds, independent of assertion `timeout`; positive finite value up to `2147483.647`, applies to DDL/slot setup and seed SQL including action seeds. Overrides `SLT_PG_FIXTURE_TIMEOUT`; if both are unset, server statement/lock policy is retained. An enabled budget also sets the lock deadline to min(15 seconds, half the statement budget). Concurrent action DML retains its previous unbounded behavior. |
 | `tags` | list[string] | no | `[]` | free-form labels (e.g. `[op, oracle, p1]`). `striim-test run` does not select by tag. In a direct pytest run of the engine, `-k p1` uses case-insensitive substring matching against paths, tags and markers, while `-m tag_p1` selects the exact tag marker (case is preserved). Markers are registered automatically as `tag_<name>`, replacing each character outside ASCII letters, digits and `_` with `_` (e.g. `slow-path` becomes `tag_slow_path`); tags that sanitise to the same name share a marker |
 | `disabled` | string \| bool | no | — | truthy => the test **skips** before any provisioning (collected + reported as skipped, never run). Use a non-empty string as the reason (e.g. `disabled: "top-level JSON_ARRAY writes {}; issue 123"`). For known-bug / quarantine repros that shouldn't fail CI. Force-run a disabled test with env `SLT_RUN_DISABLED=1` (e.g. to check whether the underlying bug is fixed). |
 | `disabled_parallel` | string \| bool | no | — | same shape and skip point as `disabled`, but only takes effect when the run is concurrent (an xdist worker or `SLT_PARALLEL=1`) -- a serial run ignores it entirely. NOT for a test that races or collides with a sibling -- that's an isolation bug, fix the tokenization. NOT for a plain "table name too long" failure either -- shorten the name first (an Oracle table stays under Oracle's identifier-length budget once `${TID_ORACLE}` is prepended; see `_tid_oracle`'s docstring in `scripts/live/livetest/plugin.py`). Also required for a shared-node fault case that must be excluded from concurrent selection; this is a skip rule, not a lock. Otherwise only for a defect genuinely triggered by parallel-run token substitution that isn't fixable by renaming, with a linked ticket ref as the reason string. Also force-run-able with `SLT_RUN_DISABLED=1`. |
+| `spanner_emulator` | string | no | `shared` | `per_worker`: under `SLT_PARALLEL=1` with pytest-xdist, the case gets its worker's own Spanner emulator, so it can run in the parallel pass. Needs `requires: [spanner]` and an app that reaches Spanner only through `${SPANNER_GSQL_URL}`/`${SPANNER_PG_URL}` (JDBC, e.g. DatabaseJdbcWriter); a Spanner reader or writer in the TQL is refused, because Google's client in the Striim JVM reaches the stack's one emulator. Adds the `spanner_per_worker` marker beside `spanner`. Serial runs, and console runs without xdist, use the stack's emulator. See [ENGINE.md](internals/ENGINE.md#parallel-runs-slt_parallel1); integration cases take the same key ([INTEGRATION-TESTS.md](INTEGRATION-TESTS.md)). |
 | `xfail` | string \| dict | no | — | the test is **expected to fail on its assertion** — a committed defect repro that asserts the CORRECT behaviour. String form is the reason; dict form `{reason, strict, tiers, releases}`. `strict: true` (default `false`) turns an unexpected pass into a failure. **`tiers`** names which `assert:` tiers the failure may come from (`data`, `diff`, `file`, `gcs`, `json`, `bigtable`, `kafka_equal`, `monitor`, `halt`, `checkpoint_history`, `jmx`; default all of them; **never `smoke`**): only an assertion failure on a named tier is reported XFAIL — a deploy error, a provisioning timeout, an app that never reached RUNNING, a failure on an unnamed tier, or a spec problem is reported as a **real failure**, exactly as it would be without the marker. Before this narrowing an xfail said green for a TQL typo. Run with `--runxfail` to see every outcome as it is. See the section below. |
-| `expect_halt` | bool | no | `false` | `true` => the app is expected to reach a terminal status (HALT/CRASH/TERMINATED/DEPLOY_FAILED) instead of RUNNING -- a raise-path test. This can be satisfied at any phase: a synchronous failure during DEPLOY/START itself (the TQL-import call raises before the app is even running), the app never reaching RUNNING during startup, or a later terminal transition while the app is running (polled the same way as any other `assert:` tier). Alone, `expect_halt: true` satisfies the manifest's "at least one assertion" requirement -- no `assert:` block is needed. To also pin *why* it halted, add `expect_halt_contains`. A DEPLOY/START failure skips everything the case declares to run after start: `post_start` seeds, generate specs and server files, `lifecycle:`, and every `assert:` tier. If the case declares any of these, a DEPLOY/START failure fails the case and names them, unless `expect_halt_contains` matches the failure text. Set `expect_halt_contains` when a startup refusal is the expected outcome. The passing record then lists what was skipped. `expect_halt: true` without `expect_halt_contains` is deprecated: it loads with a warning, which `striim-test doctor` shows, and becomes an error in a later release. Worked case: [19-expect-halt](../samples/live/19-expect-halt/README.md). |
+| `expect_halt` | bool | no | `false` | `true` => the app is expected to reach a terminal status (HALT/CRASH/TERMINATED/DEPLOY_FAILED) instead of RUNNING -- a raise-path test. This can be satisfied at any phase: a synchronous failure during DEPLOY/START itself (the TQL-import call raises before the app is even running), the app never reaching RUNNING during startup, or a later terminal transition while the app is running (polled the same way as any other `assert:` tier). Alone, `expect_halt: true` satisfies the manifest's "at least one assertion" requirement -- no `assert:` block is needed. To also pin *why* it halted, add `expect_halt_contains`. A DEPLOY/START failure skips everything the case declares to run after start: `post_start` seeds, generate specs and server files, `lifecycle:`, and every `assert:` tier. If the case declares any of these, a DEPLOY/START failure fails the case and names them, unless `expect_halt_contains` matches the failure text. Set `expect_halt_contains` when a startup refusal is the expected outcome. The passing record then lists what was skipped. `expect_halt: true` without `expect_halt_contains` is deprecated: it loads with a warning, which `striim-test doctor` shows, and becomes an error in a later release. With `recover:`, the halt must follow the restore and `expect_halt_contains` is required ([A restart that must halt](#a-restart-that-must-halt-expect_halt)). Worked case: [19-expect-halt](../samples/live/19-expect-halt/README.md). |
 | `expect_halt_contains` | string \| list[string] | no | — | narrows `expect_halt` from "any terminal status for any reason" to "a halt whose reason names these substrings". A list means **ALL** substrings must be present (AND), not any-of — pick the one substring that's stable across Striim versions if the phrasing varies. Requires `expect_halt: true` (set alone it would be a silent no-op, and is rejected at load). Where the reason text comes from depends on the phase: a synchronous DEPLOY/START failure matches against the raised import error, which is always available; a **polled** terminal transition matches against the app-node server-log tail, which only exists in **docker** mode — on native single-node the test still PASSES but its record detail says `halt reason not checked (native mode)`, so grep `.slt.json` for that string if you need to know whether the reason was actually verified. In docker mode a log that cannot be read, or that has no text since the case deployed, FAILS the case, and the failure says why. It is a failure, not an assertion record, so an `xfail` on the `halt` tier does not absorb it. On the polled/docker path only the server-log text written since this case deployed is searched (a node whose log size could not be read at deploy is not searched; if no node can be read, the halt fails), and only in log records that name this case's namespace (`${NS}`). A record is a line that starts with a timestamp (`YYYY-MM-DD HH:MM:SS`) plus every line after it up to the next such line, so a stack trace belongs to the line that began it. Each app node's log is split separately: a record never continues from one node's log into another's, and lines before a node's first timestamped line are a record of their own. Each substring may come from a different record of this namespace. A sibling test's identical error text, in a record naming its own namespace, does not count. Pick a substring unique to your scenario, not a generic phrase. |
-| `recover` | mapping | no | — | interrupt the app after `post_start` work begins and before every assertion, restore it, then assert -- so the assertions describe what SURVIVED the interruption. See **`recover:`** below. Mutually exclusive with `expect_halt` (one expects RUNNING back, the other expects terminal), and requires an assertion beyond `smoke` (which only re-checks RUNNING, something the phase already waits for). |
+| `recover` | mapping | no | — | interrupt the app after `post_start` work begins and before every assertion, restore it, then assert -- so the assertions describe what SURVIVED the interruption. See **`recover:`** below. Requires an assertion beyond `smoke` (which only re-checks RUNNING, something the phase already waits for), unless `expect_halt: true` asserts that the restart halts the app ([A restart that must halt](#a-restart-that-must-halt-expect_halt)). |
 | `exact` | mapping | no | none | turns on exact comparison for the `data`, `diff` and `file` specs that carry their own `exact:`: every row counted, values compared by declared type. See **`exact:`** below |
 | `audit` | mapping | no | none | `{version: 1}` enables audited exact specs; each names its append writer, and Spanner also names its sink-generated delivery key |
 | `transactions` | list | no | `[]` | ordered Postgres session steps; see `transactions:` below |
@@ -46,7 +47,7 @@ A test is a folder containing a `test.yaml` (this schema) plus whatever it refer
 | `lifecycle` | mapping | no | none | how the framework knows the app is ready and has finished, before any assertion runs, and that the run cleans up only what it created. See **`lifecycle:`** below |
 | `depth` | string | no | `regression` | one of `smoke`, `gate`, `regression`, `fault`, `customer`, `measure`, `canary`; becomes the pytest marker `depth_<value>`, for selecting with `-m`; a manifest without `depth:` is marked `depth_regression`. A manifest the loader refuses (a misspelt depth among other mistakes) is a collection error, reported whatever `-m` selects |
 | `diff_poll` | number | no | `2` | seconds between the reads of an `assert.diff` poll; must be greater than 0 |
-| `generate` | list | no | `[]` | run a data generator and place its output on the Striim server: entries `{kind, workload, dest, when}`. `kind` is `ggtrail` (GoldenGate trail files from a `workload.yaml`); `workload` is relative to `source_dir` (the test dir, or `example:`'s dir if set); `dest` is a server directory; `when` defaults to `post_start` |
+| `generate` | list | no | `[]` | run a data generator and place its output on the Striim server: entries `{kind, workload, dest, when}`. `kind` is `ggtrail` (GoldenGate trail files from a `workload.yaml`); `workload` is relative to `source_dir` (the test dir, or `example:`'s dir if set); `dest` is a server directory; `when` defaults to `post_start`; `on_agent: true` places the output on the agent (see `server_files:`) |
 
 `placement` is also a valid `xfail.tiers` entry. It is excluded from the default
 tiers and must be explicitly opted into: a failure to prove placement must not be
@@ -697,6 +698,32 @@ pass and would prove nothing. To prove the restart replayed a given seed, add
 Example: `scripts/live/regression/framework/framework-recover`, a writer on a tight commit policy
 that survives a `STOP`.
 
+### A restart that must halt (`expect_halt`)
+
+For a restart the source must refuse (for example, a resume from a checkpoint older than the
+source's retention), combine `recover:` with `expect_halt: true` and `expect_halt_contains`:
+
+<!-- snippet: fragment -->
+```yaml
+disabled_parallel: true
+expect_halt: true
+expect_halt_contains: retention   # required with recover:
+recover:
+  mode: kill
+  after: 30
+```
+
+- Every asserted app (`smoke` apps, and `recover.app`) must be RUNNING when the interruption is
+  issued. A halt or stop before it fails the case, and so does a DEPLOY/START failure.
+- The restore restarts the nodes (`kill`) and STARTs the app from a restartable status. It does
+  not wait for RUNNING and does not settle. A refused START is reported, not raised.
+- The `expect_halt` step then waits up to `timeout` for a terminal status. In Docker mode its
+  reason is read only from node-log text written after the interruption, in records naming
+  `${NS}`.
+- Refused at load: `times` other than 1, `expect_running`, `settle`, `sentinel`, `node`,
+  `post_recover` seeds and transaction steps, `action:`, and `checkpoint_history.predates`.
+  `assert:` tiers beyond the halt are optional; they run after it.
+
 ### Single-node faults and flow placement
 
 Named-node recovery requires Docker mode, `topology: cluster`, the framework's
@@ -754,8 +781,8 @@ Only `name`, `flow`, `servers` and optional `add_after_deploy` are accepted.
 tokens, and agents cannot mix with app servers. Malformed declarations fail
 `invalid-deployment-group`; unreadable catalogs fail
 `deployment-group-catalog-unparseable`; existing names fail
-`collision:deployment-group`; changed membership fails
-`deployment-group-membership`; wrong initial owners fail
+`collision:deployment-group`; changed membership, or a group that does not list its
+named servers within 30 s (apart from the case timeout), fails `deployment-group-membership`; wrong initial owners fail
 `deployment-group-initial-placement`. The initial owner proof retries read errors
 under the case timeout and records its allowed/observed owners, last read error
 and bounded native replies as a `recovery` record with `phase: initial-placement`,
@@ -1666,7 +1693,7 @@ file gives: fill any `NOT NULL` columns there.
   observations.
 
 **Clean-up (`reset: owned`).** The run records each object before it creates it, and removes only
-those, by exact name: Postgres tables and replication slots, BigQuery tables, acquired Spanner sink tables and Kafka topics, the namespace, and `${OWNED_DIR}`. An
+those, by exact name: Postgres tables and replication slots, BigQuery tables, acquired Spanner tables and change streams, Kafka topics, the namespace, and `${OWNED_DIR}`. An
 object with the same name that the run did not create is left alone and fails the run
 (`collision:<kind>:<name>`). Tables on other database engines are not tracked and are reported as unverified.
 With `--keep-resources` nothing is removed. Replay can remove the saved Postgres/file
@@ -1789,6 +1816,13 @@ Owned `spanner-postgres` DDL requires unquoted lowercase, unqualified table name
 Mixed-case, quoted or schema-qualified names are refused before executing DDL,
 so catalog confirmation and cleanup always refer to the same table name.
 
+A change stream that a `lifecycle:` case's Spanner `ddl:` creates (`CREATE CHANGE STREAM`,
+with or without `IF NOT EXISTS`) is owned the same way: its name must start with `${TID}`
+and be unqualified (unquoted lowercase on `spanner-postgres`), and a stream of that name,
+in any case, must not exist yet (`collision:spanner-change-stream:<name>`). Cleanup drops
+it before the case's tables, so a stream may name a table (`FOR ${TID}Orders`) as well as
+`FOR ALL`.
+
 ## Infrastructure ownership (`SLT_INFRA_OWNERSHIP`)
 
 Not a `test.yaml` key, but it decides what a test can assume. Every live run declares it in `.env`
@@ -1819,6 +1853,10 @@ in the server log since the case started), only an `exclusive` serial run restar
 and retries. Any other run fails the case with `[slt-op-poisoned]`; restart the app nodes with
 `python -m livetest.preflight --restart-app-nodes` once nothing else runs on the cluster. Under
 `shared` that command refuses (exit 2) while another live run is registered on the cluster.
+After that restart, the next case waits up to 300 seconds for the cluster to accept connections. If
+it does not, that case and every later one fail at once with `[slt-downstream]`, naming the case that
+restarted the nodes and when. A later case that fails on a connection error gets the same note on its
+failure line, and the terminal summary lists those cases under an `OP-loader recovery` heading.
 
 `recover: {mode: kill}` kills every app-node container when `node:` is absent, so on a shared cluster it kills the other
 tests running there too. Give such a test `disabled_parallel:`, and do not run it on a cluster others
@@ -1905,8 +1943,34 @@ server_files:
   - file: fixtures/input.csv     # test-dir-relative
     dest: /tmp/input.csv         # server-side path (docker-cp'd or filesystem-copied, mode-aware)
     when: pre_deploy             # optional; pre_deploy (default) | post_start
+    on_agent: false              # optional; true places it on the agent instead
 ```
 Each entry needs `file` and `dest`; `when` must be `pre_deploy` or `post_start`.
+
+### `on_agent:` — a file on the agent
+
+A file goes to the app nodes (`slt-striim`, `slt-node`). A reader deployed to the agent
+(`IN ${SOURCE_GROUP}`) reads the agent's filesystem, so its input needs `on_agent: true`. The same
+key on a `generate:` entry places the generator's output there.
+
+<!-- snippet: fragment -->
+```yaml
+topology: cluster
+server_files:
+  - file: fixtures/input.csv
+    dest: /tmp/${NS}/input.csv
+    on_agent: true
+```
+
+- `on_agent` is `true` or `false` (default). `true` is refused at load unless `topology` is
+  `cluster`, the only topology with an agent.
+- The file is placed on the agent only, not on the app nodes.
+- Refused with `load:` (a jar is registered on the servers; an OP the agent needs is an `op:` entry
+  with `on_agent: true`) and in a `lifecycle:` case (its owned directory exists on the app nodes
+  only).
+- The ownership ledger does not record the agent copy. At setup the exact `dest` is removed from
+  the agent, so a `post_start` drop is new to a tailing reader; teardown leaves it in place.
+- Docker mode only: against your own Striim the case fails when it places the file.
 
 ### `load:` — a prebuilt jar
 
@@ -2071,6 +2135,10 @@ duplicated target row passes.
 that no longer equals (a late or duplicated row) fails the run. These reads are full reads, not
 counts, and a read that raises "not readable yet" counts neither way. The reported `elapsed_s` is
 still the time of the first pass. A typed `exact:` diff refuses `stable_seconds`.
+
+With `SLT_RESOURCE_SAMPLING=1` a passed diff or data record also carries `done_s`: the same first-pass
+point, in seconds after the case's deploy started. It ends the case's `run` and `work` windows in the
+sidecar's `resources` block ([ENGINE.md](internals/ENGINE.md#resource-sampling)).
 
 For a typed Spanner diff, both endpoints name the table within the selected
 service database, and every non-text column is declared. This checks counted
@@ -2612,10 +2680,10 @@ What `${TID}` renders to depends on the tier:
   `"t"` + 9 hex of a sha256 of the run id, the xdist worker and the case name, with the trailing
   `_` separator baked in (`${TID}users` → `t1a2b3c4d_users`). The three differ only in case, and
   two runs of one case get different values.
-- **Integration cases:** `${TID}`/`${TID_ORACLE}` are empty in a serial integration run
-  (`${TID}users` → `users`) and a fresh random id of the same shape in a parallel one.
+- **Integration cases:** `${TID}`/`${TID_ORACLE}` are a fresh random id of the same shape for
+  each case, serial runs included.
 
-None of them is a readable test-name slug. Write every test so it works with either rendering:
+None of them is a readable test-name slug. Write every test so it works with any rendering:
 
 - **Every DB object name carries `${TID}`** — tables in ddl/seed/TQL and `assert` targets are
   `${TID}<name>`, and `${TID_ORACLE}<NAME>` for Oracle (unquoted identifiers uppercase; also for

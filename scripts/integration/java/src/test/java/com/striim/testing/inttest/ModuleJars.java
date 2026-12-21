@@ -131,6 +131,71 @@ final class ModuleJars {
         return ensureFresh(moduleDir, jar, jarName, extraSourceRoots);
     }
 
+    /** The release of a Striim install: what {@code inttest.releases.detect_release} derives. */
+    record Release(String version, String series, String javaRelease) {
+    }
+
+    /**
+     * The release of the install at {@code striimHome}, as the Python side detects it: the version
+     * from its single {@code lib/Platform-<version>.jar}, the series from that version's first two
+     * dotted parts, the Java level from the series.
+     *
+     * @throws IllegalStateException naming the path when there is no such jar, or more than one.
+     */
+    static Release releaseOf(Path striimHome) throws IOException {
+        Path lib = striimHome.resolve("lib");
+        List<String> versions = new ArrayList<>();
+        if (Files.isDirectory(lib)) {
+            try (Stream<Path> paths = Files.list(lib)) {
+                paths.map(p -> p.getFileName().toString())
+                        .filter(n -> n.startsWith("Platform-") && n.endsWith(".jar"))
+                        .filter(n -> !n.endsWith("-sources.jar") && !n.endsWith("-javadoc.jar"))
+                        .sorted()
+                        .forEach(n -> versions.add(n.substring("Platform-".length(), n.length() - ".jar".length())));
+            }
+        }
+        if (versions.isEmpty()) {
+            throw new IllegalStateException("no Platform-*.jar under " + lib
+                    + " -- set STRIIM_HOME to a Striim install root");
+        }
+        if (versions.size() > 1) {
+            throw new IllegalStateException("ambiguous install: several Platform-*.jar under " + lib + ": "
+                    + versions);
+        }
+        String version = versions.get(0);
+        String[] parts = version.split("\\.");
+        String series = parts.length >= 2 ? parts[0] + "." + parts[1] : version;
+        String java = switch (series) {
+            case "5.0", "5.2" -> "11";
+            default -> "17";
+        };
+        return new Release(version, series, java);
+    }
+
+    /** The release of {@code STRIIM_HOME}, or null when it is unset. */
+    static Release striimHomeRelease() throws IOException {
+        String home = System.getenv("STRIIM_HOME");
+        return home == null || home.isBlank() ? null : releaseOf(Path.of(home.strip()));
+    }
+
+    /**
+     * {@link #ensureFreshJarForSeries} for the release of {@code STRIIM_HOME}: the jar a test
+     * drives is the one built for the install it builds against, {@code target/*-<series>.jar}
+     * with the series read from the install, never a fixed one. Maven is given that release
+     * ({@code -DSTRIIM_VERSION/-DSTRIIM_SERIES/-DJAVA_RELEASE}), as the Python side does, so a
+     * shell that still exports another release's {@code STRIIM_*} does not build against it.
+     *
+     * @throws IllegalStateException when {@code STRIIM_HOME} is unset or is not a Striim install.
+     */
+    static Path ensureFreshJarForRelease(Path moduleDir, Path... extraSourceRoots)
+            throws IOException, InterruptedException {
+        Release release = striimHomeRelease();
+        if (release == null) {
+            throw new IllegalStateException("STRIIM_HOME is not set: the jar's release is read from it");
+        }
+        return ensureFreshJarForSeries(moduleDir, release, extraSourceRoots);
+    }
+
     /**
      * Series-globbing sibling of {@link #ensureFreshJar}: resolves the module's shaded jar as
      * {@code target/*-<series>.jar} instead of naming its version, mirroring the Python side's
@@ -151,6 +216,30 @@ final class ModuleJars {
      */
     static Path ensureFreshJarForSeries(Path moduleDir, String series, Path... extraSourceRoots)
             throws IOException, InterruptedException {
+        Release release = striimHomeRelease();
+        if (release != null) {
+            requireSeries(release, series);
+        }
+        return ensureFreshJarForSeries(moduleDir, release != null ? release : new Release(null, series, null),
+                extraSourceRoots);
+    }
+
+    /**
+     * Refuses a series other than the install's: such a jar is either missing (a build here makes
+     * the install's series) or a leftover of another build, and driving it would test bytecode built
+     * for another release.
+     */
+    static void requireSeries(Release release, String series) {
+        if (!release.series().equals(series)) {
+            throw new IllegalStateException("asked for a *-" + series + ".jar but STRIIM_HOME is "
+                    + release.version() + " (series " + release.series() + "); use"
+                    + " ModuleJars.ensureFreshJarForRelease to resolve the jar for the install's series");
+        }
+    }
+
+    private static Path ensureFreshJarForSeries(Path moduleDir, Release release, Path... extraSourceRoots)
+            throws IOException, InterruptedException {
+        String series = release.series();
         Path existing = globSeriesJar(moduleDir, series);
         // existing == null means EITHER no jar yet OR several (a stale one from a previous
         // version bump alongside the current one). Both need a build whose output name we
@@ -163,9 +252,14 @@ final class ModuleJars {
         // fails identically. That is what the javadoc above means by "treated as needing a
         // clean rebuild", and it is what the Python precedent (opartifacts.build_jar) does.
         boolean ambiguous = existing == null && countSeriesJars(moduleDir, series) > 1;
+        // A build for this series over another series' output needs `clean` too: target/classes
+        // was compiled against the other release's Platform jars, and an incremental compile can
+        // keep it. The other series' jar is never a match (the glob is on this series), so this
+        // costs only its rebuild.
+        boolean otherSeries = existing == null && hasOtherSeriesJar(moduleDir, series);
         Path jar = existing != null ? existing : moduleDir.resolve("target/UNBUILT-" + series + ".jar");
-        Path built = ensureFresh(moduleDir, jar, "*-" + series + ".jar", existing != null, ambiguous,
-                extraSourceRoots);
+        Path built = ensureFresh(moduleDir, jar, "*-" + series + ".jar", existing != null,
+                ambiguous || otherSeries, release, extraSourceRoots);
         // After a rebuild the name is knowable only by globbing again.
         Path after = globSeriesJar(moduleDir, series);
         boolean recovered = false;
@@ -183,13 +277,14 @@ final class ModuleJars {
             // jar. Worse, the state is self-healing under `rm -rf target`, so it did not
             // reproduce once anyone cleaned -- which is exactly how it survived.
             ensureFresh(moduleDir, moduleDir.resolve("target/UNBUILT-" + series + ".jar"),
-                    "*-" + series + ".jar", false, true, extraSourceRoots);
+                    "*-" + series + ".jar", false, true, release, extraSourceRoots);
             after = globSeriesJar(moduleDir, series);
             recovered = true;
         }
         if (after == null) {
             throw new IllegalStateException(
-                    "Build succeeded but no unambiguous target/*-" + series + ".jar in " + moduleDir
+                    "Build succeeded but no unambiguous " + moduleDir.resolve("target/*-" + series + ".jar")
+                            + (release.version() != null ? " for STRIIM_HOME release " + release.version() : "")
                             + " (found " + countSeriesJars(moduleDir, series) + "; a clean rebuild "
                             + "was already attempted)");
         }
@@ -224,8 +319,26 @@ final class ModuleJars {
         }
     }
 
+    /**
+     * Whether {@code target/} holds a module jar built for a series other than {@code series}:
+     * a {@code *-<major>.<minor>.jar} other than this series' ({@code -javadoc}/{@code -sources}
+     * and {@code original-} jars are not module jars).
+     */
+    static boolean hasOtherSeriesJar(Path moduleDir, String series) throws IOException {
+        Path target = moduleDir.resolve("target");
+        if (!Files.isDirectory(target)) {
+            return false;
+        }
+        try (Stream<Path> paths = Files.list(target)) {
+            return paths.map(p -> p.getFileName().toString())
+                    .filter(n -> !n.startsWith("original-"))
+                    .filter(n -> n.matches(".*-\\d+\\.\\d+\\.jar"))
+                    .anyMatch(n -> !n.endsWith("-" + series + ".jar"));
+        }
+    }
+
     /** The single {@code target/*-<series>.jar}, or null when absent or ambiguous. */
-    private static Path globSeriesJar(Path moduleDir, String series) throws IOException {
+    static Path globSeriesJar(Path moduleDir, String series) throws IOException {
         Path target = moduleDir.resolve("target");
         if (!Files.isDirectory(target)) {
             return null;
@@ -242,7 +355,7 @@ final class ModuleJars {
 
     private static Path ensureFresh(Path moduleDir, Path jar, String jarName, Path... extraSourceRoots)
             throws IOException, InterruptedException {
-        return ensureFresh(moduleDir, jar, jarName, true, false, extraSourceRoots);
+        return ensureFresh(moduleDir, jar, jarName, true, false, null, extraSourceRoots);
     }
 
     /**
@@ -252,9 +365,11 @@ final class ModuleJars {
      * @param clean       prepend {@code clean} to the maven goals, which is mandatory when
      *                    target/ already holds a stale jar for this series: a plain
      *                    {@code package} leaves it in place and the ambiguity persists.
+     * @param release     the release to build for, passed to Maven; null (or a null version)
+     *                    leaves the pom's own release resolution alone.
      */
     private static Path ensureFresh(Path moduleDir, Path jar, String jarName, boolean nameIsKnown,
-            boolean clean, Path... extraSourceRoots)
+            boolean clean, Release release, Path... extraSourceRoots)
             throws IOException, InterruptedException {
         List<Path> roots = new ArrayList<>(List.of(extraSourceRoots));
         Path commonDir = findModuleDir("java/OpenProcessors/OpenProcessorCommon");
@@ -271,12 +386,20 @@ final class ModuleJars {
 
         String mvn = System.getProperty("os.name", "").toLowerCase().contains("win") ? "mvn.cmd" : "mvn";
         List<String> goals = new ArrayList<>(List.of(mvn, "-q", "-DskipTests=true"));
+        goals.addAll(releaseArgs(release));
         if (clean) {
             goals.add("clean");
         }
         goals.add("package");
         ProcessBuilder pb = new ProcessBuilder(goals);
         pb.directory(moduleDir.toFile());
+        if (release != null && release.version() != null) {
+            // The pom's release-from-env profile reads these; a shell may export another release's.
+            pb.environment().put("STRIIM_RELEASE", release.version());
+            pb.environment().put("STRIIM_VERSION", release.version());
+            pb.environment().put("STRIIM_SERIES", release.series());
+            pb.environment().put("JAVA_RELEASE", release.javaRelease());
+        }
         pb.redirectErrorStream(true);
         pb.redirectOutput(ProcessBuilder.Redirect.INHERIT);
         Process process = pb.start();
@@ -288,6 +411,15 @@ final class ModuleJars {
             throw new IllegalStateException("Build succeeded but jar not found at " + jar);
         }
         return jar;
+    }
+
+    /** The Maven user properties that select {@code release}; none when its version is unknown. */
+    static List<String> releaseArgs(Release release) {
+        if (release == null || release.version() == null) {
+            return List.of();
+        }
+        return List.of("-DSTRIIM_VERSION=" + release.version(), "-DSTRIIM_SERIES=" + release.series(),
+                "-DJAVA_RELEASE=" + release.javaRelease());
     }
 
     /**

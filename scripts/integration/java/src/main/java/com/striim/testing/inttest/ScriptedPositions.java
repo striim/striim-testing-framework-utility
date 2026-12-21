@@ -181,6 +181,16 @@ final class ScriptedPositions {
     }
 
     /**
+     * Whether event {@code index} is strictly below its path's durable position: a source that
+     * restarts from the checkpoint re-sends from the position itself, so only these are not sent
+     * again (R17 path B, where no filter is rebuilt and the source's replay reaches the writer).
+     */
+    boolean below(int index, Map<UUID, Long> durable) {
+        Long at = durable.get(component(paths[index]));
+        return at != null && ordinals[index] < at;
+    }
+
+    /**
      * Refuses a durable position the stream never reached on its path: obeying it would skip
      * events, the data loss an over-advanced checkpoint causes in production.
      *

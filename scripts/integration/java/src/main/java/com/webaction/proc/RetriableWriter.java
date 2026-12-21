@@ -86,10 +86,21 @@ public abstract class RetriableWriter {
      */
     protected ReceiptCallback receiptCallback;
 
-    /** Base initialisation. Subclasses override and call {@code super.init(...)} first. */
+    /**
+     * Base initialisation. Subclasses override and call {@code super.init(...)} first.
+     *
+     * <p>Outside the retry loop it reopens the writer ({@code isClosed = false}), as the platform's
+     * does (5.4.0.6G, javap: {@code if (!inRetryLoop) { isClosed = false; eventBuffer.clear();
+     * retryCount = 0; }}; this tier has no buffer or retry count). A writer that closes and
+     * re-inits ITSELF, field's restart in place after a failed STOP ({@code target.failed_stop_after:}),
+     * is otherwise left closed and drops every event after it.</p>
+     */
     public void init(Map<String, Object> properties, Map<String, Object> formatterProperties,
             UUID inputStream, String distributionID) throws Exception {
         this.tableMapProp = properties == null ? null : (String) properties.get("Tables");
+        if (!inRetryLoop) {
+            isClosed = false;
+        }
     }
 
     /** The platform calls this before {@link #init}. */

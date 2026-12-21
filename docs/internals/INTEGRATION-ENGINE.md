@@ -47,6 +47,10 @@ All table names include tokens, allowing multiple tests to run in parallel witho
 - Postgres: `${PG_SOURCE_SCHEMA}.${TID}tablename` (e.g., `qasource.test_lookup_by_keycustomers`)
 - Oracle: `${ORACLE_SOURCE_SCHEMA}.${TID_ORACLE}TABLENAME` (e.g., `QASOURCE.T0A1B2C3CUSTOMERS`)
 
+In a `test.yaml` case both are one random id per case (`t<9 hex>_`, `T<9 HEX>_`), serial runs
+included. Setup and teardown drop only that prefix's Postgres, Oracle and Spanner tables; nothing
+drops the shared `qasource`/`qatarget` schemas.
+
 ### Cleanup
 
 After each test:
@@ -58,11 +62,9 @@ After each test:
   schema/user the way Postgres/Oracle have; the prefix is what keeps concurrent
   tests' tables apart). The YAML `requires:` pipeline instead drops this test's
   `${TID}`-prefixed tables imperatively (`IntYamlItem._teardown_db_isolation`, since
-  a raw `pytest.Item` gets no fixtures); a serial run (where `${TID}` is empty)
-  drops nothing there, so Spanner DDL fixtures authored for that pipeline must be
-  self-healing. With real Cloud Spanner (`INT_SPANNER_CREDENTIALS`, see SERVICES.md) a serial
-  run is refused, and `SpannerAdmin` refuses any statement or teardown prefix that is not this
-  test's `${TID}`. In both modes teardown also drops the prefix's change streams, views,
+  a raw `pytest.Item` gets no fixtures), in serial runs too: `${TID}` is never empty.
+  With real Cloud Spanner (`INT_SPANNER_CREDENTIALS`, see SERVICES.md) `SpannerAdmin`
+  refuses any statement or teardown prefix that is not this test's `${TID}`. In both modes teardown also drops the prefix's change streams, views,
   foreign keys, indexes and sequences, since each blocks `DROP TABLE` or outlives it.
   Whatever it cannot list or drop is named: a failure with real Spanner, a warning on the emulator.
 
@@ -106,6 +108,9 @@ Nothing needs setting inside this checkout. The keys, their precedence and the `
   build under `SLT_PROJECT_ROOT` when it is set, as the case jars are; a module missing there skips
   the test. The value must be absolute (a leading `~/` is expanded). Unset, they walk up from the
   shim's own `integration/java`.
+- Those tests build and use `target/*-<series>.jar` for the series of `STRIIM_HOME`
+  (`ModuleJars.ensureFreshJarForRelease`), and pass that release to Maven. A fixed series that
+  differs from `STRIIM_HOME`'s is refused rather than matched against a leftover jar.
 
 ## Environment Variables
 
@@ -148,14 +153,11 @@ For parallel execution, set `SLT_PARALLEL=1`.
 ### ⚠ One session at a time
 
 **Two pytest sessions cannot share this checkout, and the harness now refuses the second one.**
-In a serial run `${TID}` is the **empty string**, so every session addresses the *same* fixed
-table names in the *same* shared schemas — both sessions drop, recreate and truncate each other's
-fixtures mid-test. Service teardown compounds it: `ensure_up` registers only what it *started*, so
-a session that borrowed an already-running service has it destroyed, volume and all, when the
-owner finishes.
+Service teardown is why: `ensure_up` registers only what it *started*, so a session that
+borrowed an already-running service has it destroyed, volume and all, when the owner finishes.
 
-The failures this produces name the wrong thing every time — a unique-constraint violation, a
-missing table, a missing lookup row, in whichever module happened to be executing.
+The failures this produces name the wrong thing every time — a missing table, a missing
+lookup row, in whichever module happened to be executing.
 
 ```
 ERROR: another integration-test session is already running against this stack's services
@@ -180,7 +182,14 @@ mid-run leaves the file on disk with the lock free, and the next run proceeds. T
 "remove the stale lock" step, and there must never be one — see
 `test_session_guard_cannot_strand_future_runs_with_a_stale_file`.
 
-**The hermetic suite does not take it.** A session whose `-m` expression can select no
+**Only a session that needs a service takes it.** The lock is taken in
+`pytest_collection_finish`, once `-m`, `-k` and the plugin's own filters have run, and only when a
+selected item is marked `integration`, `docker` or a service. A run of unit tests alone (a project's
+hermetic gate that loads the plugin) neither waits for nor blocks a real session, and tears nothing
+down at session end; neither does a refused session. An xdist controller collects nothing, so it
+takes the lock in `pytest_configure`. A refusal exits 4 either way.
+
+**The hermetic suite keeps its state out of the shell's state directory.** A session whose `-m` expression can select no
 `integration` or `docker` item (the suite's own `-m 'not integration and not docker'`) touches no
 service, so `scripts/integration/conftest.py` points `SLT_STATE_DIR` at a temporary directory and
 drops `SLT_FRAMEWORK_HOME` and `INT_STACK_PREFIX` before the plugin's `pytest_configure` runs. A
@@ -197,6 +206,40 @@ variants keep one `${TID}`, so the grouping by service is what keeps their table
 stacks, give the second its own `INT_STACK_PREFIX` so it owns separate containers and state
 files. `INT_ALLOW_CONCURRENT_SESSIONS=1` bypasses the check for anyone who has read this and
 means it.
+
+### Per-worker Spanner emulators (`spanner_emulator: per_worker`)
+
+The emulator runs one read-write transaction at a time, so `requires: [spanner]` cases run in a
+serial pass. A case whose operator reaches Spanner only through `${SPANNER_GSQL_URL}`/
+`${SPANNER_PG_URL}` (DatabaseJdbcWriter, ExternalCacheOp) can opt in with
+`spanner_emulator: per_worker`. It then carries the `spanner_per_worker` marker beside `spanner`,
+and the split becomes `-m "integration and (not spanner or spanner_per_worker)"` in parallel, then
+`-m "integration and spanner and not spanner_per_worker"` serially.
+
+- **When.** Only in xdist worker `gw<N>` under `SLT_PARALLEL=1` (`inttest/spanner_worker.py`, on
+  the live engine's `livetest/spanner_worker.py`). Serial runs, console subprocesses without xdist
+  and perf runs use the stack's emulator. With `INT_SPANNER_HOST` or `INT_SPANNER_CREDENTIALS` set,
+  the case fails, naming the serial pass.
+- **What.** `services/spanner/compose.yaml` brought up as project and container
+  `<INT_STACK_PREFIX->int-spanner-gw<N>`, gRPC on `INT_SPANNER_WORKER_GRPC_BASE_PORT` + N (19310)
+  and REST on `INT_SPANNER_WORKER_REST_BASE_PORT` + N (19410), with its own instance and
+  `gsql`/`pgdb` databases. The `${SPANNER_*}` tokens and the admin clients follow those ports;
+  the stack's `int-spanner` is not provisioned for the case.
+- **Refused at load.** Without `requires: [spanner]`, in a perf case, and for an `op:`/`udf:` module
+  named as a Spanner reader or writer (`SpannerCdcReader`, ...): an operator on Google's client may
+  read the JVM-wide `SPANNER_EMULATOR_HOST` instead of the emulator its properties name.
+- **Ownership.** Run-owned and throwaway, under `SLT_INFRA_OWNERSHIP=shared` too. It is not in
+  `.int-services-up.json` and the controller's teardown never sees it. A machine-wide lock on its
+  gRPC port (`.slt-spanner-worker-port-<port>.lock`, the live engine's, held until the worker's
+  session ends) keeps any other run off it; a second run on the machine needs its own base ports,
+  or its cases fail naming the lock.
+- **Teardown.** The worker removes its emulator (`docker compose down -v` of that project only) when
+  its session finishes, whatever `INT_KEEP_SERVICES` says; a failed removal fails the session. A
+  worker that dies leaves it; the next bring-up on that port removes it first, under the lock.
+
+The engine never sets `SPANNER_EMULATOR_HOST` for the process: the admin clients and the
+`spanner_client` fixture set it only while Google's client is built, then restore it. The harness
+JVM therefore inherits only what the shell sets.
 
 ### ⚠ A tier REBUILDS the operator module — do not build it yourself while one runs
 
