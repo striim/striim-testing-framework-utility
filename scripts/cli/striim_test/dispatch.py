@@ -805,10 +805,11 @@ def cmd_run(args, origins) -> int:
     for t, p in tiers:
         if t == "live" and not args.dry_run:
             from livetest import striim_provision as _sp
-            striim_env({**os.environ, **location_env(ctx)})
-            err = _sp.ensure_release_striim_source()
-            if err:
-                raise CliError(CONFIG, err)
+            if _sp.is_verified_release_tree(_sp._repo_root()):
+                striim_env({**os.environ, **location_env(ctx)})
+                err = _sp.ensure_release_striim_source()
+                if err:
+                    raise CliError(CONFIG, err)
         o = run_tier(ctx, t, p, label=t, cases=cases, collect_only=args.dry_run,
                      parallel=args.parallel, keep=args.keep_resources)
         if args.dry_run:
