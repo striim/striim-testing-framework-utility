@@ -14,17 +14,18 @@ import sys
 from pathlib import Path
 
 from striim_test_launcher.errors import CONFIG, LauncherError
-from striim_test_launcher.project_binding import (
-    BoundProject,
-    check_write_locations,
-    effective_teradata_opt_in,
-)
+from striim_test_launcher.project_binding import BoundProject, check_write_locations
 
 BOOTSTRAP_ENV = "_STRIIM_TEST_LAUNCHER_BOOTSTRAP"
 
 
 def _err(message: str) -> None:
     print(f"striim-test: error: {message}", file=sys.stderr)
+
+
+def _norm_teradata(value: str | None) -> str:
+    raw = (value or "").strip()
+    return "0" if raw in ("", "0") else raw
 
 
 def main() -> int:
@@ -40,7 +41,11 @@ def main() -> int:
 
     command = spec["command"]
     target_module = spec["module"]
-    module_argv = list(spec["moduleArgv"])
+    # Command arguments travel via normal argv after "--", never serialized into BOOTSTRAP_ENV.
+    if len(sys.argv) >= 2 and sys.argv[1] == "--":
+        module_argv = list(sys.argv[2:])
+    else:
+        module_argv = list(sys.argv[1:])
     caller_cwd = Path(spec["cwd"]).resolve()
     protected_roots = [Path(p).resolve() for p in spec["protectedRoots"]]
     manifest_raw = spec.get("manifest")
@@ -59,7 +64,7 @@ def main() -> int:
 
             try:
                 proj = live_project.load_project(manifest_path)
-            except Exception as exc:
+            except (live_paths.PathConfigError, live_project.ProjectError, live_project.LayoutError) as exc:
                 raise LauncherError(str(exc)) from exc
             if proj is None or proj.state_dir is None:
                 raise LauncherError(
@@ -82,24 +87,38 @@ def main() -> int:
             )
 
             # Verify effective Teradata opt-in computed by clone matches what the launcher keyed on.
-            clone_td = (live_paths.setting("SLT_TERADATA_JDBC", os.environ) or "").strip()
-            launcher_td = effective_teradata_opt_in(os.environ, project_root)
-            if expected_teradata is not None and clone_td != expected_teradata and launcher_td != expected_teradata:
+            # Catch clone configuration errors (such as missing SLT_SERVICES_DIR) and keep exit 2.
+            try:
+                clone_td = (live_paths.setting("SLT_TERADATA_JDBC", os.environ) or "").strip()
+            except (live_paths.PathConfigError, live_project.ProjectError, live_project.LayoutError) as exc:
+                raise LauncherError(str(exc)) from exc
+            if expected_teradata is not None and _norm_teradata(clone_td) != _norm_teradata(expected_teradata):
                 raise LauncherError(
-                    f"SLT_TERADATA_JDBC changed during launch ({expected_teradata!r} -> {clone_td!r}); retry"
+                    f"SLT_TERADATA_JDBC mismatch between launcher ({expected_teradata!r}) and "
+                    f"clone ({clone_td!r}); retry"
                 )
 
             # Maintenance commands import livetest.plugin / preflight which freeze SLT_LIVE_CASES
             # at import time. Export the manifest's case roots (including extra live roots) BEFORE
-            # those modules are imported.
+            # those modules are imported. For projects declaring no live suite (and no explicit
+            # SLT_LIVE_CASES), point at an empty directory under .state so livetest.plugin never
+            # falls back to bundled regressions while service-only actions still work.
             if command in ("service", "ledger", "preflight"):
+                expected_state.mkdir(parents=True, exist_ok=True)
+                os.environ["SLT_STATE_DIR"] = str(expected_state)
                 if "live" in proj.suites:
                     live_roots = [proj.suites["live"], *proj.extra_suites.get("live", ())]
                     os.environ["SLT_LIVE_CASES"] = os.pathsep.join(str(p) for p in live_roots)
+                elif not (os.environ.get("SLT_LIVE_CASES") or "").strip():
+                    empty_live = expected_state / ".empty-live-cases"
+                    empty_live.mkdir(parents=True, exist_ok=True)
+                    os.environ["SLT_LIVE_CASES"] = str(empty_live)
                 if "integration" in proj.suites:
                     os.environ["SLT_INT_CASES"] = str(proj.suites["integration"])
-                expected_state.mkdir(parents=True, exist_ok=True)
-                os.environ["SLT_STATE_DIR"] = str(expected_state)
+                elif not (os.environ.get("SLT_INT_CASES") or "").strip():
+                    empty_int = expected_state / ".empty-int-cases"
+                    empty_int.mkdir(parents=True, exist_ok=True)
+                    os.environ["SLT_INT_CASES"] = str(empty_int)
             elif command in ("run", "list"):
                 # Bind state for run and list so C2 project runners inherit target's .state
                 # (not a caller's stale SLT_STATE_DIR), while keeping doctor read-only on first run.

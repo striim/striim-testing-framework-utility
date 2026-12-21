@@ -28,6 +28,8 @@ from striim_test_launcher.project_binding import (
     effective_teradata_opt_in,
     resolve_against,
     resolve_case_records,
+    resolve_framework_dotenv,
+    resolve_lock_dir,
 )
 
 _ALL_COMMANDS = ("list", "run", "doctor", "fetch", "service", "ledger", "preflight")
@@ -216,14 +218,14 @@ def _resolve_plan(
         )
         key_dir: Path | str = bound.root
         installer_digest = effective_installer_digest(base_env, caller_cwd, bound.root)
-        teradata_opt_in = effective_teradata_opt_in(base_env, bound.root)
+        teradata_opt_in = effective_teradata_opt_in(base_env, bound.root, caller_cwd)
     elif command in ("service", "ledger", "preflight"):
         raw_targets, rest_no_targets = _extract_option(rest, "targets", remove=True)
         bound = bind_project(raw_targets, base_env, caller_cwd)
         forwarded = rest_no_targets
         key_dir = bound.root
         installer_digest = effective_installer_digest(base_env, caller_cwd, bound.root)
-        teradata_opt_in = effective_teradata_opt_in(base_env, bound.root)
+        teradata_opt_in = effective_teradata_opt_in(base_env, bound.root, caller_cwd)
     else:
         bound = None
         forwarded = list(rest)
@@ -271,6 +273,12 @@ def _resolve_plan(
     child_env["PYTHONDONTWRITEBYTECODE"] = "1"
     child_env["PYTHONPATH"] = _build_pythonpath(work_dir, base_env.get("PYTHONPATH"))
     child_env["SLT_FRAMEWORK_HOME"] = str(work_dir.resolve())
+    resolved_lock_dir = resolve_lock_dir(base_env, caller_cwd, protected_roots)
+    if resolved_lock_dir is not None:
+        child_env["SLT_LOCK_DIR"] = resolved_lock_dir
+    resolved_fw_dotenv = resolve_framework_dotenv(base_env, caller_cwd)
+    if resolved_fw_dotenv is not None:
+        child_env["SLT_FRAMEWORK_DOTENV"] = str(resolved_fw_dotenv)
     if bound is not None:
         child_env["SLT_PROJECT_ROOT"] = str(bound.root)
         child_env["GOLD_TARGETS"] = str(bound.manifest)
@@ -280,12 +288,12 @@ def _resolve_plan(
         if command in ("run", "list", "service", "ledger", "preflight"):
             child_env["SLT_STATE_DIR"] = str(bound.state_dir)
 
+    # Pass only fixed scalar fields via BOOTSTRAP_ENV; command arguments travel as normal argv.
     bootstrap_spec = {
         "command": command,
         "cwd": str(caller_cwd),
         "manifest": str(bound.manifest) if bound is not None else None,
         "module": target_module,
-        "moduleArgv": module_argv,
         "protectedRoots": [str(p.resolve()) for p in protected_roots],
         "teradataOptIn": teradata_opt_in,
     }
@@ -340,7 +348,7 @@ def launch(
         return OK
 
     # Deferred POSIX import so native Windows fails cleanly at check_supported_platform above.
-    from striim_test_launcher.lease import WorkingCopyLease, lease_timeout, supervise_child
+    from striim_test_launcher.lease import LEASE_FD_ENV, WorkingCopyLease, lease_timeout
 
     base_env = dict(os.environ if env is None else env)
     caller_cwd = Path.cwd().resolve() if cwd is None else Path(cwd).resolve()
@@ -378,7 +386,8 @@ def launch(
             plan = fresh
             break
         except BaseException:
-            lease_obj.release()
+            if lease_obj is not None:
+                lease_obj.release()
             raise
     else:
         raise LauncherError(
@@ -402,8 +411,17 @@ def launch(
             lease_obj.release()
             return OK if res is None else int(res)
 
-        bootstrap_argv = [sys.executable, "-P", "-m", "striim_test_launcher._child_bootstrap"]
-        return supervise_child(bootstrap_argv, plan["child_env"], lease_obj)
+        fd = lease_obj.prepare_for_exec()
+        plan["child_env"][LEASE_FD_ENV] = str(fd)
+        bootstrap_argv = [
+            sys.executable,
+            "-P",
+            "-m",
+            "striim_test_launcher._child_bootstrap",
+            "--",
+            *plan["module_argv"],
+        ]
+        os.execve(sys.executable, bootstrap_argv, plan["child_env"])
     except BaseException:
         lease_obj.release()
         raise

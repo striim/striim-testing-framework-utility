@@ -12,17 +12,6 @@ import yaml
 from striim_test_launcher.errors import LauncherError
 
 _OFF_VALUES = frozenset({"off", "0", "false", "no"})
-# Framework-owned subdirectories under <project>/.state that must never redirect into protected trees.
-_STATE_SUBPATHS = (
-    "runs",
-    "lifecycle",
-    "lifecycle/ledgers",
-    ".slt-op-jars",
-    "services",
-    "services/live",
-    "services/integration",
-    ".perf-results",
-)
 
 
 @dataclass(frozen=True)
@@ -82,9 +71,24 @@ def _lane_key(key: str) -> bool:
     )
 
 
-def effective_teradata_opt_in(env: dict[str, str], project_root: Path | None) -> str:
-    """Resolve effective ``SLT_TERADATA_JDBC`` across shell > project ``.env`` > ``machine.env``
-    with the same precedence as ``livetest.paths.setting('SLT_TERADATA_JDBC')``."""
+def resolve_framework_dotenv(env: dict[str, str], cwd: Path | None = None) -> Path | None:
+    """Resolve ``SLT_FRAMEWORK_DOTENV`` (process env only, mirroring ``livetest.paths.dotenv_path``)."""
+    raw = (env.get("SLT_FRAMEWORK_DOTENV") or "").strip()
+    if not raw:
+        return None
+    p = Path(raw).expanduser()
+    if not p.is_absolute() and cwd is not None:
+        p = cwd / p
+    return p.resolve()
+
+
+def effective_teradata_opt_in(
+    env: dict[str, str],
+    project_root: Path | None,
+    cwd: Path | None = None,
+) -> str:
+    """Resolve effective ``SLT_TERADATA_JDBC`` across shell > project ``.env`` >
+    ``SLT_FRAMEWORK_DOTENV`` > ``machine.env`` matching ``livetest.service_env.values``."""
     shell_val = (env.get("SLT_TERADATA_JDBC") or "").strip()
     if shell_val:
         return shell_val
@@ -92,6 +96,11 @@ def effective_teradata_opt_in(env: dict[str, str], project_root: Path | None) ->
         proj_val = (read_dotenv(project_root / ".env").get("SLT_TERADATA_JDBC") or "").strip()
         if proj_val:
             return proj_val
+    clone_dotenv = resolve_framework_dotenv(env, cwd)
+    if clone_dotenv is not None:
+        clone_val = (read_dotenv(clone_dotenv).get("SLT_TERADATA_JDBC") or "").strip()
+        if clone_val:
+            return clone_val
     mpath = _machine_env_path(env)
     mach_vals = read_dotenv(mpath)
     if not _lane_key("SLT_TERADATA_JDBC"):
@@ -179,7 +188,7 @@ def effective_installer_digest(
     """Digest of the effective Striim installer inputs that participate in the working-copy key."""
     manifest_raw = (env.get("SLT_STRIIM_DEPS_MANIFEST") or "").strip()
     url_raw = (env.get("SLT_STRIIM_PACKAGES_URL") or "").strip()
-    teradata_raw = effective_teradata_opt_in(env, project_root)
+    teradata_raw = effective_teradata_opt_in(env, project_root, cwd)
     version_raw = (env.get("STRIIM_VERSION") or "").strip()
 
     parts: list[str] = []
@@ -238,13 +247,56 @@ def check_framework_home_conflict(
                 )
 
 
-def check_lock_dir(env: dict[str, str], cwd: Path, protected_roots: list[Path]) -> None:
-    """Refuse an explicit ``SLT_LOCK_DIR`` that resolves inside protected launcher/working trees."""
+def resolve_lock_dir(
+    env: dict[str, str],
+    cwd: Path,
+    protected_roots: list[Path],
+) -> str | None:
+    """Resolve explicit ``SLT_LOCK_DIR`` against caller cwd, refuse protected targets, and
+    return the absolute path to export (or ``None`` when unset)."""
     if "SLT_LOCK_DIR" not in env:
-        return
+        return None
     raw = (env.get("SLT_LOCK_DIR") or "").strip()
     target = resolve_against(raw, cwd) if raw else cwd.resolve()
     check_not_protected(target, "SLT_LOCK_DIR", protected_roots)
+    return str(target)
+
+
+def check_lock_dir(env: dict[str, str], cwd: Path, protected_roots: list[Path]) -> None:
+    """Refuse an explicit ``SLT_LOCK_DIR`` that resolves inside protected launcher/working trees."""
+    resolve_lock_dir(env, cwd, protected_roots)
+
+
+def _scan_symlinks_within_depth(
+    root: Path,
+    label: str,
+    protected_roots: list[Path],
+    *,
+    max_depth: int = 2,
+) -> None:
+    """Refuse any symlink at ``root`` or within ``max_depth`` levels below it that resolves
+    into a protected root (``followlinks=False``). Legitimate external targets remain allowed."""
+    check_not_protected(root, label, protected_roots)
+    if not root.is_dir():
+        return
+
+    def _walk(current: Path, rel_label: str, depth: int) -> None:
+        if depth > max_depth:
+            return
+        try:
+            with os.scandir(current) as it:
+                entries = list(it)
+        except OSError:
+            return
+        for entry in entries:
+            entry_path = Path(entry.path)
+            entry_label = f"{rel_label}/{entry.name}"
+            if entry.is_symlink():
+                check_not_protected(entry_path, entry_label, protected_roots)
+            elif depth < max_depth and entry.is_dir(follow_symlinks=False):
+                _walk(entry_path, entry_label, depth + 1)
+
+    _walk(root, label, 1)
 
 
 def check_state_dir_overrides(
@@ -286,21 +338,7 @@ def check_write_locations(
 
     if check_state_children:
         raw_state = bound.root / ".state"
-        check_not_protected(raw_state, "stateDir", protected_roots)
-        for sub in _STATE_SUBPATHS:
-            cand = raw_state / sub
-            check_not_protected(cand, f"stateDir/{sub}", protected_roots)
-        # Also check existing immediate children under materialized services workspaces.
-        for tier in ("live", "integration"):
-            svc_tier = raw_state / "services" / tier
-            if svc_tier.is_dir():
-                try:
-                    for entry in svc_tier.iterdir():
-                        check_not_protected(
-                            entry, f"stateDir/services/{tier}/{entry.name}", protected_roots
-                        )
-                except OSError:
-                    pass
+        _scan_symlinks_within_depth(raw_state, "stateDir", protected_roots, max_depth=2)
 
     # Check default .local-evidence location when records aren't explicitly off.
     raw_rec = (env.get("SLT_CASE_RECORDS") or "").strip()
@@ -308,13 +346,8 @@ def check_write_locations(
         if raw_rec:
             check_not_protected(resolve_against(raw_rec, cwd), "SLT_CASE_RECORDS", protected_roots)
         else:
-            check_not_protected(
-                bound.root / ".local-evidence", ".local-evidence", protected_roots
-            )
-            check_not_protected(
-                bound.root / ".local-evidence" / "case-records",
-                "default SLT_CASE_RECORDS",
-                protected_roots,
+            _scan_symlinks_within_depth(
+                bound.root / ".local-evidence", ".local-evidence", protected_roots, max_depth=1
             )
 
 
