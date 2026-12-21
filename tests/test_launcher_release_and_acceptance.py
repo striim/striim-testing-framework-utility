@@ -46,8 +46,9 @@ def _clean_sub_env(extra: dict[str, str] | None = None) -> dict[str, str]:
 
 def _install_wheel_offline_venv(wheel_path: Path, venv_dir: Path) -> Path:
     """Create a fresh venv outside the checkout, link third-party runtime deps from the
-    current venv (excluding any editable/framework packages), and install the built wheel."""
-    venv.create(venv_dir, with_pip=False, symlinks=True)
+    current venv (excluding any editable/framework packages), and install the built wheel
+    with pip offline so pip itself generates the console script from entry_points.txt."""
+    venv.create(venv_dir, with_pip=True, symlinks=True)
     py = venv_dir / "bin" / "python"
     site_dest = Path(
         subprocess.check_output(
@@ -64,6 +65,11 @@ def _install_wheel_offline_venv(wheel_path: Path, venv_dir: Path) -> Path:
         "livetest",
         "inttest",
         "striim_test",
+        "pip",
+        "setuptools",
+        "wheel",
+        "_distutils_hack",
+        "pkg_resources",
     )
     for entry in sorted(site_src.iterdir()):
         low = entry.name.lower()
@@ -75,29 +81,27 @@ def _install_wheel_offline_venv(wheel_path: Path, venv_dir: Path) -> Path:
         if not target.exists() and not target.is_symlink():
             target.symlink_to(entry)
 
-    # Install the wheel itself (no pip/network needed): extract wheel contents + console script.
-    with zipfile.ZipFile(wheel_path, "r") as zf:
-        for member in zf.infolist():
-            dest = site_dest / member.filename
-            if member.is_dir():
-                dest.mkdir(parents=True, exist_ok=True)
-                continue
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(zf.read(member))
-
-    script = venv_dir / "bin" / "striim-test"
-    # Use the standard POSIX /bin/sh trampoline so venv paths containing spaces execute cleanly.
-    script.write_text(
-        "#!/bin/sh\n"
-        f"'''exec' {shlex.quote(str(py))} \"$0\" \"$@\"\n"
-        "' '''\n"
-        "import sys\n"
-        "from striim_test_launcher.cli import main\n"
-        "if __name__ == '__main__':\n"
-        "    raise SystemExit(main())\n",
-        encoding="utf-8",
+    install = subprocess.run(
+        [
+            str(py),
+            "-m",
+            "pip",
+            "install",
+            "--no-deps",
+            "--no-index",
+            "--no-build-isolation",
+            "--disable-pip-version-check",
+            "-q",
+            str(wheel_path),
+        ],
+        env=_clean_sub_env(),
+        capture_output=True,
+        text=True,
+        timeout=60,
     )
-    script.chmod(0o755)
+    assert install.returncode == 0, f"pip install failed:\n{install.stdout}\n{install.stderr}"
+    script = venv_dir / "bin" / "striim-test"
+    assert script.is_file(), f"pip did not generate console script at {script}"
     return script
 
 
@@ -199,7 +203,10 @@ def test_wheel_acceptance_consumer_template_list_and_doctor(installed_cli, tmp_p
     shutil.copytree(REPO / "templates" / "consumer-repo", consumer)
     xdg = tmp_path / "xdg data dir"
     locks = tmp_path / "slt locks"
+    # Unset PYTHONDONTWRITEBYTECODE so only the launcher's own suppression prevents .pyc writes.
     env = _clean_sub_env({"XDG_DATA_HOME": str(xdg), "SLT_LOCK_DIR": str(locks)})
+    env.pop("PYTHONDONTWRITEBYTECODE", None)
+    assert "PYTHONDONTWRITEBYTECODE" not in env
 
     r_list = subprocess.run(
         [str(installed_cli), "list", "--targets", "gold-targets.yaml"],
@@ -540,6 +547,10 @@ def test_real_wheel_two_projects_run_concurrently_and_missing_targets_exits_2(in
 
 # --- clone parity vs 5737620 ----------------------------------------------------------------
 
+_HEX32_RE = re.compile(r"^[0-9a-f]{32}$")
+_VOLATILE_HEX32_KEYS = frozenset({"SLT_INVOCATION_ID", "invocationId"})
+
+
 def _normalize_text(text: str, *, clone_root: Path, proj_root: Path, run_dir: Path | None = None) -> str:
     s = text.replace(sys.executable, "<PYTHON>")
     s = s.replace(str(Path(sys.executable).resolve()), "<PYTHON>")
@@ -548,16 +559,48 @@ def _normalize_text(text: str, *, clone_root: Path, proj_root: Path, run_dir: Pa
     if run_dir is not None:
         s = s.replace(run_dir.name, "<RUN_EPOCH>")
     s = re.sub(r"\d{8}T\d{6}Z-[0-9a-f]{8}", "<RUN_EPOCH>", s)
-    s = re.sub(r"[0-9a-f]{32}", "<UUID>", s)
     return s
 
 
-def _normalize_json(obj, *, clone_root: Path, proj_root: Path):
+def _normalize_json(
+    obj,
+    *,
+    clone_root: Path,
+    proj_root: Path,
+    expected_version: str | None = None,
+    key_path: tuple[str, ...] = (),
+):
     if isinstance(obj, dict):
-        return {k: _normalize_json(v, clone_root=clone_root, proj_root=proj_root) for k, v in obj.items()}
+        return {
+            k: _normalize_json(
+                v,
+                clone_root=clone_root,
+                proj_root=proj_root,
+                expected_version=expected_version,
+                key_path=(*key_path, k),
+            )
+            for k, v in obj.items()
+        }
     if isinstance(obj, list):
-        return [_normalize_json(v, clone_root=clone_root, proj_root=proj_root) for v in obj]
+        return [
+            _normalize_json(
+                v,
+                clone_root=clone_root,
+                proj_root=proj_root,
+                expected_version=expected_version,
+                key_path=key_path,
+            )
+            for v in obj
+        ]
     if isinstance(obj, str):
+        leaf = key_path[-1] if key_path else ""
+        if leaf in _VOLATILE_HEX32_KEYS and _HEX32_RE.fullmatch(obj):
+            return "<INVOCATION_ID>"
+        if key_path == ("version",) and expected_version is not None:
+            assert obj == expected_version, (
+                f"identity.version {obj!r} != checkout pyproject.toml version {expected_version!r}"
+            )
+            return "<RELEASE_VERSION>"
         return _normalize_text(obj, clone_root=clone_root, proj_root=proj_root)
     return obj
 
@@ -577,83 +620,55 @@ def _run_clone(clone_root: Path, argv: list[str], cwd: Path, locks: Path):
     )
 
 
-@pytest.mark.git_checkout
-def test_clone_parity_against_baseline_5737620(tmp_path):
-    """Normalized comparison of clone outputs (help, errors, exit codes, run records, guard,
-    child env, doctor) between current HEAD clone and baseline commit 5737620."""
-    check = subprocess.run(
-        ["git", "-C", str(REPO), "rev-parse", "--verify", "--quiet", f"{BASELINE_COMMIT}^{{commit}}"],
+def _collect_clone_parity_snapshot(clone_root: Path, proj: Path, locks: Path) -> dict:
+    """Run list, run --dry-run, doctor, and dispatch.child_env on ``clone_root`` and return
+    raw and normalized snapshots (comparing manifest SHA-256 intact and checking version)."""
+    expected_version = release.read_version((clone_root / "pyproject.toml").read_text(encoding="utf-8"))
+    shutil.copytree(REPO / "templates" / "consumer-repo", proj)
+    (proj / ".env").write_text(
+        "SLT_INFRA_OWNERSHIP=shared\nSLT_KEEP_SERVICES=1\n", encoding="utf-8"
+    )
+    r_list = _run_clone(clone_root, ["list", "--targets", "gold-targets.yaml"], proj, locks)
+    run_dirs = sorted((proj / ".state" / "runs").iterdir())
+    assert len(run_dirs) == 1
+    rd = run_dirs[0]
+
+    r_dry = _run_clone(clone_root, ["run", "--dry-run", "--targets", "gold-targets.yaml"], proj, locks)
+    r_doc = _run_clone(clone_root, ["doctor", "--targets", "gold-targets.yaml"], proj, locks)
+
+    pypath = os.pathsep.join(
+        str(clone_root / p) for p in ("scripts/cli", "scripts/live", "scripts/integration")
+    )
+    child_probe = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import json; from striim_test import _bootstrap, dispatch; "
+            "o = _bootstrap.check_provenance(); "
+            f"env = dispatch.child_env(o, base={{}}, location={{'SLT_PROJECT_ROOT': {str(proj)!r}}}); "
+            "print(json.dumps(env, sort_keys=True))",
+        ],
+        cwd=proj,
+        env=_clean_sub_env({"PYTHONPATH": pypath, "SLT_LOCK_DIR": str(locks)}),
         capture_output=True,
         text=True,
         timeout=30,
     )
-    if check.returncode != 0:
-        pytest.skip(f"baseline commit {BASELINE_COMMIT} not present in git history")
+    assert child_probe.returncode == 0, child_probe.stderr
 
-    base_clone = tmp_path / "baseline-clone"
-    base_clone.mkdir()
-    archive = subprocess.run(
-        ["git", "-C", str(REPO), "archive", "--format=tar", BASELINE_COMMIT],
-        capture_output=True,
-        check=True,
-        timeout=60,
-    )
-    with tarfile.open(fileobj=__import__("io").BytesIO(archive.stdout), mode="r:") as tf:
-        tf.extractall(base_clone, filter="data")
-
-    locks = tmp_path / "locks"
-
-    # 1. Help & error text + exit codes
-    for argv in (["--help"], ["list", "--help"], ["run", "--help"], ["doctor", "--help"], ["bogus-cmd"]):
-        r_base = _run_clone(base_clone, argv, tmp_path, locks)
-        r_curr = _run_clone(REPO, argv, tmp_path, locks)
-        assert r_curr.returncode == r_base.returncode, argv
-        assert r_curr.stdout == r_base.stdout, argv
-        assert r_curr.stderr == r_base.stderr, argv
-
-    # 2. List, run --dry-run, doctor, run records, guard values, and child env
-    snapshots = {}
-    for label, clone_root in (("baseline", base_clone), ("current", REPO)):
-        proj = tmp_path / f"proj-{label}"
-        shutil.copytree(REPO / "templates" / "consumer-repo", proj)
-        (proj / ".env").write_text(
-            "SLT_INFRA_OWNERSHIP=shared\nSLT_KEEP_SERVICES=1\n", encoding="utf-8"
-        )
-        r_list = _run_clone(clone_root, ["list", "--targets", "gold-targets.yaml"], proj, locks)
-        run_dirs = sorted((proj / ".state" / "runs").iterdir())
-        assert len(run_dirs) == 1
-        rd = run_dirs[0]
-
-        r_dry = _run_clone(clone_root, ["run", "--dry-run", "--targets", "gold-targets.yaml"], proj, locks)
-        r_doc = _run_clone(clone_root, ["doctor", "--targets", "gold-targets.yaml"], proj, locks)
-
-        # Child env comparison via dispatch.child_env
-        pypath = os.pathsep.join(
-            str(clone_root / p) for p in ("scripts/cli", "scripts/live", "scripts/integration")
-        )
-        child_probe = subprocess.run(
-            [
-                sys.executable,
-                "-c",
-                "import json; from striim_test import _bootstrap, dispatch; "
-                "o = _bootstrap.check_provenance(); "
-                f"env = dispatch.child_env(o, base={{}}, location={{'SLT_PROJECT_ROOT': {str(proj)!r}}}); "
-                "print(json.dumps(env, sort_keys=True))",
-            ],
-            cwd=proj,
-            env=_clean_sub_env({"PYTHONPATH": pypath, "SLT_LOCK_DIR": str(locks)}),
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        assert child_probe.returncode == 0, child_probe.stderr
-
-        snapshots[label] = {
+    raw_identity = json.loads((rd / "identity.json").read_text())
+    return {
+        "raw_identity": raw_identity,
+        "expected_version": expected_version,
+        "normalized": {
             "list_rc": r_list.returncode,
             "list_out": _normalize_text(r_list.stdout, clone_root=clone_root, proj_root=proj, run_dir=rd),
             "list_err": _normalize_text(r_list.stderr, clone_root=clone_root, proj_root=proj, run_dir=rd),
             "identity": _normalize_json(
-                json.loads((rd / "identity.json").read_text()), clone_root=clone_root, proj_root=proj
+                raw_identity,
+                clone_root=clone_root,
+                proj_root=proj,
+                expected_version=expected_version,
             ),
             "outcome": _normalize_json(
                 json.loads((rd / "outcome.json").read_text()), clone_root=clone_root, proj_root=proj
@@ -671,6 +686,80 @@ def test_clone_parity_against_baseline_5737620(tmp_path):
             "child_env": _normalize_json(
                 json.loads(child_probe.stdout), clone_root=clone_root, proj_root=proj
             ),
-        }
+        },
+    }
 
-    assert snapshots["current"] == snapshots["baseline"]
+
+def _export_commit_to_dir(commit: str, dest: Path) -> None:
+    dest.mkdir(parents=True, exist_ok=True)
+    archive = subprocess.run(
+        ["git", "-C", str(REPO), "archive", "--format=tar", commit],
+        capture_output=True,
+        check=True,
+        timeout=60,
+    )
+    with tarfile.open(fileobj=__import__("io").BytesIO(archive.stdout), mode="r:") as tf:
+        tf.extractall(dest, filter="data")
+
+
+@pytest.mark.git_checkout
+def test_clone_parity_against_baseline_5737620(tmp_path):
+    """Normalized comparison of clone outputs (help, errors, exit codes, run records, guard,
+    child env, doctor) between current HEAD clone and baseline commit 5737620."""
+    check = subprocess.run(
+        ["git", "-C", str(REPO), "rev-parse", "--verify", "--quiet", f"{BASELINE_COMMIT}^{{commit}}"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if check.returncode != 0:
+        pytest.skip(f"baseline commit {BASELINE_COMMIT} not present in git history")
+
+    base_clone = tmp_path / "baseline-clone"
+    _export_commit_to_dir(BASELINE_COMMIT, base_clone)
+    locks = tmp_path / "locks"
+
+    # 1. Help & error text + exit codes
+    for argv in (["--help"], ["list", "--help"], ["run", "--help"], ["doctor", "--help"], ["bogus-cmd"]):
+        r_base = _run_clone(base_clone, argv, tmp_path, locks)
+        r_curr = _run_clone(REPO, argv, tmp_path, locks)
+        assert r_curr.returncode == r_base.returncode, argv
+        assert r_curr.stdout == r_base.stdout, argv
+        assert r_curr.stderr == r_base.stderr, argv
+
+    # 2. List, run --dry-run, doctor, run records, guard values, and child env
+    base_snap = _collect_clone_parity_snapshot(base_clone, tmp_path / "proj-baseline", locks)
+    curr_snap = _collect_clone_parity_snapshot(REPO, tmp_path / "proj-current", locks)
+
+    # Manifest SHA-256 is preserved verbatim (never collapsed to a placeholder).
+    assert re.fullmatch(r"[0-9a-f]{64}", curr_snap["normalized"]["identity"]["manifest"]["sha256"])
+    assert curr_snap["normalized"] == base_snap["normalized"]
+
+    # Mutation 1: replacing manifest SHA-256 with 64 zeros MUST fail parity comparison.
+    mutated_identity = json.loads(json.dumps(curr_snap["raw_identity"]))
+    mutated_identity["manifest"]["sha256"] = "0" * 64
+    mutated_norm = _normalize_json(
+        mutated_identity,
+        clone_root=REPO,
+        proj_root=tmp_path / "proj-current",
+        expected_version=curr_snap["expected_version"],
+    )
+    assert mutated_norm != base_snap["normalized"]["identity"]
+
+    # Mutation 2: bumping all 7 version files on a clean export to 0.3.3 MUST pass parity
+    # (identity.version matches 0.3.3 before normalization, and everything else matches baseline).
+    bumped_clone = tmp_path / "bumped-clone"
+    _export_commit_to_dir("HEAD", bumped_clone)
+    next_version = "0.3.3"
+    for rel in (*release.PYPROJECTS, release.LAUNCHER_PYPROJECT):
+        p = bumped_clone / rel
+        p.write_text(release.set_version(p.read_text(encoding="utf-8"), next_version), encoding="utf-8")
+    for rel in release.RUNTIME_VERSIONS:
+        p = bumped_clone / rel
+        p.write_text(
+            release.set_runtime_version(p.read_text(encoding="utf-8"), next_version),
+            encoding="utf-8",
+        )
+    bumped_snap = _collect_clone_parity_snapshot(bumped_clone, tmp_path / "proj-bumped", locks)
+    assert bumped_snap["raw_identity"]["version"] == next_version
+    assert bumped_snap["normalized"] == base_snap["normalized"]

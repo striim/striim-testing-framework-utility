@@ -179,13 +179,29 @@ def test_user_data_root_linux_and_macos_layouts(tmp_path):
 def test_unsafe_archive_member_names_refused_before_extraction(tmp_path, bad_name):
     info = tarfile.TarInfo(name=bad_name)
     info.size = 1
+    info.mode = 0o644
     info.type = tarfile.REGTYPE
     data_dir = _make_bundle(
         tmp_path / "data", _minimal_framework_files(), extra_tar_members=[(info, b"x")]
     )
     bundle = inventory.load_bundle(data_dir)
+    # Include bad_name in the inventory map passed to validate_payload_archive so ONLY
+    # path validation (never "unlisted") can reject it.
+    entries_with_bad = dict(bundle.entries)
+    entries_with_bad[bad_name] = inventory.InventoryEntry(
+        path=bad_name,
+        sha256=hashlib.sha256(b"x").hexdigest(),
+        executable=False,
+    )
+    with pytest.raises(
+        errors.LauncherError, match=r"(unsafe|absolute|non-canonical|traversal)"
+    ):
+        inventory.validate_payload_archive(bundle.payload_path, entries_with_bad)
+
     work_dir = tmp_path / "work" / "proj"
-    with pytest.raises(errors.LauncherError):
+    with pytest.raises(
+        errors.LauncherError, match=r"(unsafe|absolute|non-canonical|traversal)"
+    ):
         inventory.extract_working_copy(bundle, work_dir)
     assert not work_dir.exists()
 
@@ -402,29 +418,55 @@ os.execve(
 
 def test_two_first_launches_at_once_serialize_cleanly(tmp_path):
     data_dir = _make_bundle(tmp_path / "data", _minimal_framework_files())
+    bundle = inventory.load_bundle(data_dir)
     proj = _make_project(tmp_path / "proj")
     xdg = tmp_path / "xdg"
+    rec1 = tmp_path / "rec1.json"
+    rec2 = tmp_path / "rec2.json"
 
-    script = f"""
-import sys
+    def _child_script(rec_path: Path) -> str:
+        return f"""
+import json, sys, time
 from pathlib import Path
 sys.path.insert(0, {str(LAUNCHER_DIR)!r})
 from striim_test_launcher.cli import launch
+def _hold(py, argv, env):
+    t0 = time.monotonic()
+    time.sleep(0.45)
+    t1 = time.monotonic()
+    Path({str(rec_path)!r}).write_text(json.dumps({{"start": t0, "end": t1, "home": env["SLT_FRAMEWORK_HOME"]}}))
+    return 0
 rc = launch(
     ["list", "--targets", {str(proj)!r}],
     env={{"XDG_DATA_HOME": {str(xdg)!r}, "STRIIM_TEST_LEASE_TIMEOUT": "10"}},
     cwd=Path({str(tmp_path)!r}),
     data_dir=Path({str(data_dir)!r}),
-    exec_fn=lambda py, argv, env: 0,
+    exec_fn=_hold,
 )
 raise SystemExit(rc)
 """
-    p1 = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    p2 = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+    p1 = subprocess.Popen([sys.executable, "-c", _child_script(rec1)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    p2 = subprocess.Popen([sys.executable, "-c", _child_script(rec2)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     o1, e1 = p1.communicate(timeout=20)
     o2, e2 = p2.communicate(timeout=20)
     assert p1.returncode == 0, e1
     assert p2.returncode == 0, e2
+
+    r1 = json.loads(rec1.read_text(encoding="utf-8"))
+    r2 = json.loads(rec2.read_text(encoding="utf-8"))
+    assert r1["home"] == r2["home"]
+    # Execution intervals inside the exclusive lease must not overlap.
+    assert r1["end"] <= r2["start"] + 0.02 or r2["end"] <= r1["start"] + 0.02, (r1, r2)
+
+    work_dirs = list((xdg / "striim-test").glob("*/work/*"))
+    assert len(work_dirs) == 1
+    work_dir = work_dirs[0]
+    assert work_dir.resolve() == Path(r1["home"]).resolve()
+    assert not list(work_dir.parent.glob(".staging-*"))
+    assert (work_dir / "LICENSE").is_file()
+    assert (work_dir / "scripts/live/livetest/plugin.py").is_file()
+    inventory.verify_working_copy(work_dir, bundle, allow_generated=False)
 
 
 def test_two_projects_get_distinct_working_copies_and_different_installers_change_key(tmp_path):
