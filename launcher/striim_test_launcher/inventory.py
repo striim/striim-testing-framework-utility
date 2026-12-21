@@ -1,0 +1,469 @@
+"""Payload validation, atomic extraction, and per-launch working-copy verification."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import secrets
+import shutil
+import stat
+import tarfile
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+
+from striim_test_launcher.errors import LauncherError
+
+INVENTORY_SCHEMA_VERSION = 1
+RELEASE_SCHEMA_VERSION = 1
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+
+# Closed census allowlist (paths the framework legitimately writes inside its own tree).
+_HARNESS_LOCK = "scripts/integration/java/.int-harness-build.lock"
+_HARNESS_TARGET_DIR = "scripts/integration/java/target"
+_HARNESS_JAR_RE = re.compile(r"^(?:original-)?inttest-harness.*\.jar$")
+_STRIIM_DEPS_DIR = "scripts/live/services/striim/images/striim/deps"
+_STRIIM_DEB_RE = re.compile(r"^striim-(?:dbms|node|agent|samples)-[A-Za-z0-9._-]+-Linux\.deb$")
+_STRIIM_ALLOWED_THIRD_PARTY_DEPS = frozenset({
+    "sqljdbc_6.0.8112.200_enu.tar.gz",
+    "mysql-connector-java-8.0.30.zip",
+    "vertica-jdbc-25.3.0-0.jar",
+    "jmx_prometheus_javaagent-0.16.1.jar",
+    "instantclient-basic-linux.x64-21.6.0.0.0dbru.zip",
+    "terajdbc-20.00.00.46.jar",
+})
+_STRIIM_IDENTITY_FILES = frozenset({
+    "scripts/live/services/striim/images/striim/files/slt-installer-identity.json",
+    "scripts/live/services/striim/images/striim/files/slt-optional-jars.json",
+})
+
+
+@dataclass(frozen=True)
+class InventoryEntry:
+    path: str
+    executable: bool
+    sha256: str
+
+
+@dataclass(frozen=True)
+class ReleaseBundle:
+    version: str
+    git_sha: str
+    built_from: str
+    payload_sha256: str
+    inventory_sha256: str
+    release_digest: str
+    payload_path: Path
+    inventory_path: Path
+    entries: dict[str, InventoryEntry]
+    expected_dirs: frozenset[str]
+
+
+def compute_release_digest(
+    version: str,
+    git_sha: str,
+    payload_sha256: str,
+    inventory_sha256: str,
+) -> str:
+    body = f"{version}\n{git_sha}\n{payload_sha256}\n{inventory_sha256}\n".encode("utf-8")
+    return hashlib.sha256(body).hexdigest()
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def validate_relative_path(raw: str, *, allow_trailing_slash: bool = False) -> str:
+    """Validate and normalize an archive/inventory path. Rejects unsafe paths."""
+    if not isinstance(raw, str) or not raw:
+        raise LauncherError(f"invalid payload entry name: {raw!r}")
+    if "\x00" in raw or "\\" in raw or any(ord(c) < 32 for c in raw):
+        raise LauncherError(f"unsafe payload entry name: {raw!r}")
+    if raw.startswith("/") or _DRIVE_RE.match(raw):
+        raise LauncherError(f"absolute payload entry name refused: {raw!r}")
+    cleaned = raw.rstrip("/") if allow_trailing_slash else raw
+    if not cleaned or cleaned in (".", ".."):
+        raise LauncherError(f"unsafe payload entry name: {raw!r}")
+    if cleaned.startswith("./") or "/./" in cleaned or cleaned.endswith("/."):
+        raise LauncherError(f"non-canonical payload entry name refused: {raw!r}")
+    if "//" in cleaned:
+        raise LauncherError(f"non-canonical payload entry name refused: {raw!r}")
+    parts = cleaned.split("/")
+    if any(p in ("", ".", "..") for p in parts):
+        raise LauncherError(f"path traversal in payload entry name refused: {raw!r}")
+    if PurePosixPath(cleaned).as_posix() != cleaned:
+        raise LauncherError(f"non-canonical payload entry name refused: {raw!r}")
+    return cleaned
+
+
+def _implied_dirs(paths: list[str]) -> set[str]:
+    dirs: set[str] = set()
+    for rel in paths:
+        parts = rel.split("/")
+        for i in range(1, len(parts)):
+            dirs.add("/".join(parts[:i]))
+    return dirs
+
+
+def _check_name_collisions(file_paths: list[str], extra_dirs: list[str] | None = None) -> set[str]:
+    """Reject duplicate paths, file/dir collisions, and case-insensitive collisions."""
+    seen_exact: set[str] = set()
+    seen_lower: dict[str, str] = {}
+    for p in file_paths:
+        if p in seen_exact:
+            raise LauncherError(f"duplicate payload entry refused: {p!r}")
+        seen_exact.add(p)
+        low = p.lower()
+        if low in seen_lower:
+            raise LauncherError(
+                f"case-colliding payload entries refused: {seen_lower[low]!r} and {p!r}"
+            )
+        seen_lower[low] = p
+
+    dirs = _implied_dirs(file_paths)
+    if extra_dirs:
+        dirs |= set(extra_dirs)
+
+    for d in sorted(dirs):
+        if d in seen_exact:
+            raise LauncherError(f"payload path is both a file and a directory: {d!r}")
+        low = d.lower()
+        if low in seen_lower and seen_lower[low] != d:
+            raise LauncherError(
+                f"case-colliding payload paths refused: {seen_lower[low]!r} and {d!r}"
+            )
+        seen_lower[low] = d
+    return dirs
+
+
+def _is_bytecode_rel(rel: str) -> bool:
+    parts = rel.split("/")
+    if "__pycache__" in parts:
+        return True
+    leaf = parts[-1]
+    return leaf.endswith((".pyc", ".pyo"))
+
+
+def load_bundle(data_dir: Path) -> ReleaseBundle:
+    """Load and cryptographically verify the installed release metadata and inventory."""
+    data_dir = Path(data_dir)
+    release_path = data_dir / "release.json"
+    inventory_path = data_dir / "inventory.json"
+    payload_path = data_dir / "payload.tar.gz"
+    for p in (release_path, inventory_path, payload_path):
+        if p.is_symlink() or not p.is_file():
+            raise LauncherError(
+                f"installed package data is missing or invalid: {p} (reinstall the package)"
+            )
+    try:
+        rel_doc = json.loads(release_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise LauncherError(f"cannot read release metadata {release_path}: {exc}") from exc
+    if not isinstance(rel_doc, dict) or rel_doc.get("schemaVersion") != RELEASE_SCHEMA_VERSION:
+        raise LauncherError(f"unsupported release metadata schema in {release_path}")
+    version = rel_doc.get("version")
+    git_sha = rel_doc.get("gitSha")
+    built_from = rel_doc.get("builtFrom")
+    payload_sha = rel_doc.get("payloadSha256")
+    inv_sha = rel_doc.get("inventorySha256")
+    rel_digest = rel_doc.get("releaseDigest")
+    if not isinstance(version, str) or not version:
+        raise LauncherError("release metadata has invalid version")
+    if not isinstance(git_sha, str) or not _HEX40_RE.fullmatch(git_sha):
+        raise LauncherError("release metadata has invalid gitSha")
+    if built_from != "release":
+        raise LauncherError(f"release metadata builtFrom must be 'release', got {built_from!r}")
+    for label, value in (
+        ("payloadSha256", payload_sha),
+        ("inventorySha256", inv_sha),
+        ("releaseDigest", rel_digest),
+    ):
+        if not isinstance(value, str) or not _HEX64_RE.fullmatch(value):
+            raise LauncherError(f"release metadata has invalid {label}")
+    if sha256_file(payload_path) != payload_sha:
+        raise LauncherError(
+            f"installed payload digest mismatch ({payload_path}); reinstall the package"
+        )
+    if sha256_file(inventory_path) != inv_sha:
+        raise LauncherError(
+            f"installed inventory digest mismatch ({inventory_path}); reinstall the package"
+        )
+    expected_rel_digest = compute_release_digest(version, git_sha, payload_sha, inv_sha)
+    if rel_digest != expected_rel_digest:
+        raise LauncherError("installed release digest does not match payload and inventory")
+
+    try:
+        inv_doc = json.loads(inventory_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise LauncherError(f"cannot read payload inventory {inventory_path}: {exc}") from exc
+    if not isinstance(inv_doc, dict) or inv_doc.get("schemaVersion") != INVENTORY_SCHEMA_VERSION:
+        raise LauncherError(f"unsupported inventory schema in {inventory_path}")
+    if inv_doc.get("version") != version or inv_doc.get("gitSha") != git_sha:
+        raise LauncherError("inventory version/gitSha does not match release metadata")
+    raw_entries = inv_doc.get("entries")
+    if not isinstance(raw_entries, list) or not raw_entries:
+        raise LauncherError("payload inventory entries must be a non-empty list")
+
+    entries: dict[str, InventoryEntry] = {}
+    file_paths: list[str] = []
+    for item in raw_entries:
+        if not isinstance(item, dict):
+            raise LauncherError("payload inventory entry must be a JSON object")
+        if item.get("type") != "file":
+            raise LauncherError(f"unsupported inventory entry type: {item.get('type')!r}")
+        rel = validate_relative_path(item.get("path"))
+        if _is_bytecode_rel(rel):
+            raise LauncherError(f"bytecode entry refused in payload inventory: {rel!r}")
+        exe = item.get("executable")
+        if not isinstance(exe, bool):
+            raise LauncherError(f"inventory entry {rel!r} executable flag must be boolean")
+        digest = item.get("sha256")
+        if not isinstance(digest, str) or not _HEX64_RE.fullmatch(digest):
+            raise LauncherError(f"inventory entry {rel!r} has invalid sha256")
+        file_paths.append(rel)
+        entries[rel] = InventoryEntry(path=rel, executable=exe, sha256=digest)
+
+    expected_dirs = frozenset(_check_name_collisions(file_paths))
+    return ReleaseBundle(
+        version=version,
+        git_sha=git_sha,
+        built_from=built_from,
+        payload_sha256=payload_sha,
+        inventory_sha256=inv_sha,
+        release_digest=rel_digest,
+        payload_path=payload_path,
+        inventory_path=inventory_path,
+        entries=entries,
+        expected_dirs=expected_dirs,
+    )
+
+
+def validate_payload_archive(payload_path: Path, entries: dict[str, InventoryEntry]) -> None:
+    """Inspect every tar member before writing anything to disk.
+
+    Rejects unsafe names, links, special files, duplicates, case collisions,
+    stray bytecode, executable-bit mismatches, and inventory mismatches.
+    """
+    seen_files: list[str] = []
+    seen_dirs: list[str] = []
+    try:
+        with tarfile.open(payload_path, "r:gz") as tf:
+            for member in tf.getmembers():
+                if member.issym() or member.islnk():
+                    raise LauncherError(f"link entry refused in payload archive: {member.name!r}")
+                if member.ischr() or member.isblk() or member.isfifo() or member.isdev():
+                    raise LauncherError(
+                        f"special file entry refused in payload archive: {member.name!r}"
+                    )
+                if member.isdir():
+                    rel = validate_relative_path(member.name, allow_trailing_slash=True)
+                    if _is_bytecode_rel(rel):
+                        raise LauncherError(f"bytecode directory refused in payload archive: {rel!r}")
+                    if rel in seen_dirs:
+                        raise LauncherError(f"duplicate directory entry in payload archive: {rel!r}")
+                    seen_dirs.append(rel)
+                    continue
+                if not member.isreg():
+                    raise LauncherError(
+                        f"unsupported entry type in payload archive: {member.name!r}"
+                    )
+                rel = validate_relative_path(member.name, allow_trailing_slash=False)
+                if _is_bytecode_rel(rel):
+                    raise LauncherError(f"bytecode file refused in payload archive: {rel!r}")
+                seen_files.append(rel)
+                inv = entries.get(rel)
+                if inv is None:
+                    raise LauncherError(f"payload archive contains unlisted file: {rel!r}")
+                if bool(member.mode & 0o111) != inv.executable:
+                    raise LauncherError(
+                        f"executable bit mismatch in payload archive for {rel!r}"
+                    )
+    except LauncherError:
+        raise
+    except (OSError, tarfile.TarError) as exc:
+        raise LauncherError(f"cannot read payload archive {payload_path}: {exc}") from exc
+
+    _check_name_collisions(seen_files, seen_dirs)
+    if set(seen_files) != set(entries):
+        missing = sorted(set(entries) - set(seen_files))
+        raise LauncherError(
+            f"payload archive is missing inventory file(s): {', '.join(missing[:5])}"
+        )
+
+
+def _ensure_real_dir(path: Path) -> None:
+    """Create ``path`` and parents if needed, refusing any symlink along the created suffix."""
+    if path.is_symlink():
+        raise LauncherError(f"refusing symlinked working-copy root: {path}")
+    path.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink() or not path.is_dir():
+        raise LauncherError(f"working-copy root is not a real directory: {path}")
+
+
+def extract_working_copy(bundle: ReleaseBundle, work_dir: Path) -> Path:
+    """Safely unpack ``bundle`` into a private sibling directory, verify it, and rename atomically.
+
+    Caller must hold the exclusive working-copy lease. Interrupted staging directories
+    from prior crashed launches are ignored and never reused.
+    """
+    validate_payload_archive(bundle.payload_path, bundle.entries)
+    parent = work_dir.parent
+    _ensure_real_dir(parent)
+    if work_dir.is_symlink():
+        raise LauncherError(
+            f"working copy {work_dir} is a symlink; run `striim-test repair`"
+        )
+    if work_dir.exists():
+        verify_working_copy(work_dir, bundle)
+        return work_dir
+
+    staging = parent / f".staging-{work_dir.name}-{os.getpid()}-{secrets.token_hex(6)}"
+    os.mkdir(staging, 0o700)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        with tarfile.open(bundle.payload_path, "r:gz") as tf:
+            for member in tf.getmembers():
+                if not member.isreg():
+                    continue
+                rel = validate_relative_path(member.name, allow_trailing_slash=False)
+                inv = bundle.entries[rel]
+                dest = staging / rel
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                mode = 0o755 if inv.executable else 0o644
+                src = tf.extractfile(member)
+                if src is None:
+                    raise LauncherError(f"cannot extract payload member {rel!r}")
+                h = hashlib.sha256()
+                fd = os.open(
+                    dest,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow,
+                    mode,
+                )
+                try:
+                    with os.fdopen(fd, "wb") as out_fh:
+                        while True:
+                            chunk = src.read(1 << 20)
+                            if not chunk:
+                                break
+                            h.update(chunk)
+                            out_fh.write(chunk)
+                finally:
+                    src.close()
+                os.chmod(dest, mode)
+                if h.hexdigest() != inv.sha256:
+                    raise LauncherError(
+                        f"extracted bytes for {rel!r} do not match inventory SHA-256"
+                    )
+        verify_working_copy(staging, bundle, allow_generated=False)
+        os.chmod(staging, 0o755)
+        os.rename(staging, work_dir)
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    return work_dir
+
+
+def _is_allowed_generated_dir(rel: str) -> bool:
+    return rel == _HARNESS_TARGET_DIR or rel.startswith(_HARNESS_TARGET_DIR + "/")
+
+
+def _is_allowed_generated_file(rel: str) -> bool:
+    if rel == _HARNESS_LOCK:
+        return True
+    if rel in _STRIIM_IDENTITY_FILES:
+        return True
+    if rel.startswith(_HARNESS_TARGET_DIR + "/"):
+        sub = rel[len(_HARNESS_TARGET_DIR) + 1 :]
+        if sub.endswith(".jar"):
+            return "/" not in sub and bool(_HARNESS_JAR_RE.fullmatch(sub))
+        return True
+    if rel.startswith(_STRIIM_DEPS_DIR + "/"):
+        sub = rel[len(_STRIIM_DEPS_DIR) + 1 :]
+        if "/" in sub:
+            return False
+        return bool(_STRIIM_DEB_RE.fullmatch(sub) or sub in _STRIIM_ALLOWED_THIRD_PARTY_DEPS)
+    return False
+
+
+def verify_working_copy(
+    work_dir: Path,
+    bundle: ReleaseBundle,
+    *,
+    allow_generated: bool = True,
+) -> None:
+    """Re-verify the working copy against the inventory and the closed census allowlist.
+
+    Any missing/modified/extra file, wrong executable bit, symlink, unexpected jar, or stray
+    bytecode raises ``LauncherError`` (exit 2) naming ``striim-test repair``.
+    """
+    if work_dir.is_symlink() or not work_dir.is_dir():
+        raise LauncherError(
+            f"working copy {work_dir} is missing or not a directory; run `striim-test repair`"
+        )
+
+    problems: list[str] = []
+    seen_files: set[str] = set()
+
+    def _scan(directory: Path, prefix: str) -> None:
+        try:
+            it = sorted(os.scandir(directory), key=lambda e: e.name)
+        except OSError as exc:
+            problems.append(f"unreadable directory {prefix or '.'}: {exc}")
+            return
+        for entry in it:
+            rel = f"{prefix}/{entry.name}" if prefix else entry.name
+            try:
+                st = entry.stat(follow_symlinks=False)
+            except OSError as exc:
+                problems.append(f"unreadable path {rel}: {exc}")
+                continue
+            mode = st.st_mode
+            if stat.S_ISLNK(mode):
+                problems.append(f"symlink not allowed in working copy: {rel}")
+                continue
+            if _is_bytecode_rel(rel):
+                problems.append(f"stray Python bytecode not allowed in working copy: {rel}")
+                continue
+            if stat.S_ISDIR(mode):
+                if rel in bundle.expected_dirs or (allow_generated and _is_allowed_generated_dir(rel)):
+                    _scan(Path(entry.path), rel)
+                else:
+                    problems.append(f"unexpected directory in working copy: {rel}")
+                continue
+            if not stat.S_ISREG(mode):
+                problems.append(f"non-regular file not allowed in working copy: {rel}")
+                continue
+            inv = bundle.entries.get(rel)
+            if inv is not None:
+                seen_files.add(rel)
+                if bool(mode & 0o111) != inv.executable:
+                    problems.append(f"executable bit drifted: {rel}")
+                    continue
+                if sha256_file(Path(entry.path)) != inv.sha256:
+                    problems.append(f"file modified (SHA-256 mismatch): {rel}")
+                continue
+            if allow_generated and _is_allowed_generated_file(rel):
+                continue
+            problems.append(f"unexpected file in working copy: {rel}")
+
+    _scan(work_dir, "")
+
+    missing = sorted(set(bundle.entries) - seen_files)
+    for rel in missing[:5]:
+        problems.append(f"missing file in working copy: {rel}")
+    if len(missing) > 5:
+        problems.append(f"... and {len(missing) - 5} more missing file(s)")
+
+    if problems:
+        shown = "; ".join(problems[:5])
+        more = f" (+{len(problems) - 5} more)" if len(problems) > 5 else ""
+        raise LauncherError(
+            f"working copy drift detected at {work_dir}: {shown}{more}. "
+            f"Run `striim-test repair` to rebuild a clean working copy"
+        )
