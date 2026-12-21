@@ -415,6 +415,8 @@ def _check_reports(decl: RunnerDecl, before: dict, run_start: float):
 
 
 def execute(decl: RunnerDecl, run_dir, env=None) -> RunnerOutcome:
+    from striim_test.dispatch import _lease_pass_fds
+    lease_fds = _lease_pass_fds(env)
     out = Path(run_dir) / "runners" / decl.name
     out.mkdir(parents=True, exist_ok=False)
     child_env = dict(os.environ if env is None else env)
@@ -436,8 +438,9 @@ def execute(decl: RunnerDecl, run_dir, env=None) -> RunnerOutcome:
     run_start = time.time()
     with open(out / "stdout.log", "wb") as so, open(out / "stderr.log", "wb") as se:
         try:
+            popen_extra = {"pass_fds": lease_fds} if lease_fds else {}
             proc = subprocess.Popen(decl.argv, cwd=decl.cwd, env=child_env, stdin=subprocess.DEVNULL,
-                                    stdout=so, stderr=se, start_new_session=decl.process_group)
+                                    stdout=so, stderr=se, start_new_session=decl.process_group, **popen_extra)
         except (FileNotFoundError, PermissionError, NotADirectoryError) as exc:
             return finish(INFRA, "launch-failed", f"{decl.argv[0]}: {exc}", launched=False)
         try:
