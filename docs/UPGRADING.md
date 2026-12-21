@@ -9,19 +9,20 @@ past it. [RELEASE-NOTES.md](../RELEASE-NOTES.md) lists every change.
 
 ### Upgrading a pip-installed `striim-test`
 
-When using the released launcher wheel (`pip install "striim-testing-framework-utility==<version>"`),
-each release unpacks into its own versioned directory under
-`${XDG_DATA_HOME:-~/.local/share}/striim-test/<version>+<digest>/` on Linux
-(`~/Library/Application Support/striim-test/...` on macOS) and reuses it on later launches after
-re-verification. Upgrading or uninstalling the wheel never removes an older version's working copy
-so running or stopped containers keep their bind mounts. In this release `striim-test cleanup` is a
-report-only inventory: it separates proven retired generations of the invoking release from entries
-to preserve or verify before removing (other releases, unrecognized paths, staging directories,
-uncertain metadata, leased trees, and container-referenced or unknown Docker state). Before
-removing any directory by hand, verify ownership of its contents, retire that version across all
-virtual environments, remove stopped containers (`docker rm` or `docker compose down`, because
-stopping containers alone leaves stopped container bind-mount references behind), and recheck live
-use. Clone installs (`pip install -e`) are unaffected.
+Install the new wheel file over the old one in the same virtual environment, then run
+`striim-test doctor`. The package is not on PyPI, so `pip install --upgrade
+striim-testing-framework-utility` finds nothing. The steps are in
+[SET-UP-YOUR-OWN-REPO.md](SET-UP-YOUR-OWN-REPO.md#upgrade).
+
+- Each release unpacks into its own directory on the first launch and leaves older ones alone, so
+  containers that still refer to an older one keep working. Docker mode copies the Striim installers
+  again (about 5.2 GB).
+- Nothing removes an old release for you: `striim-test cleanup` is a report-only inventory. Before you
+  delete a directory by hand, make sure no virtual environment uses that version, and remove the
+  containers that refer to it, stopped ones included (`docker rm` or `docker compose down`).
+- Moving from a checkout to the wheel: make a new virtual environment, and delete `framework.pin` and
+  `scripts/sync-framework.py` from your repo. An editable install (`pip install -e`) is unaffected by
+  all of this.
 
 ### Unknown keys in assertion specs (breaking)
 

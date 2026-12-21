@@ -74,7 +74,8 @@ It refuses (exit 2), changing nothing, when:
    `--skip-tests` skips them and prints a warning. Use it only when the same commit has just passed
    them.
 2. Sets the version everywhere a package states it: `version` in the `[project]` table of
-   `pyproject.toml`, `scripts/live/pyproject.toml` and `scripts/integration/pyproject.toml`, and
+   `pyproject.toml`, `scripts/live/pyproject.toml`, `scripts/integration/pyproject.toml` and
+   `launcher/pyproject.toml`, and
    `__version__` in `striim_test`, `livetest` and `inttest` (what `striim-test` and the perf reports
    print). `tests/test_release.py` fails if another `__version__` literal appears without being added.
    It also writes the tag into `templates/consumer-repo/framework.pin` and every shipped
@@ -154,6 +155,54 @@ python tools/release.py 0.1.0 --notes-file ../first-release-notes.md     # dry r
 ```
 
 Later releases count from the previous tag and may use generated notes.
+
+## The pip wheel
+
+The release command does not build the wheel. Build it from the tag once the release is out:
+
+```bash
+.venv-test/bin/python tools/release.py --build-wheel --ref vX.Y.Z --out-dir dist
+```
+
+`.venv-test` is the environment `tools/make-test-venv.sh` makes. Any Python 3.12 environment with
+`setuptools`, `wheel`, `packaging` and `pyyaml` works too. The command:
+
+- exports exactly that ref with `git archive`, so uncommitted and untracked files never get in;
+- refuses (exit 2, nothing written) a ref without `launcher/`, that is v0.3.2 and earlier, and one
+  whose package versions, dependencies or extras differ between `pyproject.toml` and
+  `launcher/pyproject.toml`;
+- packs the framework files that a run needs, without its tests, samples and docs, with a list of every
+  file's SHA-256 and the commit it was built from;
+- replaces the Striim download script with one that refuses, since the wheel never downloads Striim;
+- checks the finished wheel against the export, and writes
+  `dist/striim_testing_framework_utility-X.Y.Z-py3-none-any.whl`. There is no source distribution.
+
+The `wheel-smoke` job in `.github/workflows/hermetic-tests.yml` builds the wheel on every pull request,
+installs it in a clean environment and runs it on the consumer template. A new runtime dependency goes
+into both `pyproject.toml` and `launcher/pyproject.toml`. A new framework folder outside the ones
+`tools/release.py` lists (`_PAYLOAD_ALLOWED_PREFIXES`) is not in the wheel until it is added there. A
+new file that the framework writes inside its own tree makes a pip-installed `striim-test` refuse its
+next launch, until `launcher/striim_test_launcher/inventory.py` allows it: write to the state directory
+instead.
+
+**Publishing.** The package is not on PyPI, and the name is not reserved there. Today, hand over the
+wheel file, for example as a file on the GitHub release:
+
+```bash
+gh release upload vX.Y.Z dist/striim_testing_framework_utility-X.Y.Z-py3-none-any.whl
+```
+
+`.github/workflows/publish-pypi.yml` is prepared but switched off (`if: false`). To use it:
+
+1. Decide the package name on PyPI. It is in `pyproject.toml` and `launcher/pyproject.toml`.
+2. On TestPyPI and PyPI, register this repository and `publish-pypi.yml` as a trusted publisher, with
+   the environments `testpypi` and `pypi`. Create the same two environments in the repository's
+   settings, with a required reviewer.
+3. Remove `if: false`, run the workflow by hand with the release tag and `testpypi`, and install from
+   there into a clean environment.
+4. Run it again with `pypi`. A version on PyPI can never be replaced, only withdrawn.
+5. Replace "not on PyPI" in README.md, docs/SET-UP-YOUR-OWN-REPO.md, docs/UPGRADING.md,
+   docs/TROUBLESHOOTING.md and this page. `tests/test_launcher_phase3.py` holds the docs to it.
 
 ## After a release
 

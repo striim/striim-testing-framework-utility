@@ -41,71 +41,45 @@ step in detail, with the output to expect and what to do when something fails.
 
 ## Install with pip (your own test repo)
 
-If your tests live in your own repository (with a `gold-targets.yaml` manifest setting
-`stateDir: .state`), you can install the `striim-test` CLI from a released wheel instead of
-maintaining a framework checkout alongside your repo:
+If your tests live in a repository of your own, with a `gold-targets.yaml` that sets
+`stateDir: .state`, you can install the `striim-test` command from a wheel instead of keeping a
+framework checkout next to it. The package is **not on PyPI**: install the wheel file, which the
+maintainers give you or you
+[build from a clone](docs/SET-UP-YOUR-OWN-REPO.md#get-the-wheel).
 
 ```
-python3 -m venv .venv && . .venv/bin/activate     # python3 must be 3.12 or later
-pip install "striim-testing-framework-utility==<version>"
-test -f .env || cp .env.example .env              # initialize .env without overwriting an existing one
+python3.12 -m venv .venv && . .venv/bin/activate     # Python 3.12 or later
+pip install /path/to/striim_testing_framework_utility-<version>-py3-none-any.whl
+test -f .env || cp .env.example .env                 # keeps a .env you already have
 ```
 
-In `.env`, keep the live ownership settings for a shared stack (`SLT_INFRA_OWNERSHIP=shared` and
-`SLT_KEEP_SERVICES=1`), and supply Striim (no Striim software is bundled in the wheel):
+Keep `SLT_INFRA_OWNERSHIP=shared` and `SLT_KEEP_SERVICES=1` in `.env`, and choose where Striim comes
+from. The wheel contains no Striim software and never downloads any:
 
-- **Native mode (your own Striim server):** set `STRIIM_URL`, `STRIIM_USER` and `STRIIM_PASS` in
-  your project's `.env` alongside `SLT_INFRA_OWNERSHIP=shared` and `SLT_KEEP_SERVICES=1`.
-- **Docker mode:** keep `SLT_INFRA_OWNERSHIP=shared` and `SLT_KEEP_SERVICES=1` in `.env`, and
-  export `SLT_STRIIM_DEPS_MANIFEST=/path/to/deps-manifest.json` **in your shell** (not in `.env`),
-  together with your Striim license settings (`COMPANY_NAME`, `CLUSTER_NAME`, `PRODUCT_KEY`,
-  `LICENCE_KEY`) in your shell or `machine.env`
-  ([docs/RUN-YOUR-FIRST-TEST.md](docs/RUN-YOUR-FIRST-TEST.md#3b-docker-mode)).
-
-Then check and run your suite:
+- **Your own Striim server (native mode):** set `STRIIM_URL`, `STRIIM_USER` and `STRIIM_PASS` in `.env`.
+- **Docker mode:** export `SLT_STRIIM_DEPS_MANIFEST=/path/to/deps-manifest.json` and your license
+  settings in your shell
+  ([what the manifest holds](docs/SET-UP-YOUR-OWN-REPO.md#configure-env-and-striim)).
 
 ```
 striim-test doctor --targets gold-targets.yaml
 striim-test run --targets gold-targets.yaml
 ```
 
-The first launch unpacks the verified framework payload into a per-project working copy under
-`${XDG_DATA_HOME:-~/.local/share}/striim-test/<version>+<digest>/` on Linux
-(`~/Library/Application Support/striim-test/...` on macOS). Later launches reuse that working copy
-after re-verifying every shipped file and revalidating generated outputs:
+The first launch unpacks the framework into a working copy in your user data directory; later launches
+check it and reuse it. `striim-test repair` replaces a damaged working copy, and `striim-test cleanup`
+is a report-only inventory of that directory: it deletes nothing.
 
-- **Repair an altered working copy:** `striim-test repair --targets gold-targets.yaml` (or
-  `striim-test repair --fetch` for the `fetch` working copy) builds a fresh generation beside the
-  old one without editing in place or touching `.state/`.
-- **Upgrade side by side:** each release gets its own versioned directory; installing, upgrading or
-  uninstalling never removes an older working copy (running or stopped containers may still
-  bind-mount it).
-- **Inventory the launcher data directory (`striim-test cleanup`):** `striim-test cleanup` is a
-  **report-only** inventory in this release (never deletes or modifies files; `--dry-run` is an
-  accepted no-op alias). It separates proven retired generations of the invoking release from
-  entries to preserve or verify before removing (other releases, unrecognized paths, staging
-  directories, uncertain metadata, leased trees, and container-referenced or unknown Docker state).
-  Before removing any directory by hand, verify ownership of its contents, retire that framework
-  version across all virtual environments, remove stopped containers referencing it (`docker rm` or
-  `docker compose down`), and recheck live use.
-
-**Need to import `livetest`/`inttest` from Python or edit the framework?** Use an editable git
-install instead:
+Main limits: one run at a time per project (a runner of yours that leaves a detached process behind
+ends that protection), no `import livetest` or `import inttest` from your own scripts, and no native
+Windows. To import or edit the framework, use the editable install instead:
 
 ```
 pip install -e "git+https://github.com/striim/striim-testing-framework-utility.git@<tag>#egg=striim-testing-framework-utility"
 ```
 
-**Known limits (pip wheel mode):** CLI-only scope (direct `import livetest`/`inttest` is not
-supported); `--targets` or `GOLD_TARGETS` with literal `stateDir: .state` is required; one active
-run per project working copy (exclusive lease covering the CLI and spawned pytest/runner children;
-a user runner that closes inherited descriptors or spawns a detached descendant that outlives the
-runner releases the lease when the runner exits — use separate project directories for parallel
-runs of the same project); Docker mode uses a shell-exported `SLT_STRIIM_DEPS_MANIFEST` (and an
-unmanaged Striim already answering at the default endpoint is reused as native, as in a clone);
-external path overrides (`SLT_SERVICES_DIR`, `servicesRoots`) are caller-owned; native Windows is
-unsupported (exits 2 — use Linux, WSL2 or macOS). See
-[docs/SET-UP-YOUR-OWN-REPO.md](docs/SET-UP-YOUR-OWN-REPO.md#install-with-pip) for the full guide.
+[SET-UP-YOUR-OWN-REPO.md](docs/SET-UP-YOUR-OWN-REPO.md#install-with-pip) is the full guide: offline and
+private-index installs, CI, upgrade, repair, uninstall and every limit.
 
 ## The samples
 
@@ -190,7 +164,7 @@ also covers running against your own Striim server.
 - `scripts/cli`: the `striim-test` command (`run`, `list`, `doctor`, `fetch`).
 - `scripts/live`: the live test engine (`livetest`), its services and its own regression tests.
 - `scripts/integration`: the integration test engine (`inttest`).
-- `launcher/`: the pip-installed CLI launcher package.
+- `launcher/`: the `striim-test` command that the wheel installs.
 - `tools/python/striim_api.py`: the Striim REST client both engines use.
 - `docs/`: these docs.
 - `examples/`: a worked example of a consumer repo (Acme Retail).

@@ -7,17 +7,14 @@ the last release; the release makes it that version's entry.
 
 **New features**
 
-- **Pip-installable `striim-test` CLI launcher wheel.** Teams running tests from their own consumer
-  repository can install a released launcher wheel (`pip install "striim-testing-framework-utility==<version>"`)
-  instead of maintaining a framework clone alongside their repo. Each release unpacks its verified
-  payload into a per-project working copy under the user data directory (reused and re-verified on
-  subsequent launches), keeps versions side by side across upgrades and uninstalls, binds Striim via
-  `.env` (`STRIIM_URL`) or a shell-exported `SLT_STRIIM_DEPS_MANIFEST` (Docker mode), and adds
-  `striim-test repair` (fresh generation beside a modified copy, including `--fetch`) and
-  report-only `striim-test cleanup` (inventories the launcher data directory, separating proven
-  retired generations of the invoking release from entries to preserve or verify before removing,
-  with sizes, lease status and best-effort Docker container references, without deleting files).
-  Clone mode (`pip install -e`) is unchanged.
+- **The `striim-test` command can be installed from a wheel.** A team whose tests are in its own
+  repository no longer needs a framework checkout next to it. The wheel carries the framework and
+  runs it from a verified working copy per project, exactly as a clone runs. Striim comes from
+  `STRIIM_URL`, or in Docker mode from installers you list in `SLT_STRIIM_DEPS_MANIFEST`; the wheel
+  contains and downloads none. New commands: `striim-test service`, `ledger`, `preflight`, `repair`
+  and `cleanup` (report-only). Maintainers build the wheel with `tools/release.py --build-wheel`. It
+  is not on PyPI. Clones and `pip install -e` work as before. The guide is
+  docs/SET-UP-YOUR-OWN-REPO.md, "Install with pip".
 
 **Breaking changes and changed behaviour**
 

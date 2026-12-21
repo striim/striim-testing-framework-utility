@@ -169,7 +169,10 @@ A jar with no module of its own is loaded by the case instead: [TEST-YAML.md](TE
 
 A pytest file or script in your repo that builds a module's jar itself takes the engine's build
 lock around the build, so it does not run `mvn` in the same `target/` as a running case. These
-names are public; other names in the engines' modules may change without notice.
+names are public; other names in the engines' modules may change without notice. With a pip-installed
+`striim-test`, a pytest file that it collects can import them. A script you start yourself, such as the
+live example below, needs the
+[editable install](SET-UP-YOUR-OWN-REPO.md#need-to-import-or-edit-the-framework).
 
 Integration tier, in a pytest file the integration engine collects:
 
