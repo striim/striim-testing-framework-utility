@@ -18,6 +18,13 @@ from striim_test_launcher.inventory import (
     revalidate_generated_outputs,
     verify_working_copy,
 )
+from striim_test_launcher.maintenance import (
+    check_no_symlink_ancestors,
+    cleanup_data_dir,
+    generation_file,
+    read_active_generation,
+    repair_working_copy,
+)
 from striim_test_launcher.platform_paths import (
     check_python_version,
     check_supported_platform,
@@ -52,11 +59,21 @@ from striim_test_launcher.striim_source import (
     resolve_striim_home,
 )
 
-_ALL_COMMANDS = ("list", "run", "doctor", "fetch", "service", "ledger", "preflight")
+_ALL_COMMANDS = (
+    "list",
+    "run",
+    "doctor",
+    "fetch",
+    "service",
+    "ledger",
+    "preflight",
+    "repair",
+    "cleanup",
+)
 _HELP_FLAGS = frozenset({"-h", "--help"})
 _MAX_KEY_REACQUIRES = 4
 
-_TOP_HELP = """usage: striim-test [-h] [--version] {list,run,doctor,fetch,service,ledger,preflight} ...
+_TOP_HELP = """usage: striim-test [-h] [--version] {list,run,doctor,fetch,service,ledger,preflight,repair,cleanup} ...
 
 Run the Striim testing framework from a verified per-project working copy.
 
@@ -68,6 +85,8 @@ commands:
   service               start or stop live or integration services
   ledger                replay an unfinished ownership ledger
   preflight             run the live preflight / teardown driver
+  repair                build a fresh working copy generation beside an altered one
+  cleanup               remove unused old generations, old releases and staging dirs
 
 options:
   -h, --help            show this help message and exit
@@ -106,6 +125,17 @@ _SUB_HELP = {
     "fetch": (
         "usage: striim-test fetch --gcs-prefix gs://BUCKET/TOOL/RELEASE --destination DIR [--endpoint URL]\n\n"
         "Download and verify a runnable example bundle.\n"
+    ),
+    "repair": (
+        "usage: striim-test repair [--targets PATH]\n\n"
+        "Build a fresh verified working copy generation beside the existing one without editing\n"
+        "in place or touching project state. Requires --targets PATH or GOLD_TARGETS.\n"
+    ),
+    "cleanup": (
+        "usage: striim-test cleanup [--dry-run]\n\n"
+        "Remove unused old generations, old release working copies and staging directories under\n"
+        "the launcher data directory. Skips leased trees and trees referenced by running or\n"
+        "stopped Docker containers. Deletes nothing if Docker references cannot be determined.\n"
     ),
 }
 
@@ -266,6 +296,16 @@ def _resolve_plan(
         forwarded = rest_no_targets
         key_dir = bound.root
         teradata_opt_in = effective_teradata_opt_in(base_env, bound.root, caller_cwd)
+    elif command == "repair":
+        raw_targets, extra_args = _extract_option(rest, "targets", remove=True)
+        if extra_args:
+            raise LauncherError(
+                f"repair accepts only --targets PATH; unexpected argument(s): {' '.join(extra_args)}"
+            )
+        bound = bind_project(raw_targets, base_env, caller_cwd)
+        forwarded = []
+        key_dir = bound.root
+        teradata_opt_in = effective_teradata_opt_in(base_env, bound.root, caller_cwd)
     else:
         bound = None
         forwarded = list(rest)
@@ -337,13 +377,35 @@ def _resolve_plan(
         )
 
     key = project_key(key_dir, bundle.release_digest, installer_digest)
-    rel_dir, work_dir, lease_file = working_copy_paths(
+    rel_dir, _base_work_dir, lease_file = working_copy_paths(
         bundle.version,
         bundle.release_digest,
         key,
         base_env,
         platform=platform,
     )
+    if command == "repair":
+        check_no_symlink_ancestors(rel_dir)
+        gen_path = generation_file(rel_dir, key)
+        if gen_path.is_symlink():
+            raise LauncherError(
+                f"generation pointer {gen_path} must not be a symlink; remove the symlink"
+            )
+        try:
+            _, work_dir = read_active_generation(rel_dir, key)
+        except LauncherError:
+            work_dir = _base_work_dir
+        return {
+            "bound": bound,
+            "forwarded": forwarded,
+            "key": key,
+            "lease_file": lease_file,
+            "rel_dir": rel_dir,
+            "work_dir": work_dir,
+        }
+
+    check_no_symlink_ancestors(rel_dir)
+    _, work_dir = read_active_generation(rel_dir, key)
     check_no_symlink_layout(work_dir)
     protected_roots = [work_dir, rel_dir, package_root(), bundle_dir]
 
@@ -486,6 +548,34 @@ def launch(
     bundle_dir = default_data_dir() if data_dir is None else Path(data_dir).resolve()
     bundle = load_bundle(bundle_dir)
 
+    if command == "cleanup":
+        dry_run = False
+        for tok in rest:
+            if tok == "--dry-run":
+                dry_run = True
+            else:
+                raise LauncherError(
+                    f"cleanup accepts only --dry-run; unexpected argument: {tok!r}"
+                )
+        actions = cleanup_data_dir(bundle, base_env, dry_run=dry_run, platform=platform)
+        removed_count = 0
+        skipped_count = 0
+        for act in actions:
+            if act.action == "would_remove":
+                removed_count += 1
+                print(f"would remove: {act.path} ({act.reason})")
+            elif act.action == "removed":
+                removed_count += 1
+                print(f"removed: {act.path} ({act.reason})")
+            elif act.action == "skipped":
+                skipped_count += 1
+                print(f"skipped ({act.reason}): {act.path}")
+        if dry_run:
+            print(f"cleanup (dry-run): {removed_count} would be removed, {skipped_count} skipped")
+        else:
+            print(f"cleanup: {removed_count} removed, {skipped_count} skipped")
+        return OK
+
     # Fast early validation before potentially waiting on a busy lease.
     plan = _resolve_plan(command, rest, base_env, caller_cwd, bundle, bundle_dir, platform)
     deadline = time.monotonic() + lease_timeout(base_env)
@@ -530,6 +620,28 @@ def launch(
         raise LauncherError(
             "working-copy inputs changed repeatedly while acquiring the exclusive lease"
         )
+
+    if command == "repair":
+        try:
+            res = repair_working_copy(
+                plan["rel_dir"],
+                plan["key"],
+                bundle,
+                plan["bound"].root,
+            )
+            print(f"repaired working copy for {res.project_root}")
+            print(f"  previous: {res.previous_path} ({res.previous_status})")
+            print(f"  active:   {res.active_path} (generation {res.generation})")
+            if res.previous_path != res.active_path and (
+                res.previous_path.exists() or res.previous_path.is_symlink()
+            ):
+                print(
+                    "  note:     previous copy kept intact; run `striim-test cleanup` "
+                    "to remove unused generations"
+                )
+            return OK
+        finally:
+            lease_obj.release()
 
     try:
         work_dir = plan["work_dir"]

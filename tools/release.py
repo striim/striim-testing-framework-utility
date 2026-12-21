@@ -131,6 +131,7 @@ _LAUNCHER_MODULES = frozenset({
     "errors.py",
     "inventory.py",
     "lease.py",
+    "maintenance.py",
     "platform_paths.py",
     "project_binding.py",
     "striim_source.py",
