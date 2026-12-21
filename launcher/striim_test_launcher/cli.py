@@ -88,7 +88,7 @@ commands:
   ledger                replay an unfinished ownership ledger
   preflight             run the live preflight / teardown driver
   repair                build a fresh working copy generation beside an altered one
-  cleanup               report old releases, generations and staging dirs (report-only)
+  cleanup               inventory launcher data directory (report-only; deletes nothing)
 
 options:
   -h, --help            show this help message and exit
@@ -136,10 +136,11 @@ _SUB_HELP = {
     ),
     "cleanup": (
         "usage: striim-test cleanup [--dry-run]\n\n"
-        "Report-only: list old releases, old generations and staging directories under the\n"
-        "launcher data directory with their sizes, non-blocking lease status, and best-effort\n"
-        "Docker container references (running or stopped), along with manual removal guidance.\n"
-        "Never deletes or modifies files (--dry-run is accepted as a no-op alias).\n"
+        "Report-only inventory of the launcher data directory: separates proven retired\n"
+        "generations of the invoking release from entries to preserve or verify before removing\n"
+        "(other releases, unrecognized directories, uncertain metadata, leased trees, and\n"
+        "container-referenced or unknown Docker state). Never deletes or modifies files\n"
+        "(--dry-run is accepted as a no-op alias).\n"
     ),
 }
 
@@ -574,16 +575,33 @@ def launch(
                     f"cleanup accepts only --dry-run (report-only alias); unexpected argument: {tok!r}"
                 )
         report = inspect_cleanup_report(bundle, base_env, platform=platform)
+        retired = [e for e in report.entries if e.category == "retired"]
+        preserve = [e for e in report.entries if e.category != "retired"]
         print(f"Launcher data directory: {report.data_root}")
-        print(f"Current release: {report.current_release}")
+        print(f"Invoking release: {report.current_release}")
+        print("Inventory of launcher data directory (report-only; nothing deleted or modified):")
         if not report.entries:
-            print("Found 0 old releases, old generations, or staging directories (report-only; nothing deleted).")
-        else:
+            print("  (no retired generations or other inventory entries found)")
+        if retired:
+            print()
             print(
-                f"Found {len(report.entries)} old or staging entr"
-                f"{'y' if len(report.entries) == 1 else 'ies'} (report-only; nothing deleted):"
+                "Proven retired generations of invoking release "
+                "(free lease, no Docker reference; eligible for manual removal after rechecking):"
             )
-            for item in report.entries:
+            for item in retired:
+                sz = format_size(item.size_bytes, partial=item.size_partial)
+                print(
+                    f"  {item.path} | {item.kind} | size: {sz} | "
+                    f"lease: {item.lease_status} | docker: {item.docker_status}"
+                )
+        if preserve:
+            print()
+            print(
+                "Preserve / verify before removing "
+                "(other releases, unrecognized paths, staging dirs, uncertain metadata, "
+                "held leases, or referenced/unknown Docker state):"
+            )
+            for item in preserve:
                 sz = format_size(item.size_bytes, partial=item.size_partial)
                 print(
                     f"  {item.path} | {item.kind} | size: {sz} | "
@@ -597,11 +615,16 @@ def launch(
                 "check `docker ps -a` and `docker inspect` before removing any directory by hand."
             )
         print(
-            "To remove an unused entry by hand once its lease is free and no running or stopped "
-            "container references it (remove stopped containers with `docker rm` or "
-            "`docker compose down` first):"
+            "Before removing any directory by hand: verify ownership of its contents, retire that "
+            "framework version across all virtual environments, remove stopped containers "
+            "referencing it (`docker rm` or `docker compose down`), and recheck live use."
         )
-        print("  rm -rf '<path>'")
+        if retired:
+            print(
+                "After rechecking, a proven retired generation from the first section above can "
+                "be removed with:"
+            )
+            print("  rm -rf '<path>'")
         return OK
 
     # Fast early validation before potentially waiting on a busy lease.

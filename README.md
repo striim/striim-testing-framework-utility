@@ -80,12 +80,14 @@ after re-verifying every shipped file and revalidating generated outputs:
 - **Upgrade side by side:** each release gets its own versioned directory; installing, upgrading or
   uninstalling never removes an older working copy (running or stopped containers may still
   bind-mount it).
-- **Inspect old working copies (`striim-test cleanup`):** `striim-test cleanup` is **report-only**
-  in this release (never deletes or modifies files; `--dry-run` is an accepted no-op alias). It
-  lists old releases, old generations and staging directories with their sizes, non-blocking lease
-  status and best-effort Docker container references (running or stopped, or `unknown` when Docker
-  is unavailable), and prints how to remove unused directories by hand once containers referencing
-  them are removed (`docker rm` or `docker compose down`).
+- **Inventory the launcher data directory (`striim-test cleanup`):** `striim-test cleanup` is a
+  **report-only** inventory in this release (never deletes or modifies files; `--dry-run` is an
+  accepted no-op alias). It separates proven retired generations of the invoking release from
+  entries to preserve or verify before removing (other releases, unrecognized paths, staging
+  directories, uncertain metadata, leased trees, and container-referenced or unknown Docker state).
+  Before removing any directory by hand, verify ownership of its contents, retire that framework
+  version across all virtual environments, remove stopped containers referencing it (`docker rm` or
+  `docker compose down`), and recheck live use.
 
 **Need to import `livetest`/`inttest` from Python or edit the framework?** Use an editable git
 install instead:

@@ -14,9 +14,10 @@ the last release; the release makes it that version's entry.
   subsequent launches), keeps versions side by side across upgrades and uninstalls, binds Striim via
   `.env` (`STRIIM_URL`) or a shell-exported `SLT_STRIIM_DEPS_MANIFEST` (Docker mode), and adds
   `striim-test repair` (fresh generation beside a modified copy, including `--fetch`) and
-  report-only `striim-test cleanup` (lists old generations, old releases and staging dirs with
-  sizes, lease status, Docker container references and manual removal instructions without deleting
-  files). Clone mode (`pip install -e`) is unchanged.
+  report-only `striim-test cleanup` (inventories the launcher data directory, separating proven
+  retired generations of the invoking release from entries to preserve or verify before removing,
+  with sizes, lease status and best-effort Docker container references, without deleting files).
+  Clone mode (`pip install -e`) is unchanged.
 
 **Breaking changes and changed behaviour**
 

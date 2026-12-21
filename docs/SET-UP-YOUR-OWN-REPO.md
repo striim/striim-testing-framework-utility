@@ -365,20 +365,22 @@ striim-test preflight --targets gold-targets.yaml --teardown
 - **Side-by-side upgrades:** every release lives in its own `<version>+<digest>/` directory.
   Installing a newer version, upgrading (`pip install --upgrade ...`), or uninstalling never removes
   an older working copy, so running or stopped containers keep their bind mounts.
-- **Inspect old working copies (`striim-test cleanup`):** in this release `striim-test cleanup` is
-  **report-only** — it never deletes files, never changes permissions and never modifies anything on
-  disk (`--dry-run` is accepted as a no-op alias):
+- **Inventory the launcher data directory (`striim-test cleanup`):** in this release
+  `striim-test cleanup` is a **report-only** inventory — it never deletes files, never changes
+  permissions and never modifies anything on disk (`--dry-run` is accepted as a no-op alias):
 
   ```
   striim-test cleanup
   ```
 
-  It lists old releases, old generations and staging directories under the launcher data directory,
-  showing each entry's size, non-blocking lease status and best-effort Docker container reference
-  status (running or stopped, or `unknown` when Docker is unavailable), and prints how to remove
-  unused directories by hand. Stopping containers alone leaves stopped container bind-mount
-  references behind; remove those containers (`docker rm` or `docker compose down`) before deleting
-  an old working copy.
+  It separates proven retired generations of the invoking release (free lease and no Docker
+  reference) from entries to preserve or verify before removing (other releases' generations,
+  unrecognized `work/` paths, staging directories, uncertain metadata, held leases, and
+  container-referenced or unknown Docker state), showing each entry's size, non-blocking lease
+  status and best-effort Docker container reference status. Before removing any directory by hand,
+  verify ownership of its contents, retire that framework version across all virtual environments,
+  remove stopped containers (`docker rm` or `docker compose down`, because stopping alone leaves
+  stopped container bind-mount references behind), and recheck live use.
 
 ### Need to import or edit the framework?
 

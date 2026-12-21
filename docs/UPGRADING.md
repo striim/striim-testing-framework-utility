@@ -14,12 +14,14 @@ each release unpacks into its own versioned directory under
 `${XDG_DATA_HOME:-~/.local/share}/striim-test/<version>+<digest>/` on Linux
 (`~/Library/Application Support/striim-test/...` on macOS) and reuses it on later launches after
 re-verification. Upgrading or uninstalling the wheel never removes an older version's working copy
-so running or stopped containers keep their bind mounts. Note that stopping containers alone leaves
-stopped container bind-mount references behind; remove those containers (`docker rm` or
-`docker compose down`) before removing an old working copy. In this release `striim-test cleanup` is
-report-only: it lists old releases, old generations and staging directories with their sizes, lease
-status and Docker references (running or stopped) and prints how to remove unused directories by
-hand. Clone installs (`pip install -e`) are unaffected.
+so running or stopped containers keep their bind mounts. In this release `striim-test cleanup` is a
+report-only inventory: it separates proven retired generations of the invoking release from entries
+to preserve or verify before removing (other releases, unrecognized paths, staging directories,
+uncertain metadata, leased trees, and container-referenced or unknown Docker state). Before
+removing any directory by hand, verify ownership of its contents, retire that version across all
+virtual environments, remove stopped containers (`docker rm` or `docker compose down`, because
+stopping containers alone leaves stopped container bind-mount references behind), and recheck live
+use. Clone installs (`pip install -e`) are unaffected.
 
 ### Unknown keys in assertion specs (breaking)
 
