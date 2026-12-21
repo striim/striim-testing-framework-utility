@@ -228,12 +228,16 @@ def _checked_profile(name: str, services_dir: Path) -> None:
         raise ServiceConfigError(f"service {name!r}: {e}") from e
 
 
-def _service_tokens(name: str, env: Mapping[str, str], services_dir: Path) -> dict[str, str]:
+def _service_tokens(name: str, env: Mapping[str, str], services_dir: Path,
+                    rebase=None) -> dict[str, str]:
     """The resolved `${TOKEN}` -> value map a single `requires:` entry publishes, per
-    its `service.yaml`'s `provides:` templates (SPEC §6)."""
+    its `service.yaml`'s `provides:` templates (SPEC §6). `rebase`, when given, maps the resolved
+    settings to the ones the tokens are built from (a per-worker Spanner emulator's ports)."""
     raw = _load_service_def(name, services_dir)
     _checked_profile(name, services_dir)
     base = _resolve_service_base(name, raw, env)
+    if rebase is not None:
+        base = rebase(base)
     provides = raw.get("provides") or {}
     try:
         tokens = {token: str(template).format(**base) for token, template in provides.items()}
@@ -264,6 +268,7 @@ def build_tokens(
     parallel: bool = False,
     env: Mapping[str, str] = os.environ,
     services_dir: Path | None = None,
+    rebase: Mapping | None = None,
 ) -> dict[str, str]:
     """Assemble the full per-test token table (SPEC §6):
 
@@ -277,6 +282,8 @@ def build_tokens(
     `parallel` is accepted for existing callers and changes nothing: the TID is set either way.
     `env` defaults to `os.environ` (live, not a snapshot) so a var set after import is
     still honored; pass an explicit dict in tests for determinism.
+    `rebase` maps a service name to a function of its resolved settings (`_service_tokens`): the
+    engine moves `spanner` to a worker's own emulator this way (`inttest.spanner_worker`).
     """
     if isinstance(requires, str):
         requires = [requires]
@@ -285,5 +292,6 @@ def build_tokens(
     tokens: dict[str, str] = {"TEST_DIR": str(Path(test_dir).resolve())}
     tokens.update(isolation_tokens())
     for name in requires:
-        tokens.update(_service_tokens(name, env, _services_root(name, services_dir)))
+        tokens.update(_service_tokens(name, env, _services_root(name, services_dir),
+                                      (rebase or {}).get(name)))
     return tokens

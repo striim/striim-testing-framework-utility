@@ -24,11 +24,16 @@ worker's session ends, keeps a second run from claiming the same port; that run 
 and names the base-port settings. The worker removes the container (``down -v``) when its
 session finishes. A worker that dies leaves it; the next bring-up on that port, under the lock,
 removes it first.
+
+The integration engine runs the same machinery on its own names (``inttest.spanner_worker``): a
+``Profile`` carries the setting names, defaults, container name and compose environment of one
+engine. ``LIVE`` is the default everywhere here.
 """
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import Callable
 
 from filelock import FileLock, Timeout
 
@@ -49,6 +54,32 @@ _WORKER = re.compile(r"gw(\d+)")
 
 class WorkerEmulatorError(Exception):
     pass
+
+
+def _live_compose_env() -> dict:
+    from livetest.services import _compose_env as services_compose_env
+    return services_compose_env()
+
+
+@dataclass(frozen=True)
+class Profile:
+    """One engine's names for its per-worker emulators."""
+    suffix_env: str             # the compose file's project/container suffix variable
+    grpc_base_env: str
+    rest_base_env: str
+    grpc_base_default: int
+    rest_base_default: int
+    grpc_port_env: str          # the variables the compose file publishes its ports from
+    rest_port_env: str
+    container: str              # the stack emulator's unprefixed container name
+    prefixed: Callable          # (name, env) -> the name under the engine's stack prefix
+    compose_env: Callable       # () -> the environment the engine's compose runs get
+
+
+LIVE = Profile(suffix_env=SUFFIX_ENV, grpc_base_env=GRPC_BASE_ENV, rest_base_env=REST_BASE_ENV,
+               grpc_base_default=GRPC_BASE_DEFAULT, rest_base_default=REST_BASE_DEFAULT,
+               grpc_port_env="SLT_SPANNER_GRPC_HOST_PORT", rest_port_env="SLT_SPANNER_REST_HOST_PORT",
+               container="slt-spanner", prefixed=stack.prefixed, compose_env=_live_compose_env)
 
 
 def active(mode, env) -> bool:
@@ -72,31 +103,33 @@ class Plan:
     container: str
     grpc_port: int
     rest_port: int
+    profile: Profile = field(default=LIVE, compare=False, repr=False)
 
     def compose_overrides(self) -> dict:
         """The settings the compose run gets on top of the usual compose environment."""
-        return {SUFFIX_ENV: self.worker,
-                "SLT_SPANNER_GRPC_HOST_PORT": str(self.grpc_port),
-                "SLT_SPANNER_REST_HOST_PORT": str(self.rest_port)}
+        return {self.profile.suffix_env: self.worker,
+                self.profile.grpc_port_env: str(self.grpc_port),
+                self.profile.rest_port_env: str(self.rest_port)}
 
 
-def plan(env) -> Plan:
+def plan(env, profile: Profile = LIVE) -> Plan:
     """Name and ports of this worker's emulator."""
     worker = env.get("PYTEST_XDIST_WORKER") or ""
     m = _WORKER.fullmatch(worker)
     if not m:
         raise WorkerEmulatorError(f"PYTEST_XDIST_WORKER={worker!r} is not an xdist worker id (gw<N>)")
     n = int(m.group(1))
-    grpc = _base_port(env, GRPC_BASE_ENV, GRPC_BASE_DEFAULT) + n
-    rest = _base_port(env, REST_BASE_ENV, REST_BASE_DEFAULT) + n
+    gname, rname = profile.grpc_base_env, profile.rest_base_env
+    grpc = _base_port(env, gname, profile.grpc_base_default) + n
+    rest = _base_port(env, rname, profile.rest_base_default) + n
     if grpc > 65535 or rest > 65535:
         raise WorkerEmulatorError(f"worker {worker}: port {max(grpc, rest)} is past 65535; lower "
-                                  f"{GRPC_BASE_ENV}/{REST_BASE_ENV}")
+                                  f"{gname}/{rname}")
     if grpc == rest:
         raise WorkerEmulatorError(f"worker {worker}: gRPC and REST ports are both {grpc}; set "
-                                  f"{GRPC_BASE_ENV} and {REST_BASE_ENV} further apart")
-    return Plan(worker=worker, container=stack.prefixed(f"slt-spanner-{worker}", env),
-                grpc_port=grpc, rest_port=rest)
+                                  f"{gname} and {rname} further apart")
+    return Plan(worker=worker, container=profile.prefixed(f"{profile.container}-{worker}", env),
+                grpc_port=grpc, rest_port=rest, profile=profile)
 
 
 def base_for(shared_base: dict, p: Plan) -> dict:
@@ -109,7 +142,8 @@ def base_for(shared_base: dict, p: Plan) -> dict:
 
 
 def port_lock_path(port: int):
-    """Machine-wide, not stack-scoped: two stacks with the same base ports collide on the port."""
+    """Machine-wide, not stack-scoped: two stacks with the same base ports collide on the port. Shared by
+    both engines, so a live and an integration worker that pick the same port collide on the lock too."""
     return stack.host_lock_path(f".slt-spanner-worker-port-{port}.lock")
 
 
@@ -124,11 +158,10 @@ class _Up:
 _ACTIVE: dict = {}
 
 
-def _compose_env(overrides, run):
-    from livetest.services import _compose_env as services_compose_env
-    cenv = services_compose_env()
+def _compose_env(p: Plan, run):
+    cenv = p.profile.compose_env()
     cenv.update(bindaddr.compose_env(cenv, run=run))
-    cenv.update(overrides)
+    cenv.update(p.compose_overrides())
     return cenv
 
 
@@ -137,10 +170,11 @@ def _down(compose, cenv, run):
                timeout=dockercmd.COMPOSE_DOWN_TIMEOUT_S, env=cenv)
 
 
-def ensure(defn, env, *, run=None, progress=None, lock_factory=None) -> Plan:
-    """Bring this worker's emulator up once per process; return its plan. Raises
+def ensure(defn, env, *, run=None, progress=None, lock_factory=None, profile: Profile = LIVE) -> Plan:
+    """Bring this worker's emulator up once per process; return its plan. ``defn`` names the
+    service's directory and compose file (``.name``, ``.dir``, ``.compose``). Raises
     WorkerEmulatorError when the port lock is held by another process or `compose up` fails."""
-    p = plan(env)
+    p = plan(env, profile)
     up = _ACTIVE.get(p.worker)
     if up is not None:
         return up.plan
@@ -156,9 +190,9 @@ def ensure(defn, env, *, run=None, progress=None, lock_factory=None) -> Plan:
         raise WorkerEmulatorError(
             f"port {p.grpc_port} for {p.container} is held by another process ({lock_path}): another "
             f"run uses per-worker Spanner emulators on these ports; give this run its own "
-            f"{GRPC_BASE_ENV}/{REST_BASE_ENV}") from None
+            f"{profile.grpc_base_env}/{profile.rest_base_env}") from None
     try:
-        cenv = _compose_env(p.compose_overrides(), run)
+        cenv = _compose_env(p, run)
         if progress:
             progress("spanner", f"per-worker emulator {p.container} (ports {p.grpc_port}/{p.rest_port})")
         # A container a dead worker left on this port: we hold the port's lock, so it is ours to remove.
@@ -170,7 +204,7 @@ def ensure(defn, env, *, run=None, progress=None, lock_factory=None) -> Plan:
             why = ((getattr(r, "stderr", "") or getattr(r, "stdout", "") or "").strip())[-500:]
             raise WorkerEmulatorError(
                 f"docker compose up failed for {p.container}: {why} (a port in use: set "
-                f"{GRPC_BASE_ENV}/{REST_BASE_ENV})")
+                f"{profile.grpc_base_env}/{profile.rest_base_env})")
     except BaseException:
         lock.release()
         raise
@@ -186,7 +220,7 @@ def teardown(*, run=None) -> list:
     failures = []
     for worker, up in list(_ACTIVE.items()):
         try:
-            cenv = _compose_env(up.plan.compose_overrides(), run)
+            cenv = _compose_env(up.plan, run)
             r = _down(up.compose, cenv, run)
             if getattr(r, "returncode", 0):
                 failures.append((up.plan.container,

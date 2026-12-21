@@ -212,7 +212,8 @@ once:
   parallel with `SLT_KEEP_SERVICES=1`.
 - **Spanner** serializes read-write transactions in its emulator. Run it apart:
   `-m "live and not spanner"` in parallel, then `-m "live and spanner"` serially.
-- **Per-worker Spanner emulators** (`spanner_emulator: per_worker`, live engine only). A case whose
+- **Per-worker Spanner emulators** (`spanner_emulator: per_worker`; the integration engine's are in
+  [INTEGRATION-ENGINE.md](INTEGRATION-ENGINE.md#per-worker-spanner-emulators-spanner_emulator-per_worker)). A case whose
   app reaches Spanner only through the JDBC URL tokens can opt in; it then carries the
   `spanner_per_worker` marker beside `spanner`, and the split becomes
   `-m "live and (not spanner or spanner_per_worker)"` in parallel, then

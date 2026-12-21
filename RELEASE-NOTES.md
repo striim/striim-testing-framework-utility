@@ -315,9 +315,19 @@ the last release; the release makes it that version's entry.
   so it can run in the parallel pass: select it with
   `-m "live and (not spanner or spanner_per_worker)"`. Only cases whose app reaches Spanner through
   the `${SPANNER_*_URL}` JDBC tokens qualify; a Spanner reader or writer in the TQL is refused. The
-  worker removes its emulator when its session ends. Without the key nothing changes. The
-  integration engine does not have it yet. See
+  worker removes its emulator when its session ends. Without the key nothing changes. See
   [ENGINE.md](docs/internals/ENGINE.md#parallel-runs-slt_parallel1).
+- **Per-worker Spanner emulators for JDBC-only integration cases.** The same key in an integration
+  `test.yaml`: under `SLT_PARALLEL=1` in xdist worker `gw<N>` the case gets
+  `<INT_STACK_PREFIX->int-spanner-gw<N>` on ports `INT_SPANNER_WORKER_GRPC_BASE_PORT`/`_REST_BASE_PORT`
+  + N (19310/19410); select it with `-m "integration and (not spanner or spanner_per_worker)"`. An
+  `op:`/`udf:` module named as a Spanner reader or writer is refused, and so is the key in a perf
+  case. Without the key nothing changes. See
+  [INTEGRATION-ENGINE.md](docs/internals/INTEGRATION-ENGINE.md#per-worker-spanner-emulators-spanner_emulator-per_worker).
+- **The integration Spanner admin client and `spanner_client` fixture dial the emulator they name.**
+  Both set `SPANNER_EMULATOR_HOST` for the whole process on first use; now only while a client is
+  built. The harness JVM no longer inherits the stack emulator's address from the engine; the
+  Spanner operators in use name their emulator in a JDBC URL or a property.
 - **The live Spanner admin client dials the emulator its connection names.** It used to set
   `SPANNER_EMULATOR_HOST` for the whole process on first use, so every later client in that
   process reached the first emulator. The variable is now set only while a client is built.

@@ -474,7 +474,8 @@ Google's Cloud Spanner emulator, with an instance and two databases: `gsql` (Goo
 - The emulator runs one read-write transaction at a time: run Spanner tests serially. A live
   case that reaches Spanner only through `${SPANNER_GSQL_URL}`/`${SPANNER_PG_URL}` can set
   `spanner_emulator: per_worker` to get an emulator per xdist worker in a parallel run
-  ([ENGINE.md](internals/ENGINE.md#parallel-runs-slt_parallel1)).
+  ([ENGINE.md](internals/ENGINE.md#parallel-runs-slt_parallel1)); so can an integration case on
+  those tokens ([INTEGRATION-ENGINE.md](internals/INTEGRATION-ENGINE.md#per-worker-spanner-emulators-spanner_emulator-per_worker)).
 
 ## Bigtable (`bigtable`)
 
