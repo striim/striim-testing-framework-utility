@@ -20,8 +20,9 @@ from striim_test_launcher.inventory import (
 )
 from striim_test_launcher.maintenance import (
     check_no_symlink_ancestors,
-    cleanup_data_dir,
+    format_size,
     generation_file,
+    inspect_cleanup_report,
     read_active_generation,
     repair_working_copy,
 )
@@ -29,6 +30,7 @@ from striim_test_launcher.platform_paths import (
     check_python_version,
     check_supported_platform,
     project_key,
+    user_data_root,
     working_copy_paths,
 )
 from striim_test_launcher.project_binding import (
@@ -86,7 +88,7 @@ commands:
   ledger                replay an unfinished ownership ledger
   preflight             run the live preflight / teardown driver
   repair                build a fresh working copy generation beside an altered one
-  cleanup               remove unused old generations, old releases and staging dirs
+  cleanup               report old releases, generations and staging dirs (report-only)
 
 options:
   -h, --help            show this help message and exit
@@ -127,15 +129,17 @@ _SUB_HELP = {
         "Download and verify a runnable example bundle.\n"
     ),
     "repair": (
-        "usage: striim-test repair [--targets PATH]\n\n"
+        "usage: striim-test repair [--targets PATH | --fetch]\n\n"
         "Build a fresh verified working copy generation beside the existing one without editing\n"
-        "in place or touching project state. Requires --targets PATH or GOLD_TARGETS.\n"
+        "in place or touching project state. Requires --targets PATH (or GOLD_TARGETS), or\n"
+        "--fetch to repair the fetch working copy.\n"
     ),
     "cleanup": (
         "usage: striim-test cleanup [--dry-run]\n\n"
-        "Remove unused old generations, old release working copies and staging directories under\n"
-        "the launcher data directory. Skips leased trees and trees referenced by running or\n"
-        "stopped Docker containers. Deletes nothing if Docker references cannot be determined.\n"
+        "Report-only: list old releases, old generations and staging directories under the\n"
+        "launcher data directory with their sizes, non-blocking lease status, and best-effort\n"
+        "Docker container references (running or stopped), along with manual removal guidance.\n"
+        "Never deletes or modifies files (--dry-run is accepted as a no-op alias).\n"
     ),
 }
 
@@ -282,6 +286,7 @@ def _resolve_plan(
 ):
     """Resolve manifest, Striim source (single read of each input), working-copy key, target
     module/argv, and validate inputs. Hands the clone only plain settings it already honours."""
+    repair_fetch = False
     if command in ("list", "run", "doctor"):
         raw_targets, _ = _extract_option(rest, "targets", remove=False)
         bound: BoundProject | None = bind_project(raw_targets, base_env, caller_cwd)
@@ -298,14 +303,25 @@ def _resolve_plan(
         teradata_opt_in = effective_teradata_opt_in(base_env, bound.root, caller_cwd)
     elif command == "repair":
         raw_targets, extra_args = _extract_option(rest, "targets", remove=True)
+        if "--fetch" in extra_args:
+            repair_fetch = True
+            extra_args = [a for a in extra_args if a != "--fetch"]
         if extra_args:
             raise LauncherError(
-                f"repair accepts only --targets PATH; unexpected argument(s): {' '.join(extra_args)}"
+                f"repair accepts only --targets PATH or --fetch; unexpected argument(s): {' '.join(extra_args)}"
             )
-        bound = bind_project(raw_targets, base_env, caller_cwd)
-        forwarded = []
-        key_dir = bound.root
-        teradata_opt_in = effective_teradata_opt_in(base_env, bound.root, caller_cwd)
+        if repair_fetch and raw_targets is not None:
+            raise LauncherError("repair cannot combine --fetch with --targets")
+        if repair_fetch:
+            bound = None
+            forwarded = ["--fetch"]
+            key_dir = "_fetch"
+            teradata_opt_in = ""
+        else:
+            bound = bind_project(raw_targets, base_env, caller_cwd)
+            forwarded = []
+            key_dir = bound.root
+            teradata_opt_in = effective_teradata_opt_in(base_env, bound.root, caller_cwd)
     else:
         bound = None
         forwarded = list(rest)
@@ -317,9 +333,10 @@ def _resolve_plan(
     striim_url = ""
     striim_url_origin = ""
     validated_manifest = None
-    source_mode = "fetch" if command == "fetch" else "none"
+    is_fetch_key = command == "fetch" or repair_fetch
+    source_mode = "fetch" if is_fetch_key else "none"
 
-    if command != "fetch":
+    if not is_fetch_key:
         # Refuse SLT_STRIIM_DEPS_MANIFEST in dotenv files and unsupported SLT_STRIIM_PACKAGES_URL.
         check_shell_only_source_keys(
             base_env, bound.root if bound is not None else None, caller_cwd
@@ -357,7 +374,7 @@ def _resolve_plan(
         else:
             source_mode = "none"
 
-    if command == "fetch":
+    if is_fetch_key:
         installer_digest = effective_installer_digest({}, caller_cwd, None)
     elif validated_manifest is not None:
         installer_digest = effective_installer_digest(
@@ -401,13 +418,15 @@ def _resolve_plan(
             "key": key,
             "lease_file": lease_file,
             "rel_dir": rel_dir,
+            "repair_label": "_fetch" if repair_fetch else str(bound.root),
             "work_dir": work_dir,
         }
 
     check_no_symlink_ancestors(rel_dir)
     _, work_dir = read_active_generation(rel_dir, key)
     check_no_symlink_layout(work_dir)
-    protected_roots = [work_dir, rel_dir, package_root(), bundle_dir]
+    data_root = user_data_root(base_env, platform=platform)
+    protected_roots = [data_root, work_dir, rel_dir, package_root(), bundle_dir]
 
     if command == "fetch":
         raw_dest, _ = _extract_option(forwarded, "destination", remove=False)
@@ -549,31 +568,40 @@ def launch(
     bundle = load_bundle(bundle_dir)
 
     if command == "cleanup":
-        dry_run = False
         for tok in rest:
-            if tok == "--dry-run":
-                dry_run = True
-            else:
+            if tok != "--dry-run":
                 raise LauncherError(
-                    f"cleanup accepts only --dry-run; unexpected argument: {tok!r}"
+                    f"cleanup accepts only --dry-run (report-only alias); unexpected argument: {tok!r}"
                 )
-        actions = cleanup_data_dir(bundle, base_env, dry_run=dry_run, platform=platform)
-        removed_count = 0
-        skipped_count = 0
-        for act in actions:
-            if act.action == "would_remove":
-                removed_count += 1
-                print(f"would remove: {act.path} ({act.reason})")
-            elif act.action == "removed":
-                removed_count += 1
-                print(f"removed: {act.path} ({act.reason})")
-            elif act.action == "skipped":
-                skipped_count += 1
-                print(f"skipped ({act.reason}): {act.path}")
-        if dry_run:
-            print(f"cleanup (dry-run): {removed_count} would be removed, {skipped_count} skipped")
+        report = inspect_cleanup_report(bundle, base_env, platform=platform)
+        print(f"Launcher data directory: {report.data_root}")
+        print(f"Current release: {report.current_release}")
+        if not report.entries:
+            print("Found 0 old releases, old generations, or staging directories (report-only; nothing deleted).")
         else:
-            print(f"cleanup: {removed_count} removed, {skipped_count} skipped")
+            print(
+                f"Found {len(report.entries)} old or staging entr"
+                f"{'y' if len(report.entries) == 1 else 'ies'} (report-only; nothing deleted):"
+            )
+            for item in report.entries:
+                sz = format_size(item.size_bytes, partial=item.size_partial)
+                print(
+                    f"  {item.path} | {item.kind} | size: {sz} | "
+                    f"lease: {item.lease_status} | docker: {item.docker_status}"
+                )
+        print()
+        print("cleanup is report-only in this release; nothing was deleted or modified.")
+        if report.docker_error is not None:
+            print(
+                f"Docker container references could not be determined ({report.docker_error}); "
+                "check `docker ps -a` and `docker inspect` before removing any directory by hand."
+            )
+        print(
+            "To remove an unused entry by hand once its lease is free and no running or stopped "
+            "container references it (remove stopped containers with `docker rm` or "
+            "`docker compose down` first):"
+        )
+        print("  rm -rf '<path>'")
         return OK
 
     # Fast early validation before potentially waiting on a busy lease.
@@ -627,9 +655,9 @@ def launch(
                 plan["rel_dir"],
                 plan["key"],
                 bundle,
-                plan["bound"].root,
+                plan["repair_label"],
             )
-            print(f"repaired working copy for {res.project_root}")
+            print(f"repaired working copy for {res.target_label}")
             print(f"  previous: {res.previous_path} ({res.previous_status})")
             print(f"  active:   {res.active_path} (generation {res.generation})")
             if res.previous_path != res.active_path and (
@@ -637,7 +665,7 @@ def launch(
             ):
                 print(
                     "  note:     previous copy kept intact; run `striim-test cleanup` "
-                    "to remove unused generations"
+                    "to inspect old generations"
                 )
             return OK
         finally:
@@ -648,7 +676,15 @@ def launch(
         if not work_dir.exists() and not work_dir.is_symlink():
             extract_working_copy(bundle, work_dir)
         else:
-            verify_working_copy(work_dir, bundle, allow_generated=True)
+            try:
+                verify_working_copy(work_dir, bundle, allow_generated=True)
+            except LauncherError as exc:
+                if command == "fetch" and "striim-test repair" in exc.message:
+                    raise LauncherError(
+                        exc.message.replace("striim-test repair", "striim-test repair --fetch"),
+                        code=exc.code,
+                    ) from exc
+                raise
             revalidate_generated_outputs(
                 work_dir, bundle, teradata_opt_in=plan["teradata_opt_in"]
             )

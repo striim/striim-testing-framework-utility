@@ -1,11 +1,10 @@
-"""Working-copy generations, ``striim-test repair``, and ``striim-test cleanup``."""
+"""Working-copy generations, ``striim-test repair``, and report-only ``striim-test cleanup``."""
 from __future__ import annotations
 
 import json
 import os
 import re
 import secrets
-import shutil
 import stat
 import subprocess
 from dataclasses import dataclass
@@ -27,12 +26,13 @@ DOCKER_TIMEOUT_ENV = "STRIIM_TEST_DOCKER_TIMEOUT"
 _GEN_SUFFIX_RE = re.compile(r"^(?P<key>.+)\.g(?P<num>[1-9]\d*)$")
 _STAGING_RE = re.compile(r"^\.staging-(?P<work>.+)-(?P<pid>\d+)-(?P<tok>[0-9a-f]{12})$")
 _RELEASE_DIR_RE = re.compile(r"^[^/\\]+\+[0-9a-f]{12}$")
+_CONTAINER_ID_RE = re.compile(r"^[0-9a-f]{12,64}$")
 _INSPECT_BATCH_SIZE = 100
 
 
 @dataclass(frozen=True)
 class RepairResult:
-    project_root: Path
+    target_label: str
     previous_path: Path
     previous_status: str
     active_path: Path
@@ -40,10 +40,28 @@ class RepairResult:
 
 
 @dataclass(frozen=True)
-class CleanupAction:
+class ContainerRef:
+    cid: str
+    state: str  # "running" | "stopped" | "unknown"
+    paths: list[Path]
+
+
+@dataclass(frozen=True)
+class CleanupReportEntry:
     path: Path
-    action: str  # "removed" | "would_remove" | "skipped"
-    reason: str = ""
+    kind: str
+    size_bytes: int
+    size_partial: bool
+    lease_status: str
+    docker_status: str
+
+
+@dataclass(frozen=True)
+class CleanupReport:
+    data_root: Path
+    current_release: str
+    entries: list[CleanupReportEntry]
+    docker_error: str | None
 
 
 def check_no_symlink_ancestors(rel_dir: Path) -> None:
@@ -201,7 +219,9 @@ def _allocate_next_generation(rel_dir: Path, key: str, current_gen: int | None) 
         except OSError as exc:
             raise LauncherError(f"cannot inspect working copies under {work_root}: {exc}") from exc
 
-    if current_gen is None or has_gen0 or existing_gens:
+    # Advance from a positive recorded generation even when all work dirs were removed,
+    # so the reported path, pointer file, and next launch always agree.
+    if current_gen is None or current_gen > 0 or has_gen0 or existing_gens:
         max_seen = max([current_gen or 0, *existing_gens])
         next_gen = max_seen + 1
         while True:
@@ -216,7 +236,7 @@ def repair_working_copy(
     rel_dir: Path,
     key: str,
     bundle: ReleaseBundle,
-    project_root: Path,
+    target_label: str,
 ) -> RepairResult:
     """Build a fresh generation beside the old working copy. Caller must hold the exclusive lease.
 
@@ -253,7 +273,7 @@ def repair_working_copy(
     if next_gen > 0:
         write_active_generation(rel_dir, key, next_gen)
     return RepairResult(
-        project_root=project_root,
+        target_label=target_label,
         previous_path=prev_path,
         previous_status=prev_status,
         active_path=new_work_dir,
@@ -261,7 +281,7 @@ def repair_working_copy(
     )
 
 
-# --- Docker container reference detection (fail-closed, bounded timeouts) -------------------
+# --- Best-effort Docker container reference detection (report-only, bounded timeout) --------
 
 def docker_timeout(env: dict[str, str] | None = None) -> float:
     e = os.environ if env is None else env
@@ -282,43 +302,71 @@ def docker_timeout(env: dict[str, str] | None = None) -> float:
 
 
 def _path_variants(raw: str) -> list[Path]:
-    """Return lexical-normalized and realpath-resolved variants of an absolute host path."""
+    """Resolve with filesystem semantics first (handling symlink followed by ``..``), then keep
+    the lexical normalized spelling when distinct."""
     cleaned = raw.strip()
     if not cleaned.startswith("/"):
         return []
-    lex = Path(os.path.normpath(cleaned))
-    variants = [lex]
+    variants: list[Path] = []
     try:
-        res = lex.resolve(strict=False)
-        if res != lex:
-            variants.append(res)
+        resolved = Path(cleaned).resolve(strict=False)
+        variants.append(resolved)
     except OSError:
         pass
+    lex = Path(os.path.normpath(cleaned))
+    if lex not in variants:
+        variants.append(lex)
     return variants
 
 
-def _extract_container_host_paths(container: dict) -> list[Path]:
-    """Extract all host paths referenced by a container via mounts, binds, or Compose labels."""
+def _extract_container_ref(container: dict) -> tuple[ContainerRef | None, str | None]:
+    """Parse one ``docker inspect`` record; returns ``(ContainerRef, None)`` or ``(None, err)``."""
+    cid = container.get("Id")
+    if not isinstance(cid, str) or not _CONTAINER_ID_RE.fullmatch(cid.lower()):
+        return None, "missing or invalid container Id"
+
+    state_obj = container.get("State")
+    if isinstance(state_obj, dict) and isinstance(state_obj.get("Running"), bool):
+        state = "running" if state_obj["Running"] else "stopped"
+    else:
+        state = "unknown"
+
     paths: list[Path] = []
     mounts = container.get("Mounts")
-    if isinstance(mounts, list):
+    if mounts is not None:
+        if not isinstance(mounts, list):
+            return None, "malformed Mounts field"
         for m in mounts:
-            if isinstance(m, dict):
-                src = m.get("Source")
-                if isinstance(src, str) and src.startswith("/"):
-                    paths.extend(_path_variants(src))
+            if not isinstance(m, dict):
+                return None, "malformed Mounts entry"
+            mtype = m.get("Type")
+            src = m.get("Source")
+            if mtype == "bind" and (not isinstance(src, str) or not src.startswith("/")):
+                return None, "bind mount missing host Source"
+            if isinstance(src, str) and src.startswith("/"):
+                paths.extend(_path_variants(src))
 
     host_cfg = container.get("HostConfig")
-    if isinstance(host_cfg, dict):
+    if host_cfg is not None:
+        if not isinstance(host_cfg, dict):
+            return None, "malformed HostConfig field"
         hc_mounts = host_cfg.get("Mounts")
-        if isinstance(hc_mounts, list):
+        if hc_mounts is not None:
+            if not isinstance(hc_mounts, list):
+                return None, "malformed HostConfig.Mounts field"
             for m in hc_mounts:
-                if isinstance(m, dict):
-                    src = m.get("Source")
-                    if isinstance(src, str) and src.startswith("/"):
-                        paths.extend(_path_variants(src))
+                if not isinstance(m, dict):
+                    return None, "malformed HostConfig.Mounts entry"
+                mtype = m.get("Type")
+                src = m.get("Source")
+                if mtype == "bind" and (not isinstance(src, str) or not src.startswith("/")):
+                    return None, "HostConfig bind mount missing Source"
+                if isinstance(src, str) and src.startswith("/"):
+                    paths.extend(_path_variants(src))
         binds = host_cfg.get("Binds")
-        if isinstance(binds, list):
+        if binds is not None:
+            if not isinstance(binds, list):
+                return None, "malformed HostConfig.Binds field"
             for entry in binds:
                 if isinstance(entry, str) and entry.startswith("/"):
                     host_part = entry.split(":", 1)[0]
@@ -338,14 +386,17 @@ def _extract_container_host_paths(container: dict) -> list[Path]:
                     item = item.strip()
                     if item.startswith("/"):
                         paths.extend(_path_variants(item))
-    return paths
+
+    return ContainerRef(cid=cid, state=state, paths=paths), None
 
 
-def list_container_references(env: dict[str, str]) -> list[tuple[str, list[Path]]]:
-    """Query Docker for all containers (running and stopped) and return ``[(id, [paths])]``.
+def probe_container_references(
+    env: dict[str, str],
+) -> tuple[list[ContainerRef] | None, str | None]:
+    """Best-effort query of Docker containers (running and stopped).
 
-    Fails closed with ``LauncherError`` (exit 2) if ``docker`` is missing, fails, returns
-    unexpected output, or times out.
+    Returns ``(refs, None)`` on a complete validated snapshot, or ``(None, reason)`` when Docker
+    is unavailable, fails, returns malformed/incomplete output, or times out.
     """
     timeout = docker_timeout(env)
     try:
@@ -354,38 +405,42 @@ def list_container_references(env: dict[str, str]) -> list[tuple[str, list[Path]
             env=env,
             stdin=subprocess.DEVNULL,
             capture_output=True,
-            text=True,
             timeout=timeout,
         )
-    except FileNotFoundError as exc:
-        raise LauncherError(
-            f"cannot determine Docker container references (docker CLI not found: {exc}); "
-            "deleting nothing"
-        ) from exc
-    except subprocess.TimeoutExpired as exc:
-        raise LauncherError(
-            f"cannot determine Docker container references (docker ps timed out after "
-            f"{timeout:g}s); deleting nothing"
-        ) from exc
+    except FileNotFoundError:
+        return None, "docker CLI not found"
+    except subprocess.TimeoutExpired:
+        return None, f"docker ps timed out after {timeout:g}s"
     except OSError as exc:
-        raise LauncherError(
-            f"cannot determine Docker container references (failed to invoke docker: {exc}); "
-            "deleting nothing"
-        ) from exc
+        return None, f"docker ps error: {exc.__class__.__name__}"
 
     if ps.returncode != 0:
-        detail = (ps.stderr or ps.stdout or "").strip().splitlines()
-        summary = detail[0] if detail else f"exit {ps.returncode}"
-        raise LauncherError(
-            f"cannot determine Docker container references (docker ps failed: {summary}); "
-            "deleting nothing"
-        )
+        err_text = (ps.stderr or ps.stdout or b"").decode("utf-8", errors="replace").strip()
+        summary = err_text.splitlines()[0] if err_text else f"exit {ps.returncode}"
+        return None, f"docker ps failed: {summary}"
 
-    ids = [line.strip() for line in ps.stdout.splitlines() if line.strip()]
+    try:
+        ps_stdout = ps.stdout.decode("utf-8")
+    except UnicodeDecodeError:
+        return None, "malformed docker ps output"
+
+    ids: list[str] = []
+    seen_ids: set[str] = set()
+    for raw_line in ps_stdout.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if not _CONTAINER_ID_RE.fullmatch(line.lower()):
+            return None, "malformed container ID from docker ps"
+        if line in seen_ids:
+            return None, "duplicate container ID from docker ps"
+        seen_ids.add(line)
+        ids.append(line)
+
     if not ids:
-        return []
+        return [], None
 
-    refs: list[tuple[str, list[Path]]] = []
+    refs: list[ContainerRef] = []
     for i in range(0, len(ids), _INSPECT_BATCH_SIZE):
         batch = ids[i : i + _INSPECT_BATCH_SIZE]
         try:
@@ -394,92 +449,96 @@ def list_container_references(env: dict[str, str]) -> list[tuple[str, list[Path]
                 env=env,
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
-                text=True,
                 timeout=timeout,
             )
-        except subprocess.TimeoutExpired as exc:
-            raise LauncherError(
-                f"cannot determine Docker container references (docker inspect timed out after "
-                f"{timeout:g}s); deleting nothing"
-            ) from exc
+        except subprocess.TimeoutExpired:
+            return None, f"docker inspect timed out after {timeout:g}s"
         except OSError as exc:
-            raise LauncherError(
-                f"cannot determine Docker container references (docker inspect error: {exc}); "
-                "deleting nothing"
-            ) from exc
+            return None, f"docker inspect error: {exc.__class__.__name__}"
 
         if insp.returncode != 0:
-            detail = (insp.stderr or insp.stdout or "").strip().splitlines()
-            summary = detail[0] if detail else f"exit {insp.returncode}"
-            raise LauncherError(
-                f"cannot determine Docker container references (docker inspect failed: {summary}); "
-                "deleting nothing"
-            )
+            err_text = (insp.stderr or insp.stdout or b"").decode("utf-8", errors="replace").strip()
+            summary = err_text.splitlines()[0] if err_text else f"exit {insp.returncode}"
+            return None, f"docker inspect failed: {summary}"
 
         try:
-            parsed = json.loads(insp.stdout)
-        except ValueError as exc:
-            raise LauncherError(
-                f"cannot determine Docker container references (malformed docker inspect JSON: "
-                f"{exc}); deleting nothing"
-            ) from exc
+            parsed = json.loads(insp.stdout.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return None, "malformed docker inspect JSON"
+
         if not isinstance(parsed, list) or len(parsed) != len(batch):
-            raise LauncherError(
-                "cannot determine Docker container references (unexpected docker inspect response); "
-                "deleting nothing"
-            )
+            return None, "incomplete docker inspect response"
+
+        returned_ids: set[str] = set()
         for item in parsed:
             if not isinstance(item, dict):
-                raise LauncherError(
-                    "cannot determine Docker container references (invalid container record); "
-                    "deleting nothing"
-                )
-            cid = str(item.get("Id") or "unknown")
-            refs.append((cid, _extract_container_host_paths(item)))
+                return None, "invalid container record"
+            cref, err = _extract_container_ref(item)
+            if err is not None or cref is None:
+                return None, f"incomplete container record ({err})"
+            if cref.cid in returned_ids:
+                return None, "duplicate container record"
+            returned_ids.add(cref.cid)
+            refs.append(cref)
 
-    return refs
+        if returned_ids != set(batch):
+            return None, "mismatched container IDs in docker inspect response"
+
+    return refs, None
 
 
 def _find_referencing_container(
     candidate: Path,
-    container_refs: list[tuple[str, list[Path]]],
-) -> str | None:
-    """Return short container ID if any container mount/bind/label overlaps ``candidate``."""
+    container_refs: list[ContainerRef],
+) -> ContainerRef | None:
+    """Return the first container whose mount/bind/label overlaps ``candidate``."""
     cand_variants = _path_variants(str(candidate))
-    for cid, ref_paths in container_refs:
-        for rp in ref_paths:
+    for cref in container_refs:
+        for rp in cref.paths:
             for cv in cand_variants:
                 if rp == cv or cv in rp.parents or rp in cv.parents:
-                    return cid[:12]
+                    return cref
     return None
 
 
-# --- Lease probing and confined deletion for cleanup ----------------------------------------
+# --- Read-only lease probe and size inspection (never creates, writes, chmods, or blocks) ---
 
-def _probe_lease(lock_path: Path) -> tuple[bool, dict]:
-    """Non-blocking check whether ``lock_path`` is held, without creating files."""
+def _probe_lease(lock_path: Path) -> tuple[str, dict]:
+    """Non-blocking, read-only lease probe. Never creates files and never opens special files."""
     import fcntl
     from striim_test_launcher.lease import _read_holder
 
     if lock_path.parent.is_symlink():
-        raise LauncherError(f"lease directory {lock_path.parent} is a symlink; refusing to follow it")
-    if lock_path.is_symlink():
-        raise LauncherError(f"lease file {lock_path} is a symlink; refusing to follow it")
-    if not lock_path.exists():
-        return False, {}
-    nofollow = getattr(os, "O_NOFOLLOW", 0)
+        return "unknown (symlink lease dir)", {}
     try:
-        fd = os.open(lock_path, os.O_RDONLY | nofollow)
+        st = os.lstat(lock_path)
     except FileNotFoundError:
-        return False, {}
+        return "free", {}
     except OSError as exc:
-        raise LauncherError(f"cannot inspect lease {lock_path}: {exc}") from exc
+        return f"unknown ({exc.__class__.__name__})", {}
+    if stat.S_ISLNK(st.st_mode):
+        return "unknown (symlink lock file)", {}
+    if not stat.S_ISREG(st.st_mode):
+        return "unknown (non-regular lock file)", {}
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
+        fd = os.open(lock_path, flags)
+    except FileNotFoundError:
+        return "free", {}
+    except OSError as exc:
+        return f"unknown ({exc.__class__.__name__})", {}
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            return "unknown (non-regular lock file)", {}
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return False, {}
+            return "free", {}
         except BlockingIOError:
-            return True, _read_holder(fd)
+            return "held", _read_holder(fd)
+    except OSError as exc:
+        return f"unknown ({exc.__class__.__name__})", {}
     finally:
         try:
             os.close(fd)
@@ -487,241 +546,137 @@ def _probe_lease(lock_path: Path) -> tuple[bool, dict]:
             pass
 
 
-def _try_acquire_lease_nowait(lock_path: Path, work_dir: Path):
-    """Attempt non-blocking exclusive lease acquisition for cleanup."""
-    import fcntl
-    from striim_test_launcher.lease import WorkingCopyLease, _read_holder, _utc_now
-
-    parent = lock_path.parent
-    if parent.is_symlink():
-        raise LauncherError(f"lease directory {parent} is a symlink; refusing to follow it")
-    parent.mkdir(parents=True, exist_ok=True)
-    if lock_path.is_symlink():
-        raise LauncherError(f"lease file {lock_path} is a symlink; refusing to follow it")
-
-    nofollow = getattr(os, "O_NOFOLLOW", 0)
-    try:
-        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | nofollow, 0o600)
-    except OSError as exc:
-        raise LauncherError(f"cannot open lease {lock_path}: {exc}") from exc
-
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        holder = _read_holder(fd)
-        try:
-            os.close(fd)
-        except OSError:
-            pass
-        return None, holder
-    except BaseException:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
-        raise
-
-    return WorkingCopyLease(lock_path, fd, work_dir, _utc_now(), "cleanup"), {}
+def _format_lease_status(state: str, holder: dict) -> str:
+    if state == "held":
+        pid = holder.get("pid", "unknown")
+        started = holder.get("started", "unknown")
+        return f"held (pid {pid}, started {started})"
+    return state
 
 
-def _format_lease_holder(holder: dict) -> str:
-    pid = holder.get("pid", "unknown")
-    started = holder.get("started", "unknown")
-    return f"leased by pid {pid}, started {started}"
-
-
-def _any_release_lease_held(rel_dir: Path) -> tuple[bool, dict]:
-    """Return ``(True, holder)`` if any lease file under ``rel_dir/leases`` is currently locked."""
+def _any_release_lease_status(rel_dir: Path) -> str:
+    """Summarize whether any lease file under ``rel_dir/leases`` is held or non-regular."""
     leases_dir = rel_dir / "leases"
     if leases_dir.is_symlink():
-        return True, {"pid": "symlink", "started": "unknown"}
-    if not leases_dir.is_dir():
-        return False, {}
+        return "unknown (symlink leases dir)"
+    try:
+        lst = os.lstat(leases_dir)
+    except FileNotFoundError:
+        return "free"
+    except OSError as exc:
+        return f"unknown ({exc.__class__.__name__})"
+    if not stat.S_ISDIR(lst.st_mode):
+        return "unknown (non-directory leases path)"
     try:
         entries = sorted(os.scandir(leases_dir), key=lambda e: e.name)
-    except OSError:
-        return True, {"pid": "unreadable", "started": "unknown"}
+    except OSError as exc:
+        return f"unknown ({exc.__class__.__name__})"
+
+    unknown_seen: str | None = None
     for entry in entries:
         if not entry.name.endswith(".lock"):
             continue
-        p = Path(entry.path)
-        if p.is_symlink():
-            return True, {"pid": "symlink", "started": "unknown"}
-        held, holder = _probe_lease(p)
-        if held:
-            return True, holder
-    return False, {}
+        state, holder = _probe_lease(Path(entry.path))
+        if state == "held":
+            return _format_lease_status(state, holder)
+        if state != "free" and unknown_seen is None:
+            unknown_seen = state
+    return unknown_seen if unknown_seen is not None else "free"
 
 
-def _assert_real_dir_strictly_within(target: Path, data_root: Path, data_root_real: Path) -> None:
-    """Confirm ``target`` and every component from ``data_root`` down is a real directory
-    strictly inside ``data_root_real`` (never a symlink and never escaping ``data_root``)."""
-    if data_root.is_symlink():
-        raise LauncherError(f"launcher data directory {data_root} must not be a symlink")
+def _dir_size_bytes(path: Path) -> tuple[int, bool]:
+    """Compute regular-file byte total under ``path`` using ``lstat`` only (never follows
+    symlinks, never opens files, skips FIFOs/sockets/devices, tolerates unreadable dirs)."""
+    total = 0
+    partial = False
     try:
-        rel_parts = target.relative_to(data_root).parts
-    except ValueError as exc:
-        raise LauncherError(
-            f"refusing to delete {target}: path is outside launcher data dir {data_root}"
-        ) from exc
-    if not rel_parts:
-        raise LauncherError(f"refusing to delete launcher data root {data_root}")
-
-    cur = data_root
-    for part in rel_parts:
-        cur = cur / part
-        if cur.is_symlink():
-            raise LauncherError(f"refusing to traverse or delete symlink {cur}")
-
-    st = target.lstat()
-    if not stat.S_ISDIR(st.st_mode):
-        raise LauncherError(f"refusing to remove non-directory {target}")
-    target_real = target.resolve()
-    if data_root_real not in target_real.parents:
-        raise LauncherError(
-            f"refusing to delete {target}: resolved path {target_real} escapes {data_root_real}"
-        )
-
-
-def _safe_rmtree_within(target: Path, data_root: Path, data_root_real: Path) -> None:
-    """Recursively delete ``target`` strictly inside ``data_root`` without following symlinks."""
-    _assert_real_dir_strictly_within(target, data_root, data_root_real)
-    target_real = target.resolve()
-
-    def _onexc(func, path_str, exc):
-        p = Path(path_str)
-        if p.is_symlink():
-            raise exc
-        try:
-            p_real = p.resolve(strict=False)
-        except OSError:
-            raise exc
-        if p_real != target_real and target_real not in p_real.parents:
-            raise exc
-        if data_root_real not in p_real.parents:
-            raise exc
-        parent = p.parent
-        if not parent.is_symlink():
-            parent_real = parent.resolve(strict=False)
-            if (parent_real == target_real or target_real in parent_real.parents) and (
-                data_root_real in parent_real.parents
-            ):
-                try:
-                    os.chmod(parent, 0o700)
-                except OSError:
-                    pass
-        try:
-            st = os.lstat(p)
-            if stat.S_ISDIR(st.st_mode):
-                os.chmod(p, 0o700)
-            elif stat.S_ISREG(st.st_mode):
-                os.chmod(p, 0o600)
-        except OSError:
-            pass
-        func(path_str)
-
-    shutil.rmtree(target, onexc=_onexc)
-
-
-def _is_candidate_still_inactive(rel_dir: Path, name: str, key: str) -> bool:
-    """Re-verify under lease that ``name`` in the current release is not the active generation."""
-    gen_path = generation_file(rel_dir, key)
-    if gen_path.is_symlink():
-        return False
-    if not gen_path.exists():
-        _, gen_num = _parse_work_name(name)
-        return gen_num >= 1
-    try:
-        _, active_path = read_active_generation(rel_dir, key)
-    except LauncherError:
-        return False
-    return active_path.name != name
-
-
-def _try_remove_empty_old_release(
-    rel_dir: Path,
-    data_root: Path,
-    data_root_real: Path,
-    container_refs: list[tuple[str, list[Path]]],
-) -> bool:
-    """Remove an old release directory once its ``work/`` dir is empty and unreferenced/unleased."""
-    if rel_dir.is_symlink() or not rel_dir.is_dir():
-        return False
-    if _find_referencing_container(rel_dir, container_refs) is not None:
-        return False
-    allowed_children = {"work", "leases", GENERATIONS_DIRNAME}
-    try:
-        top_entries = list(os.scandir(rel_dir))
+        st = os.lstat(path)
     except OSError:
-        return False
-    for entry in top_entries:
-        if entry.is_symlink() or entry.name not in allowed_children:
-            return False
+        return 0, True
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        return (st.st_size if stat.S_ISREG(st.st_mode) else 0), False
 
-    work_dir = rel_dir / "work"
-    if work_dir.exists():
-        if work_dir.is_symlink() or not work_dir.is_dir():
-            return False
+    stack = [path]
+    while stack:
+        cur = stack.pop()
         try:
-            with os.scandir(work_dir) as it:
-                if next(it, None) is not None:
-                    return False
+            with os.scandir(cur) as it:
+                for entry in it:
+                    try:
+                        est = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        partial = True
+                        continue
+                    mode = est.st_mode
+                    if stat.S_ISREG(mode):
+                        total += est.st_size
+                    elif stat.S_ISDIR(mode):
+                        stack.append(Path(entry.path))
+                    # Symlinks, FIFOs, sockets, and devices are skipped without opening.
         except OSError:
-            return False
-
-    # Acquire every lease file in the old release non-blocking so removal cannot race an old run.
-    acquired = []
-    leases_dir = rel_dir / "leases"
-    try:
-        if leases_dir.is_dir() and not leases_dir.is_symlink():
-            for entry in sorted(os.scandir(leases_dir), key=lambda e: e.name):
-                if entry.is_symlink():
-                    return False
-                if not entry.name.endswith(".lock"):
-                    continue
-                lease_obj, _ = _try_acquire_lease_nowait(Path(entry.path), rel_dir)
-                if lease_obj is None:
-                    return False
-                acquired.append(lease_obj)
-        _safe_rmtree_within(rel_dir, data_root, data_root_real)
-        return True
-    finally:
-        for lease_obj in acquired:
-            lease_obj.release()
+            partial = True
+    return total, partial
 
 
-def cleanup_data_dir(
+def format_size(size_bytes: int, *, partial: bool = False) -> str:
+    prefix = ">=" if partial else ""
+    value = float(size_bytes)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if value < 1024.0 or unit == "TiB":
+            if unit == "B":
+                return f"{prefix}{int(value)} B"
+            return f"{prefix}{value:.1f} {unit}"
+        value /= 1024.0
+    return f"{prefix}{size_bytes} B"
+
+
+def _format_docker_status(
+    cand: Path,
+    container_refs: list[ContainerRef] | None,
+    docker_error: str | None,
+) -> str:
+    if container_refs is None:
+        return f"unknown ({docker_error or 'docker unavailable'})"
+    hit = _find_referencing_container(cand, container_refs)
+    if hit is not None:
+        return f"referenced ({hit.cid[:12]}, {hit.state})"
+    return "none"
+
+
+def inspect_cleanup_report(
     bundle: ReleaseBundle,
     env: dict[str, str],
     *,
-    dry_run: bool = False,
     platform: str | None = None,
-) -> list[CleanupAction]:
-    """Remove old generations, old release working copies, and staging dirs inside the
-    launcher's data dir.
+) -> CleanupReport:
+    """Report-only inspection of old releases, old generations, and staging dirs under the
+    launcher's data directory.
 
-    Skips leased trees, container-referenced trees (running or stopped), and symlinks.
-    Deletes nothing and raises ``LauncherError`` (exit 2) when Docker container references
-    cannot be determined. Never touches project state or anything outside the data dir.
+    Never deletes files, never creates lock files, never changes permissions or modes, and
+    never opens special files (FIFOs, sockets, devices).
     """
     data_root = user_data_root(env, platform=platform)
     if data_root.is_symlink():
         raise LauncherError(
-            f"launcher data directory {data_root} must not be a symlink; refusing cleanup"
+            f"launcher data directory {data_root} must not be a symlink; refusing inspection"
         )
 
-    # Always query Docker first (fail-closed if unreachable, missing, failing, or timed out).
-    container_refs = list_container_references(env)
+    # Validate timeout eagerly even if data_root does not exist yet.
+    docker_timeout(env)
+    current_rel_name = f"{bundle.version}+{bundle.release_digest[:12]}"
+    container_refs, docker_error = probe_container_references(env)
 
     if not data_root.exists():
-        return []
+        return CleanupReport(
+            data_root=data_root,
+            current_release=current_rel_name,
+            entries=[],
+            docker_error=docker_error,
+        )
     if not data_root.is_dir():
         raise LauncherError(f"launcher data path {data_root} is not a directory")
 
-    data_root_real = data_root.resolve()
-    current_rel_name = f"{bundle.version}+{bundle.release_digest[:12]}"
-    actions: list[CleanupAction] = []
-
+    entries: list[CleanupReportEntry] = []
     try:
         rel_entries = sorted(os.scandir(data_root), key=lambda e: e.name)
     except OSError as exc:
@@ -731,127 +686,113 @@ def cleanup_data_dir(
         if not _RELEASE_DIR_RE.fullmatch(rel_entry.name):
             continue
         rel_dir = Path(rel_entry.path)
-        if rel_entry.is_symlink():
-            actions.append(CleanupAction(rel_dir, "skipped", "symlink"))
+        try:
+            rst = rel_entry.stat(follow_symlinks=False)
+        except OSError:
             continue
-        if not rel_entry.is_dir(follow_symlinks=False):
+        if stat.S_ISLNK(rst.st_mode) or not stat.S_ISDIR(rst.st_mode):
             continue
 
         is_current_release = rel_entry.name == current_rel_name
         work_root = rel_dir / "work"
-        if work_root.is_symlink():
-            actions.append(CleanupAction(work_root, "skipped", "symlink"))
-            continue
-        if not work_root.exists():
+        try:
+            wst = os.lstat(work_root)
+        except FileNotFoundError:
             if not is_current_release:
-                if dry_run:
-                    cid = _find_referencing_container(rel_dir, container_refs)
-                    if cid is not None:
-                        actions.append(CleanupAction(rel_dir, "skipped", f"referenced by container {cid}"))
-                    else:
-                        held, holder = _any_release_lease_held(rel_dir)
-                        if held:
-                            actions.append(CleanupAction(rel_dir, "skipped", _format_lease_holder(holder)))
-                        else:
-                            actions.append(CleanupAction(rel_dir, "would_remove", "empty old release"))
-                else:
-                    if _try_remove_empty_old_release(rel_dir, data_root, data_root_real, container_refs):
-                        actions.append(CleanupAction(rel_dir, "removed", "empty old release"))
+                size_b, partial = _dir_size_bytes(rel_dir)
+                entries.append(
+                    CleanupReportEntry(
+                        path=rel_dir,
+                        kind=f"empty other release ({rel_entry.name})",
+                        size_bytes=size_b,
+                        size_partial=partial,
+                        lease_status=_any_release_lease_status(rel_dir),
+                        docker_status=_format_docker_status(rel_dir, container_refs, docker_error),
+                    )
+                )
             continue
-        if not work_root.is_dir():
+        except OSError:
+            continue
+        if stat.S_ISLNK(wst.st_mode) or not stat.S_ISDIR(wst.st_mode):
             continue
 
         try:
             work_entries = sorted(os.scandir(work_root), key=lambda e: e.name)
-        except OSError as exc:
-            actions.append(CleanupAction(work_root, "skipped", f"unreadable: {exc}"))
+        except OSError:
+            continue
+
+        if not work_entries and not is_current_release:
+            size_b, partial = _dir_size_bytes(rel_dir)
+            entries.append(
+                CleanupReportEntry(
+                    path=rel_dir,
+                    kind=f"empty other release ({rel_entry.name})",
+                    size_bytes=size_b,
+                    size_partial=partial,
+                    lease_status=_any_release_lease_status(rel_dir),
+                    docker_status=_format_docker_status(rel_dir, container_refs, docker_error),
+                )
+            )
             continue
 
         for entry in work_entries:
             cand = Path(entry.path)
-            if entry.is_symlink():
-                actions.append(CleanupAction(cand, "skipped", "symlink"))
+            try:
+                est = entry.stat(follow_symlinks=False)
+            except OSError:
                 continue
-            if not entry.is_dir(follow_symlinks=False):
+            if stat.S_ISLNK(est.st_mode) or not stat.S_ISDIR(est.st_mode):
                 continue
 
             is_staging = entry.name.startswith(".staging-")
             if is_staging:
                 base_key = _parse_staging_key(entry.name)
+                kind = "staging dir"
             else:
                 base_key, gen_num = _parse_work_name(entry.name)
                 if is_current_release:
                     gen_path = generation_file(rel_dir, base_key)
                     if gen_path.is_symlink():
-                        actions.append(CleanupAction(cand, "skipped", "symlink generation metadata"))
-                        continue
-                    if not gen_path.exists():
+                        kind = "generation (symlink metadata)"
+                    elif not gen_path.exists():
                         if gen_num == 0:
-                            # Active generation 0 in current release; keep.
+                            # Active generation 0 in current release; not an old entry.
                             continue
+                        kind = "old generation"
                     else:
                         try:
                             _, active_path = read_active_generation(rel_dir, base_key)
                         except LauncherError:
-                            actions.append(CleanupAction(cand, "skipped", "corrupt generation metadata"))
-                            continue
-                        if active_path.name == entry.name:
-                            # Active generation in current release; keep.
-                            continue
-
-            # Check container references (running or stopped).
-            cid = _find_referencing_container(cand, container_refs)
-            if cid is not None:
-                actions.append(CleanupAction(cand, "skipped", f"referenced by container {cid}"))
-                continue
-
-            # Check exclusive lease.
-            if base_key is None:
-                held, holder = _any_release_lease_held(rel_dir)
-                if held:
-                    actions.append(CleanupAction(cand, "skipped", _format_lease_holder(holder)))
-                    continue
-                if dry_run:
-                    actions.append(CleanupAction(cand, "would_remove", "staging dir"))
+                            kind = "generation (corrupt metadata)"
+                        else:
+                            if active_path.name == entry.name:
+                                # Active generation in current release; not an old entry.
+                                continue
+                            kind = "old generation"
                 else:
-                    _safe_rmtree_within(cand, data_root, data_root_real)
-                    actions.append(CleanupAction(cand, "removed", "staging dir"))
-                continue
+                    kind = f"other release ({rel_entry.name})"
 
-            lock_path = rel_dir / "leases" / f"{base_key}.lock"
-            if dry_run:
-                try:
-                    held, holder = _probe_lease(lock_path)
-                except LauncherError as exc:
-                    actions.append(CleanupAction(cand, "skipped", exc.message))
-                    continue
-                if held:
-                    actions.append(CleanupAction(cand, "skipped", _format_lease_holder(holder)))
-                    continue
-                reason = "staging dir" if is_staging else ("old generation" if is_current_release else "old release")
-                actions.append(CleanupAction(cand, "would_remove", reason))
-                continue
+            size_b, partial = _dir_size_bytes(cand)
+            if base_key is None:
+                lease_str = _any_release_lease_status(rel_dir)
+            else:
+                lstate, holder = _probe_lease(rel_dir / "leases" / f"{base_key}.lock")
+                lease_str = _format_lease_status(lstate, holder)
 
-            try:
-                lease_obj, holder = _try_acquire_lease_nowait(lock_path, cand)
-            except LauncherError as exc:
-                actions.append(CleanupAction(cand, "skipped", exc.message))
-                continue
-            if lease_obj is None:
-                actions.append(CleanupAction(cand, "skipped", _format_lease_holder(holder)))
-                continue
-            try:
-                if is_current_release and not is_staging:
-                    if not _is_candidate_still_inactive(rel_dir, entry.name, base_key):
-                        actions.append(CleanupAction(cand, "skipped", "became active generation"))
-                        continue
-                _safe_rmtree_within(cand, data_root, data_root_real)
-                reason = "staging dir" if is_staging else ("old generation" if is_current_release else "old release")
-                actions.append(CleanupAction(cand, "removed", reason))
-            finally:
-                lease_obj.release()
+            entries.append(
+                CleanupReportEntry(
+                    path=cand,
+                    kind=kind,
+                    size_bytes=size_b,
+                    size_partial=partial,
+                    lease_status=lease_str,
+                    docker_status=_format_docker_status(cand, container_refs, docker_error),
+                )
+            )
 
-        if not is_current_release and not dry_run:
-            _try_remove_empty_old_release(rel_dir, data_root, data_root_real, container_refs)
-
-    return actions
+    return CleanupReport(
+        data_root=data_root,
+        current_release=current_rel_name,
+        entries=entries,
+        docker_error=docker_error,
+    )
