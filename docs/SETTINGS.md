@@ -196,6 +196,7 @@ To use your own database instead of the container the framework starts, set its 
 | Setting | Where | Docker default | What it does |
 |---|---|---|---|
 | `SLT_MINIO_HOST_PORT` | shell, `.env` | `19000` | Host port the container publishes; change it when the port is in use. |
+| `SLT_MINIO_CPUS` | shell, `.env`, machine | `0.5` | CPUs the container may use. |
 | `SLT_MINIO_MEM_LIMIT` | shell, `.env`, machine | `512m` | Memory limit of the container. |
 
 ### SQL Server (`mssql`)
@@ -441,6 +442,7 @@ The integration engine's own settings ([INTEGRATION-TESTS.md](INTEGRATION-TESTS.
 | Setting | Where | Docker default | What it does |
 |---|---|---|---|
 | `INT_MINIO_HOST_PORT` | shell, `.env` | `19100` | Host port the container publishes; change it when the port is in use. |
+| `INT_MINIO_CPUS` | shell, `.env`, machine | `0.5` | CPUs the container may use. |
 | `INT_MINIO_MEM_LIMIT` | shell, `.env`, machine | `512m` | Memory limit of the container. |
 
 ### MySQL, integration (`mysql`)
