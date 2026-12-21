@@ -443,7 +443,7 @@ def verify_working_copy(
             if inv is not None:
                 seen_files.add(rel)
                 if bool(mode & 0o111) != inv.executable:
-                    problems.append(f"executable bit drifted: {rel}")
+                    problems.append(f"executable bit changed: {rel}")
                     continue
                 if sha256_file(Path(entry.path)) != inv.sha256:
                     problems.append(f"file modified (SHA-256 mismatch): {rel}")
@@ -464,6 +464,6 @@ def verify_working_copy(
         shown = "; ".join(problems[:5])
         more = f" (+{len(problems) - 5} more)" if len(problems) > 5 else ""
         raise LauncherError(
-            f"working copy drift detected at {work_dir}: {shown}{more}. "
+            f"working copy integrity mismatch at {work_dir}: {shown}{more}. "
             f"Run `striim-test repair` to rebuild a clean working copy"
         )

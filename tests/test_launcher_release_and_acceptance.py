@@ -232,12 +232,12 @@ def test_wheel_acceptance_consumer_template_list_and_doctor(installed_cli, tmp_p
     assert "[ ok ] env:" in r_doc.stdout
     assert "[FAIL] striim:" in r_doc.stdout
 
-    # Drift detection through the real installed CLI: tamper a file -> exit 2 naming repair.
+    # Tamper detection through the real installed CLI: edit a file -> exit 2 naming repair.
     plugin_py = work_dirs[0] / "scripts" / "live" / "livetest" / "plugin.py"
     orig = plugin_py.read_bytes()
     try:
-        plugin_py.write_bytes(orig + b"\n# drift\n")
-        r_drift = subprocess.run(
+        plugin_py.write_bytes(orig + b"\n# tampered\n")
+        r_tampered = subprocess.run(
             [str(installed_cli), "list", "--targets", "gold-targets.yaml"],
             cwd=consumer,
             env=env,
@@ -245,8 +245,8 @@ def test_wheel_acceptance_consumer_template_list_and_doctor(installed_cli, tmp_p
             text=True,
             timeout=60,
         )
-        assert r_drift.returncode == 2
-        assert "striim-test repair" in r_drift.stderr
+        assert r_tampered.returncode == 2
+        assert "striim-test repair" in r_tampered.stderr
     finally:
         plugin_py.write_bytes(orig)
 

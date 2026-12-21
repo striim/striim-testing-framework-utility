@@ -232,7 +232,7 @@ def test_corrupted_payload_digest_refused(tmp_path):
         inventory.load_bundle(data_dir)
 
 
-# --- extraction, interrupted staging, drift, bytecode, census allowlist ---------------------
+# --- extraction, interrupted staging, tampering, bytecode, census allowlist -----------------
 
 def test_interrupted_extraction_staging_dir_is_ignored_and_fresh_extract_succeeds(tmp_path):
     data_dir = _make_bundle(tmp_path / "data", _minimal_framework_files())
@@ -251,7 +251,7 @@ def test_interrupted_extraction_staging_dir_is_ignored_and_fresh_extract_succeed
     inventory.verify_working_copy(work_dir, bundle)
 
 
-def test_tampered_file_drifted_mode_missing_file_and_stray_pyc_fail_naming_repair(tmp_path):
+def test_tampered_file_changed_mode_missing_file_and_stray_pyc_fail_naming_repair(tmp_path):
     data_dir = _make_bundle(tmp_path / "data", _minimal_framework_files())
     bundle = inventory.load_bundle(data_dir)
     work_dir = tmp_path / "work" / "proj"
@@ -280,7 +280,7 @@ def test_tampered_file_drifted_mode_missing_file_and_stray_pyc_fail_naming_repai
     (pycache / "plugin.cpython-312.pyc").unlink()
     pycache.rmdir()
 
-    # 3. Executable bit drift
+    # 3. Executable bit change
     sh = work_dir / "scripts/live/services/striim/download-dependencies.sh"
     sh.chmod(0o644)
     with pytest.raises(errors.LauncherError) as exc:
