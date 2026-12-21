@@ -1,4 +1,5 @@
-"""Phase 3 hermetic tests: side-by-side upgrades, repair, cleanup, macOS layout, CI, and docs.
+"""Phase 3 hermetic tests: side-by-side upgrades, repair, report-only cleanup, macOS layout,
+project-binding cross-release protection, CI, and docs.
 
 macOS path layout logic is unit-tested on Linux here; the real macOS leg is not run (no test Mac).
 """
@@ -29,7 +30,7 @@ LAUNCHER_DIR = REPO / "launcher"
 if str(LAUNCHER_DIR) not in sys.path:
     sys.path.insert(0, str(LAUNCHER_DIR))
 
-from striim_test_launcher import cli, errors, inventory, lease, platform_paths  # noqa: E402
+from striim_test_launcher import cli, errors, inventory, platform_paths  # noqa: E402
 
 _spec = importlib.util.spec_from_file_location("release", REPO / "tools" / "release.py")
 release = importlib.util.module_from_spec(_spec)
@@ -136,10 +137,12 @@ def _make_docker_stub(
     containers: list[dict] | None = None,
     ps_rc: int = 0,
     ps_stderr: str = "",
+    ps_raw_bytes_hex: str | None = None,
     inspect_rc: int = 0,
     inspect_stderr: str = "",
     inspect_raw_stdout: str | None = None,
-    sleep_seconds: float = 0.0,
+    ps_sleep_seconds: float = 0.0,
+    inspect_sleep_seconds: float = 0.0,
 ) -> Path:
     """Create a real executable ``docker`` stub script in ``bin_dir``."""
     bin_dir.mkdir(parents=True, exist_ok=True)
@@ -150,10 +153,12 @@ def _make_docker_stub(
                 "containers": containers or [],
                 "ps_rc": ps_rc,
                 "ps_stderr": ps_stderr,
+                "ps_raw_bytes_hex": ps_raw_bytes_hex,
                 "inspect_rc": inspect_rc,
                 "inspect_stderr": inspect_stderr,
                 "inspect_raw_stdout": inspect_raw_stdout,
-                "sleep_seconds": sleep_seconds,
+                "ps_sleep_seconds": ps_sleep_seconds,
+                "inspect_sleep_seconds": inspect_sleep_seconds,
             }
         ),
         encoding="utf-8",
@@ -163,10 +168,13 @@ def _make_docker_stub(
         f"#!{sys.executable}\n"
         "import json, sys, time\n"
         f"cfg = json.loads(open({str(cfg)!r}, encoding='utf-8').read())\n"
-        "if cfg['sleep_seconds'] > 0:\n"
-        "    time.sleep(cfg['sleep_seconds'])\n"
         "args = sys.argv[1:]\n"
         "if args and args[0] == 'ps':\n"
+        "    if cfg['ps_sleep_seconds'] > 0:\n"
+        "        time.sleep(cfg['ps_sleep_seconds'])\n"
+        "    if cfg['ps_raw_bytes_hex'] is not None:\n"
+        "        sys.stdout.buffer.write(bytes.fromhex(cfg['ps_raw_bytes_hex']))\n"
+        "        sys.exit(cfg['ps_rc'])\n"
         "    if cfg['ps_rc'] != 0:\n"
         "        sys.stderr.write(cfg['ps_stderr'] or 'cannot connect to daemon\\n')\n"
         "        sys.exit(cfg['ps_rc'])\n"
@@ -180,6 +188,8 @@ def _make_docker_stub(
         "            print(c['Id'])\n"
         "    sys.exit(0)\n"
         "if args and args[0] == 'inspect':\n"
+        "    if cfg['inspect_sleep_seconds'] > 0:\n"
+        "        time.sleep(cfg['inspect_sleep_seconds'])\n"
         "    if cfg['inspect_rc'] != 0:\n"
         "        sys.stderr.write(cfg['inspect_stderr'] or 'inspect failed\\n')\n"
         "        sys.exit(cfg['inspect_rc'])\n"
@@ -197,6 +207,39 @@ def _make_docker_stub(
     )
     stub.chmod(0o755)
     return stub
+
+
+def _lstat_snapshot(root: Path) -> dict[str, tuple[int, int, int, int, str]]:
+    """Capture ``{rel_path: (st_mode, st_ino, st_nlink, st_size, link_target)}`` without
+    following symlinks or opening any file (safe on FIFOs, sockets, and mode-000 dirs)."""
+    snap: dict[str, tuple[int, int, int, int, str]] = {}
+
+    def _walk(cur: Path, prefix: str) -> None:
+        st = os.lstat(cur)
+        target = os.readlink(cur) if stat.S_ISLNK(st.st_mode) else ""
+        snap[prefix or "."] = (st.st_mode, st.st_ino, st.st_nlink, st.st_size, target)
+        if stat.S_ISDIR(st.st_mode):
+            try:
+                entries = sorted(os.scandir(cur), key=lambda e: e.name)
+            except PermissionError:
+                return
+            for entry in entries:
+                rel = f"{prefix}/{entry.name}" if prefix else entry.name
+                _walk(Path(entry.path), rel)
+
+    if root.exists() or root.is_symlink():
+        _walk(root, "")
+    return snap
+
+
+def _parse_cleanup_report(stdout: str) -> dict[str, str]:
+    """Map each reported entry path to its full report line for per-path assertions."""
+    entries: dict[str, str] = {}
+    for line in stdout.splitlines():
+        if line.startswith("  ") and " | " in line:
+            path_part = line.strip().split(" | ", 1)[0].strip()
+            entries[path_part] = line
+    return entries
 
 
 def _clean_sub_env(extra: dict[str, str] | None = None) -> dict[str, str]:
@@ -335,7 +378,6 @@ def test_side_by_side_versions_coexist_without_pruning_old_release(tmp_path):
     assert homes[0] != homes[1]
     assert homes[0].parent.parent.name.startswith("0.3.2+")
     assert homes[1].parent.parent.name.startswith("0.3.3+")
-    # Both versions remain intact side by side; launching v2 never touches v1.
     assert (homes[0] / "scripts/live/livetest/plugin.py").read_text() == "# marker 0.3.2\n"
     assert (homes[1] / "scripts/live/livetest/plugin.py").read_text() == "# marker 0.3.3\n"
     inventory.verify_working_copy(homes[0], inventory.load_bundle(b1_dir))
@@ -378,7 +420,7 @@ def test_pip_uninstall_never_removes_user_data_working_copies(tmp_path):
     assert (work_dirs[0] / "scripts/live/livetest/plugin.py").read_bytes() == plugin_before
 
 
-# --- 2. striim-test repair ------------------------------------------------------------------
+# --- 2. striim-test repair (including 8975 & 8976) ------------------------------------------
 
 def test_repair_builds_fresh_generation_beside_altered_copy_and_leaves_project_state_alone(
     tmp_path, capsys
@@ -396,7 +438,6 @@ def test_repair_builds_fresh_generation_beside_altered_copy_and_leaves_project_s
     xdg = tmp_path / "xdg"
     env = {"XDG_DATA_HOME": str(xdg), "HOME": str(tmp_path)}
 
-    # First launch extracts generation 0 (work/<key>).
     homes: list[Path] = []
     rc = cli.launch(
         ["list", "--targets", str(manifest)],
@@ -410,7 +451,6 @@ def test_repair_builds_fresh_generation_beside_altered_copy_and_leaves_project_s
     gen0 = homes[-1]
     assert gen0.is_dir()
 
-    # Alter gen0: tamper file and drop stray .pyc.
     tampered = gen0 / "scripts/live/livetest/plugin.py"
     tampered.write_text("# tampered by user\n", encoding="utf-8")
     stray_pyc = gen0 / "scripts/live/livetest/stray.pyc"
@@ -427,7 +467,6 @@ def test_repair_builds_fresh_generation_beside_altered_copy_and_leaves_project_s
         )
     assert exc.value.code == 2
 
-    # Repair builds gen1 beside gen0 without editing gen0 in place or touching project state.
     rc_rep = cli.launch(
         ["repair", "--targets", str(manifest)],
         env=env,
@@ -442,17 +481,13 @@ def test_repair_builds_fresh_generation_beside_altered_copy_and_leaves_project_s
 
     gen1 = gen0.parent / f"{gen0.name}.g1"
     assert gen1.is_dir()
-    # Old altered copy is untouched (never edited in place or deleted).
     assert tampered.read_text(encoding="utf-8") == "# tampered by user\n"
     assert stray_pyc.is_file()
-    # New generation is clean and verifies with allow_generated=False.
     inventory.verify_working_copy(gen1, bundle, allow_generated=False)
     assert (gen1 / "scripts/live/livetest/plugin.py").read_text(encoding="utf-8") == "# marker 0.3.2\n"
-    # Project state is completely untouched.
     assert state_file.read_text(encoding="utf-8") == '{"keep": true}\n'
     assert rec_file.read_text(encoding="utf-8") == '{"record": 1}\n'
 
-    # Next launch automatically uses gen1 and passes.
     rc2 = cli.launch(
         ["list", "--targets", str(manifest)],
         env=env,
@@ -464,7 +499,6 @@ def test_repair_builds_fresh_generation_beside_altered_copy_and_leaves_project_s
     assert rc2 == 0
     assert homes[-1] == gen1.resolve()
 
-    # Repair a second time -> builds gen2 beside gen0 and gen1.
     rc_rep2 = cli.launch(
         ["repair", "--targets", str(manifest)],
         env=env,
@@ -477,7 +511,6 @@ def test_repair_builds_fresh_generation_beside_altered_copy_and_leaves_project_s
     assert gen2.is_dir() and gen1.is_dir() and gen0.is_dir()
     inventory.verify_working_copy(gen2, bundle, allow_generated=False)
 
-    # Next launch uses gen2.
     rc3 = cli.launch(
         ["list", "--targets", str(manifest)],
         env=env,
@@ -488,6 +521,157 @@ def test_repair_builds_fresh_generation_beside_altered_copy_and_leaves_project_s
     )
     assert rc3 == 0
     assert homes[-1] == gen2.resolve()
+
+
+def test_repair_advances_from_recorded_generation_when_work_dirs_are_gone(
+    tmp_path, capsys, monkeypatch
+):
+    """Regression for finding 8975: when all work dirs for a key are removed while the
+    generation pointer stays at gen 1, repair must advance to gen 2 so the reported path,
+    pointer, and next launch agree without a second extraction."""
+    b_dir = _make_bundle(tmp_path / "bundle")
+    proj = tmp_path / "proj"
+    manifest = _make_project(proj)
+    xdg = tmp_path / "xdg"
+    env = {"XDG_DATA_HOME": str(xdg), "HOME": str(tmp_path)}
+
+    homes: list[Path] = []
+    assert cli.launch(
+        ["list", "--targets", str(manifest)],
+        env=env,
+        cwd=proj,
+        data_dir=b_dir,
+        exec_fn=lambda exe, argv, cenv: (homes.append(Path(cenv["SLT_FRAMEWORK_HOME"])), 0)[1],
+        platform="linux",
+    ) == 0
+    gen0 = homes[0]
+    rel_dir = gen0.parent.parent
+    key = gen0.name
+
+    assert cli.launch(
+        ["repair", "--targets", str(manifest)],
+        env=env,
+        cwd=proj,
+        data_dir=b_dir,
+        platform="linux",
+    ) == 0
+    gen1 = gen0.parent / f"{key}.g1"
+    assert gen1.is_dir()
+
+    # Remove every work directory for this key while preserving generations/<key>.json (gen 1).
+    shutil.rmtree(gen0)
+    shutil.rmtree(gen1)
+    assert (rel_dir / "generations" / f"{key}.json").is_file()
+    capsys.readouterr()
+
+    # Second repair must advance to gen 2, NOT fall back to gen 0.
+    assert cli.launch(
+        ["repair", "--targets", str(manifest)],
+        env=env,
+        cwd=proj,
+        data_dir=b_dir,
+        platform="linux",
+    ) == 0
+    out = capsys.readouterr().out
+    gen2 = gen0.parent / f"{key}.g2"
+    assert str(gen2) in out and "(generation 2)" in out, out
+    assert gen2.is_dir()
+    assert not gen0.exists()
+
+    pointer = json.loads((rel_dir / "generations" / f"{key}.json").read_text(encoding="utf-8"))
+    assert pointer["generation"] == 2
+    assert pointer["active"] == f"{key}.g2"
+
+    # Next launch MUST reuse gen 2 directly without extracting again.
+    def _fail_extract(*args, **kwargs):
+        raise AssertionError("next launch must reuse repaired gen 2 without re-extracting")
+
+    monkeypatch.setattr(cli, "extract_working_copy", _fail_extract)
+    assert cli.launch(
+        ["list", "--targets", str(manifest)],
+        env=env,
+        cwd=proj,
+        data_dir=b_dir,
+        exec_fn=lambda exe, argv, cenv: (homes.append(Path(cenv["SLT_FRAMEWORK_HOME"])), 0)[1],
+        platform="linux",
+    ) == 0
+    assert homes[-1] == gen2.resolve()
+
+
+def test_repair_fetch_rebuilds_altered_fetch_working_copy_and_next_fetch_succeeds(
+    tmp_path, capsys
+):
+    """Regression for finding 8976: `striim-test repair --fetch` repairs the `_fetch` working copy."""
+    b_dir = _make_bundle(tmp_path / "bundle")
+    bundle = inventory.load_bundle(b_dir)
+    dest = tmp_path / "fetch-dest"
+    xdg = tmp_path / "xdg"
+    env = {"XDG_DATA_HOME": str(xdg), "HOME": str(tmp_path)}
+
+    # 1. Initial fetch creates _fetch gen 0 via stubbed handoff.
+    homes: list[Path] = []
+    assert cli.launch(
+        ["fetch", "--gcs-prefix", "gs://bucket/tool/1", "--destination", str(dest)],
+        env=env,
+        cwd=tmp_path,
+        data_dir=b_dir,
+        exec_fn=lambda exe, argv, cenv: (homes.append(Path(cenv["SLT_FRAMEWORK_HOME"])), 0)[1],
+        platform="linux",
+    ) == 0
+    fetch_gen0 = homes[0]
+    assert fetch_gen0.is_dir()
+
+    # 2. Drop a stray file in _fetch gen 0 -> next fetch refuses exit 2 naming `repair --fetch`.
+    stray = fetch_gen0 / "stray.txt"
+    stray.write_text("stray\n", encoding="utf-8")
+    with pytest.raises(errors.LauncherError, match="striim-test repair --fetch") as exc:
+        cli.launch(
+            ["fetch", "--gcs-prefix", "gs://bucket/tool/1", "--destination", str(dest)],
+            env=env,
+            cwd=tmp_path,
+            data_dir=b_dir,
+            exec_fn=lambda exe, argv, cenv: 0,
+            platform="linux",
+        )
+    assert exc.value.code == 2
+
+    # 3. `repair --fetch` builds .g1 beside altered gen 0.
+    assert cli.launch(
+        ["repair", "--fetch"],
+        env=env,
+        cwd=tmp_path,
+        data_dir=b_dir,
+        platform="linux",
+    ) == 0
+    out = capsys.readouterr().out
+    fetch_gen1 = fetch_gen0.parent / f"{fetch_gen0.name}.g1"
+    assert str(fetch_gen1) in out
+    assert fetch_gen1.is_dir()
+    assert stray.is_file()  # old copy left untouched
+    inventory.verify_working_copy(fetch_gen1, bundle, allow_generated=False)
+
+    # 4. Next fetch succeeds through stubbed handoff using .g1.
+    assert cli.launch(
+        ["fetch", "--gcs-prefix", "gs://bucket/tool/1", "--destination", str(dest)],
+        env=env,
+        cwd=tmp_path,
+        data_dir=b_dir,
+        exec_fn=lambda exe, argv, cenv: (homes.append(Path(cenv["SLT_FRAMEWORK_HOME"])), 0)[1],
+        platform="linux",
+    ) == 0
+    assert homes[-1] == fetch_gen1.resolve()
+
+    # 5. Combining --fetch with --targets is refused (exit 2).
+    manifest = _make_project(tmp_path / "proj")
+    with pytest.raises(errors.LauncherError) as exc2:
+        cli.launch(
+            ["repair", "--fetch", "--targets", str(manifest)],
+            env=env,
+            cwd=tmp_path,
+            data_dir=b_dir,
+            platform="linux",
+        )
+    assert exc2.value.code == 2
 
 
 def test_repair_handles_symlinked_old_work_dir_without_touching_target(tmp_path):
@@ -513,7 +697,6 @@ def test_repair_handles_symlinked_old_work_dir_without_touching_target(tmp_path)
     shutil.rmtree(gen0)
     gen0.symlink_to(victim)
 
-    # Launch refuses the symlinked working copy.
     with pytest.raises(errors.LauncherError, match="symlink"):
         cli.launch(
             ["list", "--targets", str(manifest)],
@@ -524,7 +707,6 @@ def test_repair_handles_symlinked_old_work_dir_without_touching_target(tmp_path)
             platform="linux",
         )
 
-    # Repair creates gen1 beside the symlinked gen0 without touching victim.
     assert cli.launch(
         ["repair", "--targets", str(manifest)],
         env=env,
@@ -537,7 +719,6 @@ def test_repair_handles_symlinked_old_work_dir_without_touching_target(tmp_path)
     gen1 = gen0.parent / f"{gen0.name}.g1"
     assert gen1.is_dir() and not gen1.is_symlink()
 
-    # Next launch succeeds on gen1.
     assert cli.launch(
         ["list", "--targets", str(manifest)],
         env=env,
@@ -589,7 +770,6 @@ def test_repair_takes_exclusive_lease_and_refuses_when_busy(tmp_path):
     finally:
         _stop_lease_child(proc, release_flag)
 
-    # Once released, repair succeeds.
     assert cli.launch(
         ["repair", "--targets", str(manifest)],
         env=env,
@@ -619,7 +799,6 @@ def test_repair_refuses_missing_targets_unknown_flags_and_symlinked_ancestors(tm
             platform="linux",
         )
 
-    # Symlinked striim-test root must be refused.
     outside = tmp_path / "outside"
     outside.mkdir()
     xdg.mkdir(parents=True)
@@ -634,20 +813,102 @@ def test_repair_refuses_missing_targets_unknown_flags_and_symlinked_ancestors(tm
         )
 
 
-# --- 3. striim-test cleanup -----------------------------------------------------------------
+# --- 3. Finding 8971: Cross-release project-binding protection ------------------------------
 
-def test_cleanup_handles_running_stopped_and_unreferenced_containers_and_dry_run(tmp_path, capsys):
+@pytest.mark.git_checkout
+def test_installed_launcher_refuses_writes_into_any_release_under_data_root(tmp_path):
+    """Regression for finding 8971: project binding refuses state, state children, records,
+    evidence, and project roots resolving into ANY launcher release under data_root."""
+    out_dir = tmp_path / "dist"
+    wheel = release.build_wheel(REPO, ref="HEAD", out_dir=out_dir, python=sys.executable)
+    venv_dir = tmp_path / "clean-venv"
+    script = _install_wheel_offline_venv(wheel, venv_dir)
+
+    xdg = tmp_path / "xdg"
+    data_root = xdg / "striim-test"
+    other_rel_work = data_root / "0.3.1+012345abcdef" / "work"
+    saved_runs = other_rel_work / "saved-runs"
+    saved_runs.mkdir(parents=True)
+    saved_records = other_rel_work / "saved-records"
+    saved_records.mkdir(parents=True)
+    locks = tmp_path / "locks"
+    env = _clean_sub_env({"XDG_DATA_HOME": str(xdg), "SLT_LOCK_DIR": str(locks)})
+
+    # Probe 1 (reviewer's exact probe): .state/runs -> another release's work dir under data_root.
+    consumer1 = tmp_path / "consumer-state-child"
+    shutil.copytree(REPO / "templates" / "consumer-repo", consumer1)
+    (consumer1 / ".state").mkdir()
+    (consumer1 / ".state" / "runs").symlink_to(saved_runs)
+    r1 = subprocess.run(
+        [str(script), "list", "--targets", "gold-targets.yaml"],
+        cwd=consumer1,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert r1.returncode == 2, f"expected exit 2, got {r1.returncode}\n{r1.stdout}\n{r1.stderr}"
+    assert list(saved_runs.iterdir()) == [], "nothing may be written into another release dir"
+
+    # Probe 2: whole consumer project placed inside another release's work dir under data_root.
+    nested_proj = other_rel_work / "my-project"
+    shutil.copytree(REPO / "templates" / "consumer-repo", nested_proj)
+    r2 = subprocess.run(
+        [str(script), "list", "--targets", "gold-targets.yaml"],
+        cwd=nested_proj,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert r2.returncode == 2, f"expected exit 2, got {r2.returncode}\n{r2.stdout}\n{r2.stderr}"
+    assert not (nested_proj / ".state").exists()
+
+    # Probe 3: .local-evidence symlink and explicit SLT_CASE_RECORDS into another release dir.
+    consumer3 = tmp_path / "consumer-evidence"
+    shutil.copytree(REPO / "templates" / "consumer-repo", consumer3)
+    (consumer3 / ".local-evidence").symlink_to(saved_records)
+    r3 = subprocess.run(
+        [str(script), "list", "--targets", "gold-targets.yaml"],
+        cwd=consumer3,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert r3.returncode == 2, f"expected exit 2, got {r3.returncode}\n{r3.stdout}\n{r3.stderr}"
+
+    consumer4 = tmp_path / "consumer-case-records-env"
+    shutil.copytree(REPO / "templates" / "consumer-repo", consumer4)
+    env_rec = dict(env, SLT_CASE_RECORDS=str(saved_records))
+    r4 = subprocess.run(
+        [str(script), "list", "--targets", "gold-targets.yaml"],
+        cwd=consumer4,
+        env=env_rec,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert r4.returncode == 2, f"expected exit 2, got {r4.returncode}\n{r4.stdout}\n{r4.stderr}"
+
+
+# --- 4. Report-only striim-test cleanup (decision 3167) -------------------------------------
+
+def test_cleanup_report_only_lists_all_states_and_makes_zero_fs_changes(tmp_path, capsys):
+    """Report-only cleanup reports sizes, non-blocking lease status, and Docker reference
+    status for running, stopped, HostConfig.Mounts, Compose, unreferenced, leased, and
+    staging trees, prints manual removal guidance, and makes ZERO filesystem changes."""
     b_curr = _make_bundle(tmp_path / "b-curr", version="0.3.3", git_sha="3" * 40)
     b_old = _make_bundle(tmp_path / "b-old", version="0.3.2", git_sha="2" * 40)
 
     proj_a = tmp_path / "proj-a"
     man_a = _make_project(proj_a)
-    state_a = proj_a / ".state" / "runs" / "r1.json"
-    state_a.parent.mkdir(parents=True)
-    state_a.write_text('{"run": 1}\n', encoding="utf-8")
-
     proj_b = tmp_path / "proj-b"
     man_b = _make_project(proj_b)
+    proj_c = tmp_path / "proj-c"
+    man_c = _make_project(proj_c)
+    proj_d = tmp_path / "proj-d"
+    man_d = _make_project(proj_d)
 
     xdg = tmp_path / "xdg"
     bin_dir = tmp_path / "fake-bin"
@@ -657,7 +918,7 @@ def test_cleanup_handles_running_stopped_and_unreferenced_containers_and_dry_run
         "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
     }
 
-    # Build old release working copies for proj_a and proj_b.
+    # Build old-release working copies (proj_a, proj_b).
     old_homes: list[Path] = []
     for m, p in ((man_a, proj_a), (man_b, proj_b)):
         assert cli.launch(
@@ -670,14 +931,23 @@ def test_cleanup_handles_running_stopped_and_unreferenced_containers_and_dry_run
         ) == 0
     old_a, old_b = old_homes
     old_rel_dir = old_a.parent.parent
-    # Also create a third old working copy for Compose label reference test.
-    old_c = old_rel_dir / "work" / "proj-c-0123456789abcdef"
-    old_c.mkdir(parents=True)
-    (old_c / "marker.txt").write_text("old-c\n")
+    old_compose = old_rel_dir / "work" / "proj-compose-0123456789abcdef"
+    old_compose.mkdir(parents=True)
+    (old_compose / "marker.txt").write_text("old-compose\n")
 
-    # Build current release: proj_a has gen0 -> gen1 -> gen2 (active); proj_b has gen0 -> gen1 (active).
+    # Add a hard-linked outside file and an unreadable mode-000 dir inside old_b to verify
+    # zero mode changes and no crash during size calculation.
+    outside_scratch = tmp_path / "outside-scratch.txt"
+    outside_scratch.write_text("outside-bytes\n", encoding="utf-8")
+    outside_scratch.chmod(0o644)
+    os.link(outside_scratch, old_b / "linked.txt")
+    unreadable_dir = old_b / "locked-dir"
+    unreadable_dir.mkdir()
+    unreadable_dir.chmod(0o000)
+
+    # Build current-release copies and repair them so each has old generations.
     curr_homes: list[Path] = []
-    for m, p in ((man_a, proj_a), (man_b, proj_b)):
+    for m, p in ((man_a, proj_a), (man_b, proj_b), (man_c, proj_c), (man_d, proj_d)):
         assert cli.launch(
             ["list", "--targets", str(m)],
             env=base_env,
@@ -686,31 +956,27 @@ def test_cleanup_handles_running_stopped_and_unreferenced_containers_and_dry_run
             exec_fn=lambda exe, argv, cenv: (curr_homes.append(Path(cenv["SLT_FRAMEWORK_HOME"])), 0)[1],
             platform="linux",
         ) == 0
-    curr_a_gen0, curr_b_gen0 = curr_homes
+    curr_a_gen0, curr_b_gen0, curr_c_gen0, curr_d_gen0 = curr_homes
     assert cli.launch(["repair", "--targets", str(man_a)], env=base_env, cwd=proj_a, data_dir=b_curr, platform="linux") == 0
     assert cli.launch(["repair", "--targets", str(man_a)], env=base_env, cwd=proj_a, data_dir=b_curr, platform="linux") == 0
     assert cli.launch(["repair", "--targets", str(man_b)], env=base_env, cwd=proj_b, data_dir=b_curr, platform="linux") == 0
+    assert cli.launch(["repair", "--targets", str(man_c)], env=base_env, cwd=proj_c, data_dir=b_curr, platform="linux") == 0
+    assert cli.launch(["repair", "--targets", str(man_d)], env=base_env, cwd=proj_d, data_dir=b_curr, platform="linux") == 0
     capsys.readouterr()
 
     curr_a_gen1 = curr_a_gen0.parent / f"{curr_a_gen0.name}.g1"
     curr_a_gen2 = curr_a_gen0.parent / f"{curr_a_gen0.name}.g2"
     curr_b_gen1 = curr_b_gen0.parent / f"{curr_b_gen0.name}.g1"
+    curr_c_gen1 = curr_c_gen0.parent / f"{curr_c_gen0.name}.g1"
+    curr_d_gen1 = curr_d_gen0.parent / f"{curr_d_gen0.name}.g1"
 
-    # Create a leftover staging dir under current release and one under old release.
     staging_curr = curr_a_gen0.parent / f".staging-{curr_b_gen0.name}-99999-abcdef012345"
     staging_curr.mkdir()
-    (staging_curr / "partial.txt").write_text("partial\n")
-    staging_old = old_a.parent / ".staging-interrupted"
-    staging_old.mkdir()
+    (staging_curr / "partial.txt").write_bytes(b"x" * 2048)
 
-    # Stub docker with:
-    # - running container mounting curr_a_gen0 via Mounts[].Source
-    # - stopped container mounting curr_a_gen1 via HostConfig.Binds
-    # - stopped container mounting old_a via Mounts[].Source
-    # - running container referencing old_c via Compose working_dir label
     containers = [
         {
-            "Id": "aaa111111111",
+            "Id": "aaa1111111110000",
             "State": {"Running": True, "Status": "running"},
             "Mounts": [
                 {
@@ -723,7 +989,7 @@ def test_cleanup_handles_running_stopped_and_unreferenced_containers_and_dry_run
             "Config": {"Labels": {}},
         },
         {
-            "Id": "bbb222222222",
+            "Id": "bbb2222222220000",
             "State": {"Running": False, "Status": "exited"},
             "Mounts": [],
             "HostConfig": {
@@ -732,7 +998,7 @@ def test_cleanup_handles_running_stopped_and_unreferenced_containers_and_dry_run
             "Config": {"Labels": {}},
         },
         {
-            "Id": "ccc333333333",
+            "Id": "ccc3333333330000",
             "State": {"Running": False, "Status": "exited"},
             "Mounts": [
                 {
@@ -745,77 +1011,98 @@ def test_cleanup_handles_running_stopped_and_unreferenced_containers_and_dry_run
             "Config": {"Labels": {}},
         },
         {
-            "Id": "ddd444444444",
+            "Id": "ddd4444444440000",
             "State": {"Running": True, "Status": "running"},
             "Mounts": [],
             "HostConfig": {"Binds": []},
             "Config": {
                 "Labels": {
-                    "com.docker.compose.project.working_dir": str(old_c / "scripts/live/services/postgres")
+                    "com.docker.compose.project.working_dir": str(old_compose / "scripts/live/services/postgres")
                 }
             },
+        },
+        {
+            "Id": "eee5555555550000",
+            "State": {"Running": False, "Status": "exited"},
+            "Mounts": [],
+            "HostConfig": {
+                "Binds": [],
+                "Mounts": [
+                    {
+                        "Type": "bind",
+                        "Source": str(curr_c_gen0 / "scripts/live"),
+                        "Target": "/live",
+                    }
+                ],
+            },
+            "Config": {"Labels": {}},
         },
     ]
     _make_docker_stub(bin_dir, containers=containers)
 
-    # 1. --dry-run lists what would go and deletes NOTHING.
-    rc_dry = cli.launch(["cleanup", "--dry-run"], env=base_env, cwd=proj_a, data_dir=b_curr, platform="linux")
-    assert rc_dry == 0
-    dry_out = capsys.readouterr().out
-    for expected_remove in (curr_b_gen0, staging_curr, old_b, staging_old):
-        assert f"would remove: {expected_remove}" in dry_out, dry_out
-    for expected_skip in (curr_a_gen0, curr_a_gen1, old_a, old_c):
-        assert str(expected_skip) in dry_out and "skipped" in dry_out, dry_out
-    # Nothing deleted in dry-run.
-    for p in (curr_a_gen0, curr_a_gen1, curr_a_gen2, curr_b_gen0, curr_b_gen1, staging_curr, old_a, old_b, old_c, staging_old):
-        assert p.exists(), f"dry-run must not delete {p}"
+    lock_d = curr_d_gen0.parent.parent / "leases" / f"{curr_d_gen0.name}.lock"
+    proc, release_flag = _hold_lease_in_child(lock_d, curr_d_gen0, tmp_path)
+    try:
+        snap_before = _lstat_snapshot(xdg)
+        outside_before = os.lstat(outside_scratch)
 
-    # 2. Real cleanup removes only unreferenced old generations & staging dirs.
-    rc_clean = cli.launch(["cleanup"], env=base_env, cwd=proj_a, data_dir=b_curr, platform="linux")
-    assert rc_clean == 0
-    clean_out = capsys.readouterr().out
-    assert "removed:" in clean_out
+        for argv in (["cleanup"], ["cleanup", "--dry-run"]):
+            rc = cli.launch(argv, env=base_env, cwd=proj_a, data_dir=b_curr, platform="linux")
+            assert rc == 0
+            out = capsys.readouterr().out
+            by_path = _parse_cleanup_report(out)
 
-    # Removed:
-    assert not curr_b_gen0.exists()
-    assert not staging_curr.exists()
-    assert not old_b.exists()
-    assert not staging_old.exists()
-    # Kept (active):
-    assert curr_a_gen2.is_dir()
-    assert curr_b_gen1.is_dir()
-    # Kept (container-referenced: running AND stopped):
-    assert curr_a_gen0.is_dir()
-    assert curr_a_gen1.is_dir()
-    assert old_a.is_dir()
-    assert old_c.is_dir()
-    assert old_rel_dir.is_dir()
-    # Project state untouched:
-    assert state_a.read_text(encoding="utf-8") == '{"run": 1}\n'
-    # Sentinel manifest untouched:
-    sentinel = xdg / "striim-test" / "no-striim-source-configured.json"
-    assert sentinel.is_file()
+            # Active generations in current release must NOT be listed.
+            for active in (curr_a_gen2, curr_b_gen1, curr_c_gen1, curr_d_gen1):
+                assert str(active) not in by_path, f"active gen {active} must not be listed"
 
-    # 3. Once all containers are gone, cleanup removes the remaining old trees and empty old release dir.
-    _make_docker_stub(bin_dir, containers=[])
-    rc_clean2 = cli.launch(["cleanup"], env=base_env, cwd=proj_a, data_dir=b_curr, platform="linux")
-    assert rc_clean2 == 0
-    assert not curr_a_gen0.exists()
-    assert not curr_a_gen1.exists()
-    assert not old_a.exists()
-    assert not old_c.exists()
-    assert not old_rel_dir.exists()
-    # Active generations and project state still intact.
-    assert curr_a_gen2.is_dir()
-    assert curr_b_gen1.is_dir()
-    assert state_a.read_text(encoding="utf-8") == '{"run": 1}\n'
+            # Per-path classification checks (each entry's own line).
+            assert "lease: free" in by_path[str(curr_a_gen0)] and "docker: referenced (aaa111111111, running)" in by_path[str(curr_a_gen0)]
+            assert "lease: free" in by_path[str(curr_a_gen1)] and "docker: referenced (bbb222222222, stopped)" in by_path[str(curr_a_gen1)]
+            assert "lease: free" in by_path[str(curr_c_gen0)] and "docker: referenced (eee555555555, stopped)" in by_path[str(curr_c_gen0)]
+            assert "lease: free" in by_path[str(curr_b_gen0)] and "docker: none" in by_path[str(curr_b_gen0)]
+            assert f"lease: held (pid {proc.pid}" in by_path[str(curr_d_gen0)] and "docker: none" in by_path[str(curr_d_gen0)]
+            assert "staging dir" in by_path[str(staging_curr)] and "docker: none" in by_path[str(staging_curr)]
+            assert "docker: referenced (ccc333333333, stopped)" in by_path[str(old_a)]
+            assert "docker: referenced (ddd444444444, running)" in by_path[str(old_compose)]
+            assert "lease: free" in by_path[str(old_b)] and "docker: none" in by_path[str(old_b)]
+            assert "size:" in by_path[str(curr_b_gen0)] and "size:" in by_path[str(staging_curr)]
+
+            assert "report-only" in out.lower()
+            assert "rm -rf" in out
+
+        # ZERO filesystem changes: exact lstat tree match (modes, inodes, nlinks, sizes).
+        assert _lstat_snapshot(xdg) == snap_before
+        outside_after = os.lstat(outside_scratch)
+        assert (outside_after.st_mode, outside_after.st_ino, outside_after.st_nlink) == (
+            outside_before.st_mode,
+            outside_before.st_ino,
+            outside_before.st_nlink,
+        )
+    finally:
+        unreadable_dir.chmod(0o755)
+        _stop_lease_child(proc, release_flag)
 
 
 @pytest.mark.parametrize(
     "mode",
-    ["missing_cli", "ps_fails", "inspect_fails", "bad_json", "timeout", "dry_run_ps_fails"],
+    [
+        "missing_cli",
+        "ps_fails",
+        "ps_bad_utf8",
+        "inspect_fails",
+        "inspect_bad_json",
+        "inspect_truncated",
+        "inspect_wrong_id",
+        "inspect_empty_obj",
+        "inspect_bind_missing_source",
+        "ps_timeout",
+        "inspect_timeout",
+    ],
 )
-def test_cleanup_deletes_nothing_when_docker_unavailable_failing_or_times_out(tmp_path, mode):
+def test_cleanup_report_only_reports_unknown_docker_and_stays_bounded_with_zero_fs_changes(
+    tmp_path, capsys, mode
+):
     b_curr = _make_bundle(tmp_path / "b-curr", version="0.3.3", git_sha="3" * 40)
     proj = tmp_path / "proj"
     manifest = _make_project(proj)
@@ -824,7 +1111,7 @@ def test_cleanup_deletes_nothing_when_docker_unavailable_failing_or_times_out(tm
     env = {
         "XDG_DATA_HOME": str(xdg),
         "HOME": str(tmp_path),
-        "PATH": str(bin_dir),  # isolated PATH so missing_cli truly has no docker
+        "PATH": str(bin_dir),
     }
 
     homes: list[Path] = []
@@ -838,47 +1125,75 @@ def test_cleanup_deletes_nothing_when_docker_unavailable_failing_or_times_out(tm
     ) == 0
     gen0 = homes[0]
     assert cli.launch(["repair", "--targets", str(manifest)], env=env, cwd=proj, data_dir=b_curr, platform="linux") == 0
-    staging = gen0.parent / f".staging-{gen0.name}-12345-abcdef012345"
-    staging.mkdir()
+    capsys.readouterr()
 
     if mode == "missing_cli":
         bin_dir.mkdir(parents=True, exist_ok=True)
-    elif mode in ("ps_fails", "dry_run_ps_fails"):
+    elif mode == "ps_fails":
         _make_docker_stub(bin_dir, ps_rc=1, ps_stderr="Cannot connect to the Docker daemon\n")
+    elif mode == "ps_bad_utf8":
+        _make_docker_stub(bin_dir, ps_rc=0, ps_raw_bytes_hex="fffe0080\n".encode().hex())
     elif mode == "inspect_fails":
+        _make_docker_stub(bin_dir, containers=[{"Id": "abc1234567890000"}], inspect_rc=1)
+    elif mode == "inspect_bad_json":
+        _make_docker_stub(bin_dir, containers=[{"Id": "abc1234567890000"}], inspect_raw_stdout="{bad")
+    elif mode == "inspect_truncated":
         _make_docker_stub(
             bin_dir,
-            containers=[{"Id": "abc123456789"}],
-            inspect_rc=1,
-            inspect_stderr="Error: No such object\n",
+            containers=[{"Id": "abc1234567890000"}, {"Id": "def9876543210000"}],
+            inspect_raw_stdout=json.dumps([{"Id": "abc1234567890000", "Mounts": []}]),
         )
-    elif mode == "bad_json":
+    elif mode == "inspect_wrong_id":
         _make_docker_stub(
             bin_dir,
-            containers=[{"Id": "abc123456789"}],
-            inspect_raw_stdout="not valid json {",
+            containers=[{"Id": "abc1234567890000"}],
+            inspect_raw_stdout=json.dumps([{"Id": "9999999999999999", "Mounts": []}]),
         )
-    elif mode == "timeout":
-        _make_docker_stub(bin_dir, containers=[], sleep_seconds=5.0)
+    elif mode == "inspect_empty_obj":
+        _make_docker_stub(
+            bin_dir,
+            containers=[{"Id": "abc1234567890000"}],
+            inspect_raw_stdout=json.dumps([{}]),
+        )
+    elif mode == "inspect_bind_missing_source":
+        _make_docker_stub(
+            bin_dir,
+            containers=[{"Id": "abc1234567890000"}],
+            inspect_raw_stdout=json.dumps(
+                [{"Id": "abc1234567890000", "State": {"Running": False}, "Mounts": [{"Type": "bind"}]}]
+            ),
+        )
+    elif mode == "ps_timeout":
+        _make_docker_stub(bin_dir, containers=[], ps_sleep_seconds=5.0)
+        env["STRIIM_TEST_DOCKER_TIMEOUT"] = "0.25"
+    elif mode == "inspect_timeout":
+        _make_docker_stub(
+            bin_dir,
+            containers=[{"Id": "abc1234567890000"}],
+            inspect_sleep_seconds=5.0,
+        )
         env["STRIIM_TEST_DOCKER_TIMEOUT"] = "0.25"
 
-    argv = ["cleanup", "--dry-run"] if mode == "dry_run_ps_fails" else ["cleanup"]
-    with pytest.raises(errors.LauncherError, match="deleting nothing") as exc:
-        cli.launch(argv, env=env, cwd=proj, data_dir=b_curr, platform="linux")
-    assert exc.value.code == 2
-    # Nothing was deleted!
-    assert gen0.is_dir()
-    assert staging.is_dir()
-    assert (gen0.parent / f"{gen0.name}.g1").is_dir()
+    snap_before = _lstat_snapshot(xdg)
+    t0 = time.monotonic()
+    rc = cli.launch(["cleanup"], env=env, cwd=proj, data_dir=b_curr, platform="linux")
+    elapsed = time.monotonic() - t0
+
+    assert rc == 0
+    assert elapsed < 3.0, f"cleanup took too long ({elapsed:.2f}s) in mode={mode}"
+    out = capsys.readouterr().out
+    by_path = _parse_cleanup_report(out)
+    assert str(gen0) in by_path
+    assert "docker: unknown" in by_path[str(gen0)], by_path[str(gen0)]
+    assert _lstat_snapshot(xdg) == snap_before
 
 
-def test_cleanup_skips_leased_trees_and_removes_once_released(tmp_path, capsys):
+def test_cleanup_report_only_never_hangs_on_fifo_lock_or_special_files(tmp_path, capsys):
+    """Regression for finding 8977: a FIFO at a lease path or inside an old generation must
+    never be opened or block cleanup; full lstat tree remains unchanged."""
     b_curr = _make_bundle(tmp_path / "b-curr", version="0.3.3", git_sha="3" * 40)
-    b_old = _make_bundle(tmp_path / "b-old", version="0.3.2", git_sha="2" * 40)
-    proj_a = tmp_path / "proj-a"
-    man_a = _make_project(proj_a)
-    proj_b = tmp_path / "proj-b"
-    man_b = _make_project(proj_b)
+    proj = tmp_path / "proj"
+    manifest = _make_project(proj)
     xdg = tmp_path / "xdg"
     bin_dir = tmp_path / "fake-bin"
     _make_docker_stub(bin_dir, containers=[])
@@ -889,136 +1204,102 @@ def test_cleanup_skips_leased_trees_and_removes_once_released(tmp_path, capsys):
     }
 
     homes: list[Path] = []
-    for m, p in ((man_a, proj_a), (man_b, proj_b)):
-        assert cli.launch(
-            ["list", "--targets", str(m)],
-            env=env,
-            cwd=p,
-            data_dir=b_curr,
-            exec_fn=lambda exe, argv, cenv: (homes.append(Path(cenv["SLT_FRAMEWORK_HOME"])), 0)[1],
-            platform="linux",
-        ) == 0
-    gen0_a, gen0_b = homes
-    assert cli.launch(["repair", "--targets", str(man_a)], env=env, cwd=proj_a, data_dir=b_curr, platform="linux") == 0
-    assert cli.launch(["repair", "--targets", str(man_b)], env=env, cwd=proj_b, data_dir=b_curr, platform="linux") == 0
-    staging_a = gen0_a.parent / f".staging-{gen0_a.name}-4242-0123456789ab"
-    staging_a.mkdir()
-
-    # Also create an old-release working copy for proj_a and hold its lease.
-    old_homes: list[Path] = []
     assert cli.launch(
-        ["list", "--targets", str(man_a)],
+        ["list", "--targets", str(manifest)],
         env=env,
-        cwd=proj_a,
-        data_dir=b_old,
-        exec_fn=lambda exe, argv, cenv: (old_homes.append(Path(cenv["SLT_FRAMEWORK_HOME"])), 0)[1],
+        cwd=proj,
+        data_dir=b_curr,
+        exec_fn=lambda exe, argv, cenv: (homes.append(Path(cenv["SLT_FRAMEWORK_HOME"])), 0)[1],
         platform="linux",
     ) == 0
-    old_a = old_homes[0]
+    gen0 = homes[0]
+    assert cli.launch(["repair", "--targets", str(manifest)], env=env, cwd=proj, data_dir=b_curr, platform="linux") == 0
+    capsys.readouterr()
 
-    lock_curr_a = gen0_a.parent.parent / "leases" / f"{gen0_a.name}.lock"
-    lock_old_a = old_a.parent.parent / "leases" / f"{old_a.name}.lock"
+    # Replace the lease file with a real FIFO and also drop a FIFO inside gen0.
+    lock_path = gen0.parent.parent / "leases" / f"{gen0.name}.lock"
+    lock_path.unlink()
+    os.mkfifo(lock_path)
+    os.mkfifo(gen0 / "hanging.fifo")
 
-    p1, f1 = _hold_lease_in_child(lock_curr_a, gen0_a, tmp_path)
-    p2, f2 = _hold_lease_in_child(lock_old_a, old_a, tmp_path)
-    try:
-        capsys.readouterr()
-        assert cli.launch(["cleanup"], env=env, cwd=proj_a, data_dir=b_curr, platform="linux") == 0
-        out = capsys.readouterr().out
-        assert "leased" in out
-        # Leased trees (both current-release old gen + staging, and old-release copy) MUST survive.
-        assert gen0_a.is_dir()
-        assert staging_a.is_dir()
-        assert old_a.is_dir()
-        # Unleased proj_b old gen MUST be removed.
-        assert not gen0_b.exists()
-    finally:
-        _stop_lease_child(p1, f1)
-        _stop_lease_child(p2, f2)
+    snap_before = _lstat_snapshot(xdg)
+    t0 = time.monotonic()
+    rc = cli.launch(["cleanup"], env=env, cwd=proj, data_dir=b_curr, platform="linux")
+    elapsed = time.monotonic() - t0
 
-    # Once leases are released, cleanup removes them cleanly.
-    assert cli.launch(["cleanup"], env=env, cwd=proj_a, data_dir=b_curr, platform="linux") == 0
-    assert not gen0_a.exists()
-    assert not staging_a.exists()
-    assert not old_a.exists()
-    assert not old_a.parent.parent.exists()
-
-
-def test_cleanup_never_leaves_data_dir_with_symlinks(tmp_path):
-    b_curr = _make_bundle(tmp_path / "b-curr", version="0.3.3", git_sha="3" * 40)
-    bin_dir = tmp_path / "fake-bin"
-    _make_docker_stub(bin_dir, containers=[])
-    base_path = f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"
-
-    # Case 1: data_root itself is a symlink -> refused exit 2, target untouched.
-    victim_root = tmp_path / "victim-root"
-    victim_root.mkdir()
-    (victim_root / "keep.txt").write_text("root-safe\n")
-    xdg1 = tmp_path / "xdg1"
-    xdg1.mkdir()
-    (xdg1 / "striim-test").symlink_to(victim_root)
-    with pytest.raises(errors.LauncherError, match="symlink"):
-        cli.launch(
-            ["cleanup"],
-            env={"XDG_DATA_HOME": str(xdg1), "HOME": str(tmp_path), "PATH": base_path},
-            cwd=tmp_path,
-            data_dir=b_curr,
-            platform="linux",
-        )
-    assert (victim_root / "keep.txt").read_text() == "root-safe\n"
-
-    # Case 2: symlinks at release dir, work dir, candidate dir, and nested inside a removable old gen.
-    xdg2 = tmp_path / "xdg2"
-    data_root = xdg2 / "striim-test"
-    data_root.mkdir(parents=True)
-
-    victims = {}
-    for name in ("rel", "work", "cand", "nested", "project_state"):
-        v = tmp_path / f"victim-{name}"
-        v.mkdir()
-        (v / "keep.txt").write_text(f"keep-{name}\n")
-        victims[name] = v
-
-    # Symlinked release dir
-    (data_root / "0.1.0+aaaaaaaaaaaa").symlink_to(victims["rel"])
-
-    # Real old release dir whose work/ is a symlink
-    rel_work_link = data_root / "0.1.1+bbbbbbbbbbbb"
-    rel_work_link.mkdir()
-    (rel_work_link / "work").symlink_to(victims["work"])
-
-    # Real old release dir with a symlinked candidate AND a real removable candidate containing
-    # nested symlinks + a read-only file.
-    rel_real = data_root / "0.1.2+cccccccccccc"
-    (rel_real / "work").mkdir(parents=True)
-    (rel_real / "work" / "cand-symlink").symlink_to(victims["cand"])
-
-    real_cand = rel_real / "work" / "proj-0123456789abcdef"
-    real_cand.mkdir()
-    (real_cand / "nested-link").symlink_to(victims["nested"])
-    (real_cand / "state-link").symlink_to(victims["project_state"])
-    ro_file = real_cand / "readonly.txt"
-    ro_file.write_text("ro\n")
-    ro_file.chmod(0o444)
-
-    rc = cli.launch(
-        ["cleanup"],
-        env={"XDG_DATA_HOME": str(xdg2), "HOME": str(tmp_path), "PATH": base_path},
-        cwd=tmp_path,
-        data_dir=b_curr,
-        platform="linux",
-    )
     assert rc == 0
-    # Real candidate inside data_root was removed (including its read-only file).
-    assert not real_cand.exists()
-    # Every single outside victim survived completely untouched!
-    for name, v in victims.items():
-        assert (v / "keep.txt").read_text() == f"keep-{name}\n", name
+    assert elapsed < 2.0, f"cleanup hung on FIFO ({elapsed:.2f}s)"
+    out = capsys.readouterr().out
+    by_path = _parse_cleanup_report(out)
+    assert str(gen0) in by_path
+    assert "lease: unknown" in by_path[str(gen0)], by_path[str(gen0)]
+    assert _lstat_snapshot(xdg) == snap_before
 
 
-# --- 4. macOS layout (unit-tested on Linux) & native Windows refusal ------------------------
+def test_cleanup_report_only_symlink_dotdot_xdg_matches_canonical_docker_bind(tmp_path, capsys):
+    """Symlink followed by `..` in XDG_DATA_HOME still matches canonical Docker bind mounts."""
+    b_curr = _make_bundle(tmp_path / "b-curr", version="0.3.3", git_sha="3" * 40)
+    proj = tmp_path / "proj"
+    manifest = _make_project(proj)
 
-def test_macos_layout_paths_with_spaces_repair_and_cleanup_on_linux(tmp_path):
+    real_xdg = tmp_path / "real-xdg"
+    (real_xdg / "sub").mkdir(parents=True)
+    alias = tmp_path / "alias"
+    alias.symlink_to(real_xdg / "sub")
+    xdg_via_dotdot = f"{alias}/.."
+
+    bin_dir = tmp_path / "fake-bin"
+    env = {
+        "XDG_DATA_HOME": xdg_via_dotdot,
+        "HOME": str(tmp_path),
+        "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+    }
+
+    homes: list[Path] = []
+    assert cli.launch(
+        ["list", "--targets", str(manifest)],
+        env=env,
+        cwd=proj,
+        data_dir=b_curr,
+        exec_fn=lambda exe, argv, cenv: (homes.append(Path(cenv["SLT_FRAMEWORK_HOME"])), 0)[1],
+        platform="linux",
+    ) == 0
+    gen0_canonical = homes[0].resolve()
+    assert cli.launch(["repair", "--targets", str(manifest)], env=env, cwd=proj, data_dir=b_curr, platform="linux") == 0
+    capsys.readouterr()
+
+    _make_docker_stub(
+        bin_dir,
+        containers=[
+            {
+                "Id": "fff6666666660000",
+                "State": {"Running": False, "Status": "exited"},
+                "Mounts": [
+                    {
+                        "Type": "bind",
+                        "Source": str(gen0_canonical / "scripts"),
+                        "Destination": "/scripts",
+                    }
+                ],
+                "HostConfig": {"Binds": []},
+                "Config": {"Labels": {}},
+            }
+        ],
+    )
+    snap_before = _lstat_snapshot(real_xdg)
+    rc = cli.launch(["cleanup"], env=env, cwd=proj, data_dir=b_curr, platform="linux")
+    assert rc == 0
+    out = capsys.readouterr().out
+    by_path = _parse_cleanup_report(out)
+    assert len(by_path) == 1
+    line = next(iter(by_path.values()))
+    assert "docker: referenced (fff666666666, stopped)" in line, line
+    assert _lstat_snapshot(real_xdg) == snap_before
+
+
+# --- 5. macOS layout (unit-tested on Linux) & native Windows refusal ------------------------
+
+def test_macos_layout_paths_with_spaces_repair_and_cleanup_on_linux(tmp_path, capsys):
     """macOS path logic unit-tested on Linux (real macOS leg not run — no test Mac)."""
     b_dir = _make_bundle(tmp_path / "bundle", version="0.3.2", git_sha="a" * 40)
     fake_home = tmp_path / "Users" / "Jane Doe"
@@ -1048,7 +1329,6 @@ def test_macos_layout_paths_with_spaces_repair_and_cleanup_on_linux(tmp_path):
     gen0 = homes[0]
     assert "Library/Application Support/striim-test/" in gen0.as_posix()
 
-    # Repair on darwin layout creates gen1 beside gen0.
     assert cli.launch(
         ["repair", "--targets", str(manifest)],
         env=env,
@@ -1058,13 +1338,13 @@ def test_macos_layout_paths_with_spaces_repair_and_cleanup_on_linux(tmp_path):
     ) == 0
     gen1 = gen0.parent / f"{gen0.name}.g1"
     assert gen1.is_dir()
+    capsys.readouterr()
 
-    # Cleanup respects a container bind mount inside "Library/Application Support/striim-test/...".
     _make_docker_stub(
         bin_dir,
         containers=[
             {
-                "Id": "mac111111111",
+                "Id": "abc1111111110000",
                 "State": {"Running": False, "Status": "exited"},
                 "Mounts": [{"Type": "bind", "Source": str(gen0 / "scripts/live"), "Destination": "/live"}],
                 "HostConfig": {"Binds": []},
@@ -1072,23 +1352,25 @@ def test_macos_layout_paths_with_spaces_repair_and_cleanup_on_linux(tmp_path):
             }
         ],
     )
+    snap_before = _lstat_snapshot(fake_home)
     assert cli.launch(["cleanup"], env=env, cwd=proj, data_dir=b_dir, platform="darwin") == 0
-    assert gen0.is_dir()  # skipped because stopped container references it
-
-    _make_docker_stub(bin_dir, containers=[])
-    assert cli.launch(["cleanup"], env=env, cwd=proj, data_dir=b_dir, platform="darwin") == 0
-    assert not gen0.exists()
-    assert gen1.is_dir()
+    out = capsys.readouterr().out
+    by_path = _parse_cleanup_report(out)
+    assert "docker: referenced (abc111111111, stopped)" in by_path[str(gen0)]
+    assert _lstat_snapshot(fake_home) == snap_before
 
 
-@pytest.mark.parametrize("argv", [["--version"], ["repair"], ["cleanup"], ["cleanup", "--dry-run"]])
+@pytest.mark.parametrize(
+    "argv",
+    [["--version"], ["repair"], ["repair", "--fetch"], ["cleanup"], ["cleanup", "--dry-run"]],
+)
 def test_native_windows_refused_with_exit_2_for_all_phase3_commands(argv, tmp_path):
     with pytest.raises(errors.LauncherError, match="Windows") as exc:
         cli.launch(argv, env={}, cwd=tmp_path, platform="win32")
     assert exc.value.code == 2
 
 
-# --- 5. CI workflows ------------------------------------------------------------------------
+# --- 6. CI workflows ------------------------------------------------------------------------
 
 def test_ci_wheel_smoke_job_in_hermetic_workflow():
     wf_path = REPO / ".github" / "workflows" / "hermetic-tests.yml"
@@ -1103,7 +1385,6 @@ def test_ci_wheel_smoke_job_in_hermetic_workflow():
     assert "tools/release.py" in run and "--build-wheel" in run
     assert "templates/consumer-repo" in run
     assert "striim-test" in run and "list" in run and "doctor" in run
-    # Installed into a venv outside GITHUB_WORKSPACE (e.g., RUNNER_TEMP).
     assert "RUNNER_TEMP" in run
     assert "secrets." not in text
 
@@ -1113,19 +1394,15 @@ def test_disabled_pypi_trusted_publishing_workflow():
     assert pub_path.is_file(), "disabled PyPI Trusted Publishing workflow is missing"
     text = pub_path.read_text(encoding="utf-8")
     wf = yaml.safe_load(text)
-    # Trigger: manual workflow_dispatch ONLY (YAML parses `on:` as True).
     triggers = wf[True]
     assert list(triggers.keys()) == ["workflow_dispatch"], triggers
-    # Clearly disabled and wheel-only with OIDC Trusted Publishing, no secrets.
     assert "secrets." not in text
     assert "pull_request_target" not in text
     assert "sdist" not in text.lower() or "no sdist" in text.lower() or "wheel only" in text.lower()
-    # Every action pinned to a full 40-hex commit SHA.
     uses = re.findall(r"^\s*-?\s*uses:\s*(\S+)", text, re.M)
     assert uses, "publish-pypi.yml must pin its actions"
     for ref in uses:
         assert re.fullmatch(r"[\w.-]+/[\w.-]+@[0-9a-f]{40}", ref), f"{ref} is not pinned to a commit SHA"
-    # Every publish job must be disabled (if: false) and use id-token: write.
     jobs = wf["jobs"]
     assert jobs, "publish-pypi.yml must define jobs"
     has_oidc = False
@@ -1141,33 +1418,44 @@ def test_disabled_pypi_trusted_publishing_workflow():
     assert "tools/release.py" in run and "--build-wheel" in run
 
 
-# --- 6. Customer docs: pip route, limits, editable one-liner, no packages URL ---------------
+# --- 7. Customer docs (including finding 8978 & report-only cleanup) ------------------------
 
 def test_docs_cover_pip_route_without_packages_url_and_keep_editable_route():
     readme = (REPO / "README.md").read_text(encoding="utf-8")
     setup = (REPO / "docs" / "SET-UP-YOUR-OWN-REPO.md").read_text(encoding="utf-8")
     upgrading = (REPO / "docs" / "UPGRADING.md").read_text(encoding="utf-8")
 
-    # Never promise the dropped SLT_STRIIM_PACKAGES_URL anywhere in customer docs.
-    for name, text in (("README.md", readme), ("docs/SET-UP-YOUR-OWN-REPO.md", setup), ("docs/UPGRADING.md", upgrading)):
+    for name, text in (
+        ("README.md", readme),
+        ("docs/SET-UP-YOUR-OWN-REPO.md", setup),
+        ("docs/UPGRADING.md", upgrading),
+    ):
         assert "SLT_STRIIM_PACKAGES_URL" not in text, f"{name} must not promise dropped SLT_STRIIM_PACKAGES_URL"
+        assert "report-only" in text.lower(), f"{name} must describe cleanup as report-only"
 
     for name, text in (("README.md", readme), ("docs/SET-UP-YOUR-OWN-REPO.md", setup)):
         assert "pip install" in text, name
         assert "SLT_STRIIM_DEPS_MANIFEST" in text, name
         assert "STRIIM_URL" in text, name
+        assert "SLT_INFRA_OWNERSHIP=shared" in text, name
+        assert "SLT_KEEP_SERVICES=1" in text, name
         assert "striim-test repair" in text, name
         assert "striim-test cleanup" in text, name
-        assert "--dry-run" in text, name
         assert "pip install -e \"git+https://" in text or "pip install -e 'git+https://" in text, (
             f"{name} must document the editable git one-liner"
         )
         assert "stateDir: .state" in text, name
         assert "Windows" in text, name
+        assert "reuse" in text.lower() or "reuses" in text.lower(), name
+        assert "detached" in text.lower() or "close" in text.lower(), name
+
+    # Upgrading guide warns that stopping containers alone leaves stopped container references.
+    assert "docker rm" in upgrading or "docker compose down" in upgrading
+    assert "stopped" in upgrading.lower()
 
 
 @pytest.mark.git_checkout
-def test_installed_wheel_repair_and_cleanup_end_to_end(tmp_path):
+def test_installed_wheel_repair_and_report_only_cleanup_end_to_end(tmp_path):
     """End-to-end subprocess test through the real wheel-installed ``striim-test`` console script."""
     out_dir = tmp_path / "dist"
     wheel = release.build_wheel(REPO, ref="HEAD", out_dir=out_dir, python=sys.executable)
@@ -1235,9 +1523,10 @@ def test_installed_wheel_repair_and_cleanup_end_to_end(tmp_path):
     )
     assert r2.returncode == 0 and "orders-cdc" in r2.stdout, r2.stderr
 
-    # 4. Cleanup with unreachable docker -> exits 2, deletes nothing.
+    # 4. Report-only cleanup with unreachable docker exits 0, reports unknown, makes zero changes.
     _make_docker_stub(bin_dir, ps_rc=1, ps_stderr="daemon down\n")
-    r_fail = subprocess.run(
+    snap = _lstat_snapshot(xdg)
+    r_unk = subprocess.run(
         [str(script), "cleanup"],
         cwd=consumer,
         env=env,
@@ -1245,22 +1534,13 @@ def test_installed_wheel_repair_and_cleanup_end_to_end(tmp_path):
         text=True,
         timeout=60,
     )
-    assert r_fail.returncode == 2 and "deleting nothing" in r_fail.stderr
-    assert gen0.is_dir() and gen1.is_dir()
+    assert r_unk.returncode == 0, r_unk.stderr
+    by_path_unk = _parse_cleanup_report(r_unk.stdout)
+    assert str(gen0) in by_path_unk and "docker: unknown" in by_path_unk[str(gen0)]
+    assert _lstat_snapshot(xdg) == snap
 
-    # 5. Cleanup with healthy docker (no containers) -> dry-run preserves gen0, real removes gen0 only.
+    # 5. Report-only cleanup with healthy docker (no containers) reports gen0 and makes zero changes.
     _make_docker_stub(bin_dir, containers=[])
-    r_dry = subprocess.run(
-        [str(script), "cleanup", "--dry-run"],
-        cwd=consumer,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-    assert r_dry.returncode == 0 and f"would remove: {gen0}" in r_dry.stdout
-    assert gen0.is_dir()
-
     r_clean = subprocess.run(
         [str(script), "cleanup"],
         cwd=consumer,
@@ -1269,17 +1549,8 @@ def test_installed_wheel_repair_and_cleanup_end_to_end(tmp_path):
         text=True,
         timeout=60,
     )
-    assert r_clean.returncode == 0 and f"removed: {gen0}" in r_clean.stdout
-    assert not gen0.exists() and gen1.is_dir()
-
-    # 6. List still succeeds on gen1 after cleanup.
-    r3 = subprocess.run(
-        [str(script), "list", "--targets", "gold-targets.yaml"],
-        cwd=consumer,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-    assert r3.returncode == 0 and "orders-cdc" in r3.stdout, r3.stderr
-
+    assert r_clean.returncode == 0, r_clean.stderr
+    by_path_ok = _parse_cleanup_report(r_clean.stdout)
+    assert str(gen0) in by_path_ok and "docker: none" in by_path_ok[str(gen0)]
+    assert str(gen1) not in by_path_ok
+    assert _lstat_snapshot(xdg) == snap
