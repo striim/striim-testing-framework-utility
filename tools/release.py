@@ -133,6 +133,7 @@ _LAUNCHER_MODULES = frozenset({
     "lease.py",
     "platform_paths.py",
     "project_binding.py",
+    "striim_source.py",
 })
 _PROVENANCE_REL = "scripts/live/livetest/_provenance.py"
 _REQUIRED_EXPORT_FILES = (

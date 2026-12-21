@@ -11,7 +11,12 @@ from typing import Callable
 from striim_test_launcher import data_dir as default_data_dir, package_root, release_version
 from striim_test_launcher._child_bootstrap import BOOTSTRAP_ENV
 from striim_test_launcher.errors import CONFIG, OK, LauncherError
-from striim_test_launcher.inventory import extract_working_copy, load_bundle, verify_working_copy
+from striim_test_launcher.inventory import (
+    extract_working_copy,
+    load_bundle,
+    revalidate_generated_outputs,
+    verify_working_copy,
+)
 from striim_test_launcher.platform_paths import (
     check_python_version,
     check_supported_platform,
@@ -30,6 +35,25 @@ from striim_test_launcher.project_binding import (
     resolve_case_records,
     resolve_framework_dotenv,
     resolve_lock_dir,
+)
+from striim_test_launcher.striim_source import (
+    DEFAULT_DOWNLOAD_TIMEOUT_S,
+    DEFAULT_DOWNLOAD_TOTAL_TIMEOUT_S,
+    DEFAULT_MAX_DEB_BYTES,
+    DEFAULT_MAX_DRIVER_BYTES,
+    DEPS_MANIFEST_ENV,
+    INTERNAL_MISSING_SOURCE_HINT_ENV,
+    INTERNAL_PACKAGES_URL_ENV,
+    MISSING_SOURCE_MESSAGE,
+    NATIVE_ONLY_ENV,
+    PACKAGES_URL_ENV,
+    check_shell_only_source_keys,
+    command_requires_striim,
+    effective_striim_url,
+    ensure_packages_manifest,
+    existing_packages_manifest,
+    resolve_striim_version,
+    validate_packages_url,
 )
 
 _ALL_COMMANDS = ("list", "run", "doctor", "fetch", "service", "ledger", "preflight")
@@ -208,8 +232,15 @@ def _resolve_plan(
     bundle,
     bundle_dir: Path,
     platform: str | None,
+    *,
+    allow_download: bool = False,
+    driver_urls: dict[str, str] | None = None,
+    download_timeout_s: float = DEFAULT_DOWNLOAD_TIMEOUT_S,
+    download_total_timeout_s: float = DEFAULT_DOWNLOAD_TOTAL_TIMEOUT_S,
+    max_deb_bytes: int = DEFAULT_MAX_DEB_BYTES,
+    max_driver_bytes: int = DEFAULT_MAX_DRIVER_BYTES,
 ):
-    """Resolve manifest, working-copy key, target module/argv, protected roots, and validate inputs."""
+    """Resolve manifest, Striim source, working-copy key, target module/argv, and validate inputs."""
     if command in ("list", "run", "doctor"):
         raw_targets, _ = _extract_option(rest, "targets", remove=False)
         bound: BoundProject | None = bind_project(raw_targets, base_env, caller_cwd)
@@ -218,24 +249,121 @@ def _resolve_plan(
         )
         key_dir: Path | str = bound.root
         teradata_opt_in = effective_teradata_opt_in(base_env, bound.root, caller_cwd)
-        installer_digest = effective_installer_digest(
-            base_env, caller_cwd, bound.root, teradata_opt_in=teradata_opt_in
-        )
     elif command in ("service", "ledger", "preflight"):
         raw_targets, rest_no_targets = _extract_option(rest, "targets", remove=True)
         bound = bind_project(raw_targets, base_env, caller_cwd)
         forwarded = rest_no_targets
         key_dir = bound.root
         teradata_opt_in = effective_teradata_opt_in(base_env, bound.root, caller_cwd)
-        installer_digest = effective_installer_digest(
-            base_env, caller_cwd, bound.root, teradata_opt_in=teradata_opt_in
-        )
     else:
         bound = None
         forwarded = list(rest)
         key_dir = "_fetch"
-        installer_digest = effective_installer_digest({}, caller_cwd, None)
         teradata_opt_in = ""
+
+    # Refuse SLT_STRIIM_DEPS_MANIFEST and SLT_STRIIM_PACKAGES_URL in dotenv files.
+    check_shell_only_source_keys(
+        base_env, bound.root if bound is not None else None, caller_cwd
+    )
+
+    # Parse maintenance / CLI target module early so Striim-requirement check knows exact target.
+    if command in ("service", "ledger", "preflight"):
+        # Protected root check for ledger runs again below once work_dir is known.
+        if command == "service":
+            if not forwarded or forwarded[0] not in ("live", "integration"):
+                raise LauncherError(
+                    "service requires a tier: `striim-test service live ...` or "
+                    "`striim-test service integration ...`"
+                )
+            tier = forwarded[0]
+            if not forwarded[1:]:
+                raise LauncherError(
+                    f"service {tier} requires an action (for example: `start ...` or `stop ...`)"
+                )
+            target_module = "livetest.cli" if tier == "live" else "inttest.cli"
+            module_argv = forwarded[1:]
+        elif command == "ledger":
+            target_module = "livetest.ownership"
+            module_argv = list(forwarded)
+        else:
+            target_module = "livetest.preflight"
+            module_argv = list(forwarded)
+    else:
+        target_module = "striim_test"
+        module_argv = [command, *forwarded]
+
+    # Resolve Striim source: native (STRIIM_URL) vs Docker (manifest or packages URL) vs none.
+    striim_url = effective_striim_url(
+        base_env, bound.root if bound is not None else None, caller_cwd
+    )
+    manifest_raw = (base_env.get(DEPS_MANIFEST_ENV) or "").strip()
+    packages_url_raw = (base_env.get(PACKAGES_URL_ENV) or "").strip()
+    needs_striim = command_requires_striim(
+        command, target_module, module_argv, bound, caller_cwd, env=base_env
+    )
+
+    resolved_manifest: Path | None = None
+    normalized_packages_url: str | None = None
+    striim_version: str | None = None
+    source_mode = "none"
+
+    if striim_url:
+        source_mode = "native"
+        if manifest_raw:
+            resolved_manifest = resolve_against(manifest_raw, caller_cwd)
+    elif manifest_raw and packages_url_raw:
+        raise LauncherError(
+            f"set either {DEPS_MANIFEST_ENV} or {PACKAGES_URL_ENV}, not both"
+        )
+    elif manifest_raw:
+        source_mode = "manifest"
+        resolved_manifest = resolve_against(manifest_raw, caller_cwd)
+        if needs_striim and not resolved_manifest.is_file():
+            raise LauncherError(
+                f"{DEPS_MANIFEST_ENV}={manifest_raw!r} does not exist: {resolved_manifest}"
+            )
+    elif packages_url_raw:
+        source_mode = "packages_url"
+        normalized_packages_url = validate_packages_url(packages_url_raw)
+        striim_version = resolve_striim_version(base_env)
+        if allow_download and needs_striim:
+            resolved_manifest = ensure_packages_manifest(
+                normalized_packages_url,
+                striim_version,
+                base_env,
+                bundle,
+                teradata_opt_in=teradata_opt_in,
+                platform=platform,
+                driver_urls=driver_urls,
+                timeout_s=download_timeout_s,
+                total_timeout_s=download_total_timeout_s,
+                max_deb_bytes=max_deb_bytes,
+                max_driver_bytes=max_driver_bytes,
+            )
+        else:
+            # list, run --dry-run, doctor, and non-Striim commands NEVER download.
+            resolved_manifest = existing_packages_manifest(
+                normalized_packages_url,
+                striim_version,
+                base_env,
+                platform=platform,
+            )
+    else:
+        source_mode = "none"
+        if needs_striim:
+            raise LauncherError(MISSING_SOURCE_MESSAGE)
+
+    if command == "fetch":
+        installer_digest = effective_installer_digest({}, caller_cwd, None)
+    else:
+        installer_digest = effective_installer_digest(
+            base_env,
+            caller_cwd,
+            bound.root if bound is not None else None,
+            teradata_opt_in=teradata_opt_in,
+            resolved_manifest=resolved_manifest,
+            striim_version=striim_version,
+        )
 
     key = project_key(key_dir, bundle.release_digest, installer_digest)
     rel_dir, work_dir, lease_file = working_copy_paths(
@@ -274,6 +402,22 @@ def _resolve_plan(
     )
 
     child_env = dict(base_env)
+    # Never forward SLT_STRIIM_PACKAGES_URL to the child (only the resolved absolute manifest).
+    child_env.pop(PACKAGES_URL_ENV, None)
+    child_env.pop(INTERNAL_PACKAGES_URL_ENV, None)
+    child_env.pop(INTERNAL_MISSING_SOURCE_HINT_ENV, None)
+
+    if source_mode == "native":
+        child_env[NATIVE_ONLY_ENV] = "1"
+        if resolved_manifest is not None:
+            child_env[DEPS_MANIFEST_ENV] = str(resolved_manifest)
+    elif resolved_manifest is not None:
+        child_env[DEPS_MANIFEST_ENV] = str(resolved_manifest)
+    elif source_mode == "packages_url" and command == "doctor" and normalized_packages_url is not None:
+        child_env[INTERNAL_PACKAGES_URL_ENV] = normalized_packages_url
+    elif source_mode == "none" and command == "doctor":
+        child_env[INTERNAL_MISSING_SOURCE_HINT_ENV] = MISSING_SOURCE_MESSAGE
+
     child_env["PYTHONDONTWRITEBYTECODE"] = "1"
     child_env["PYTHONPATH"] = _build_pythonpath(work_dir, base_env.get("PYTHONPATH"))
     child_env["SLT_FRAMEWORK_HOME"] = str(work_dir.resolve())
@@ -298,7 +442,10 @@ def _resolve_plan(
         "cwd": str(caller_cwd),
         "manifest": str(bound.manifest) if bound is not None else None,
         "module": target_module,
+        "nativeMode": source_mode == "native",
+        "needsStriim": needs_striim,
         "protectedRoots": [str(p.resolve()) for p in protected_roots],
+        "sourceMode": source_mode,
         "teradataOptIn": teradata_opt_in,
     }
     child_env[BOOTSTRAP_ENV] = json.dumps(bootstrap_spec, sort_keys=True)
@@ -310,6 +457,8 @@ def _resolve_plan(
         "key": key,
         "lease_file": lease_file,
         "module_argv": module_argv,
+        "needs_striim": needs_striim,
+        "source_mode": source_mode,
         "target_module": target_module,
         "work_dir": work_dir,
     }
@@ -324,8 +473,14 @@ def launch(
     exec_fn: Callable[[str, list[str], dict[str, str]], int | None] | None = None,
     platform: str | None = None,
     python_version=None,
+    driver_urls: dict[str, str] | None = None,
+    download_timeout_s: float = DEFAULT_DOWNLOAD_TIMEOUT_S,
+    download_total_timeout_s: float = DEFAULT_DOWNLOAD_TOTAL_TIMEOUT_S,
+    max_deb_bytes: int = DEFAULT_MAX_DEB_BYTES,
+    max_driver_bytes: int = DEFAULT_MAX_DRIVER_BYTES,
 ) -> int:
-    """Validate, lease, recheck under lease, extract/verify, and launch the target module."""
+    """Validate, download/verify Striim installers when needed, lease, recheck under lease,
+    extract/verify/revalidate, and launch the target module."""
     check_supported_platform(
         platform=platform,
         os_name="nt" if (platform or "").startswith("win") else os.name,
@@ -359,8 +514,32 @@ def launch(
     bundle_dir = default_data_dir() if data_dir is None else Path(data_dir).resolve()
     bundle = load_bundle(bundle_dir)
 
-    # Fast early validation before potentially waiting on a busy lease.
-    plan = _resolve_plan(command, rest, base_env, caller_cwd, bundle, bundle_dir, platform)
+    dl_kwargs = {
+        "driver_urls": driver_urls,
+        "download_timeout_s": download_timeout_s,
+        "download_total_timeout_s": download_total_timeout_s,
+        "max_deb_bytes": max_deb_bytes,
+        "max_driver_bytes": max_driver_bytes,
+    }
+
+    # Fast early validation before downloading or potentially waiting on a busy lease.
+    plan = _resolve_plan(
+        command, rest, base_env, caller_cwd, bundle, bundle_dir, platform, allow_download=False
+    )
+    # If packages URL needs downloading, do so after fast config checks succeed so the
+    # resolved manifest's SHA-256 participates in the working-copy key before lease acquisition.
+    if plan["source_mode"] == "packages_url" and plan["needs_striim"]:
+        plan = _resolve_plan(
+            command,
+            rest,
+            base_env,
+            caller_cwd,
+            bundle,
+            bundle_dir,
+            platform,
+            allow_download=True,
+            **dl_kwargs,
+        )
     deadline = time.monotonic() + lease_timeout(base_env)
 
     lease_obj = None
@@ -374,8 +553,17 @@ def launch(
         )
         try:
             # Recheck ALL bound inputs under the lease before verification or dispatch.
+            # allow_download=True only downloads when source_mode == "packages_url" and needs_striim.
             fresh = _resolve_plan(
-                command, rest, base_env, caller_cwd, bundle, bundle_dir, platform
+                command,
+                rest,
+                base_env,
+                caller_cwd,
+                bundle,
+                bundle_dir,
+                platform,
+                allow_download=True,
+                **dl_kwargs,
             )
             if fresh["key"] != plan["key"]:
                 lease_obj.release()
@@ -404,6 +592,7 @@ def launch(
             extract_working_copy(bundle, work_dir)
         else:
             verify_working_copy(work_dir, bundle, allow_generated=True)
+            revalidate_generated_outputs(work_dir, bundle)
 
         if exec_fn is not None:
             # Test seam: expose the direct clone module argv and prepared environment.

@@ -1,6 +1,7 @@
 """Payload validation, atomic extraction, and per-launch working-copy verification."""
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import os
@@ -22,10 +23,13 @@ _DRIVE_RE = re.compile(r"^[A-Za-z]:")
 
 # Closed census allowlist (paths the framework legitimately writes inside its own tree).
 _HARNESS_LOCK = "scripts/integration/java/.int-harness-build.lock"
+_HARNESS_JAVA_DIR = "scripts/integration/java"
 _HARNESS_TARGET_DIR = "scripts/integration/java/target"
 _HARNESS_RESOURCES_PREFIX = "scripts/integration/java/src/main/resources/"
 _HARNESS_JAR_RE = re.compile(r"^(?:original-)?inttest-harness(?:-[A-Za-z0-9._-]+)?\.jar$")
 _HARNESS_SOURCES_RE = re.compile(r"^inttest-harness(?:-[A-Za-z0-9._-]+)?\.jar\.sources$")
+_PROVENANCE_REL = "scripts/live/livetest/_provenance.py"
+_DEPS_SHA256_REL = "scripts/live/services/striim/deps.sha256"
 _HARNESS_ALLOWED_TARGET_SUBDIRS = frozenset({
     "classes",
     "test-classes",
@@ -526,3 +530,169 @@ def verify_working_copy(
             f"working copy integrity mismatch at {work_dir}: {shown}{more}. "
             f"Run `striim-test repair` to rebuild a clean working copy"
         )
+
+    if _PROVENANCE_REL in bundle.entries:
+        _verify_release_provenance_file(work_dir / _PROVENANCE_REL, bundle)
+
+
+def _verify_release_provenance_file(prov_path: Path, bundle: ReleaseBundle) -> None:
+    """Confirm the inventory-verified ``_provenance.py`` carries a valid release stamp."""
+    try:
+        tree = ast.parse(prov_path.read_text(encoding="utf-8"), filename=_PROVENANCE_REL)
+    except (OSError, UnicodeDecodeError, SyntaxError) as exc:
+        raise LauncherError(
+            f"invalid release provenance in working copy ({prov_path}): {exc}. "
+            f"Run `striim-test repair` to rebuild a clean working copy"
+        ) from exc
+    values: dict[str, object] = {}
+    for node in tree.body:
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and isinstance(node.value, ast.Constant)
+        ):
+            values[node.targets[0].id] = node.value.value
+    want = {
+        "VERSION": bundle.version,
+        "GIT_SHA": bundle.git_sha,
+        "DIRTY": False,
+        "BUILT_FROM": "release",
+    }
+    if values != want:
+        raise LauncherError(
+            f"working copy release provenance mismatch at {prov_path}: got {values!r}, "
+            f"expected {want!r}. Run `striim-test repair` to rebuild a clean working copy"
+        )
+
+
+def _parse_deps_sha256_file(path: Path) -> dict[str, str]:
+    digests: dict[str, str] = {}
+    for lineno, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        if len(parts) != 2 or not _HEX64_RE.fullmatch(parts[0].lower()):
+            raise LauncherError(f"{path}:{lineno}: malformed deps.sha256 line")
+        digests[parts[1]] = parts[0].lower()
+    return digests
+
+
+def _harness_sources(java_dir: Path) -> list[Path]:
+    src_dir = java_dir / "src"
+    sources = [p for p in src_dir.rglob("*") if p.is_file()] if src_dir.is_dir() else []
+    pom = java_dir / "pom.xml"
+    if pom.is_file():
+        sources.append(pom)
+    return sources
+
+
+def _harness_source_digest(java_dir: Path, sources: list[Path]) -> tuple[list[str], str]:
+    entries: dict[str, str] = {}
+    for p in sources:
+        rel = os.path.relpath(p, java_dir)
+        entries[rel] = sha256_file(p)
+    names = sorted(entries)
+    payload = "".join(f"{entries[k]}  {k}\n" for k in names).encode("utf-8")
+    return names, hashlib.sha256(payload).hexdigest()
+
+
+def _expected_harness_jar_name(java_dir: Path) -> str | None:
+    """Return ``inttest-harness.jar`` when ``pom.xml`` pins ``<finalName>${project.artifactId}</finalName>``."""
+    pom = java_dir / "pom.xml"
+    try:
+        text = pom.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    if "<artifactId>inttest-harness</artifactId>" in text and "<finalName>${project.artifactId}</finalName>" in text:
+        return "inttest-harness.jar"
+    return None
+
+
+def _select_harness_candidates(target_dir: Path) -> list[Path]:
+    """Mirror ``inttest.harness._candidate_jars()`` exactly."""
+    if not target_dir.is_dir():
+        return []
+    return sorted(
+        p
+        for p in target_dir.glob("inttest-harness*.jar")
+        if not p.name.startswith("original-")
+        and not p.name.endswith(("-sources.jar", "-javadoc.jar"))
+    )
+
+
+def _harness_target_valid(java_dir: Path, target_dir: Path) -> bool:
+    candidates = _select_harness_candidates(target_dir)
+    if len(candidates) != 1:
+        return False
+    selected = candidates[0]
+    if selected.is_symlink() or not selected.is_file():
+        return False
+    expected_name = _expected_harness_jar_name(java_dir)
+    if expected_name is not None and selected.name != expected_name:
+        return False
+    rec_path = selected.with_name(selected.name + ".sources")
+    if rec_path.is_symlink() or not rec_path.is_file():
+        return False
+    try:
+        doc = json.loads(rec_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(doc, dict) or doc.get("schemaVersion") != 1:
+        return False
+    if doc.get("jarName") != selected.name:
+        return False
+    sources = _harness_sources(java_dir)
+    src_names, src_digest = _harness_source_digest(java_dir, sources)
+    if doc.get("sources") != src_names:
+        return False
+    if doc.get("sourcesSha256") != src_digest:
+        return False
+    if doc.get("jarSha256") != sha256_file(selected):
+        return False
+    jar_mtime = selected.stat().st_mtime
+    if any(p.stat().st_mtime > jar_mtime for p in sources):
+        return False
+    return True
+
+
+def revalidate_generated_outputs(work_dir: Path, bundle: ReleaseBundle) -> list[str]:
+    """Revalidate generated outputs before reuse, removing any invalid ones so they are rebuilt.
+
+    1. Staged third-party drivers under ``images/striim/deps/`` are checked against the verified
+       ``deps.sha256``; any mismatching driver is removed along with stale image identity files.
+    2. The integration shim jar selected by ``inttest.harness._candidate_jars()`` under
+       ``scripts/integration/java/target/`` is checked against its recorded ``jarSha256`` bound to
+       ``sourcesSha256`` and expected ``pom.xml`` finalName; any invalid/stale ``target/`` is
+       removed so the harness rebuilds cleanly.
+    """
+    invalidated: list[str] = []
+
+    deps_sha_path = work_dir / _DEPS_SHA256_REL
+    deps_dir = work_dir / _STRIIM_DEPS_DIR
+    if deps_sha_path.is_file() and deps_dir.is_dir():
+        shipped = _parse_deps_sha256_file(deps_sha_path)
+        removed_driver = False
+        for name, expected_sha in sorted(shipped.items()):
+            staged = deps_dir / name
+            if not staged.exists():
+                continue
+            if staged.is_symlink() or not staged.is_file() or sha256_file(staged) != expected_sha:
+                staged.unlink()
+                invalidated.append(f"staged driver {name} did not match deps.sha256")
+                removed_driver = True
+        if removed_driver:
+            for rel_id in sorted(_STRIIM_IDENTITY_FILES):
+                p = work_dir / rel_id
+                if p.exists() and not p.is_symlink():
+                    p.unlink()
+
+    java_dir = work_dir / _HARNESS_JAVA_DIR
+    target_dir = work_dir / _HARNESS_TARGET_DIR
+    if target_dir.exists():
+        if target_dir.is_symlink() or not target_dir.is_dir() or not _harness_target_valid(java_dir, target_dir):
+            shutil.rmtree(target_dir)
+            invalidated.append("integration harness target/ failed hash/source revalidation")
+
+    return invalidated

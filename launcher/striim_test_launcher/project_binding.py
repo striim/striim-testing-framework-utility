@@ -186,6 +186,8 @@ def effective_installer_digest(
     project_root: Path | None = None,
     *,
     teradata_opt_in: str | None = None,
+    resolved_manifest: Path | None = None,
+    striim_version: str | None = None,
 ) -> str:
     """Digest of the effective Striim installer inputs that participate in the working-copy key."""
     manifest_raw = (env.get("SLT_STRIIM_DEPS_MANIFEST") or "").strip()
@@ -195,10 +197,24 @@ def effective_installer_digest(
         if teradata_opt_in is None
         else teradata_opt_in
     )
-    version_raw = (env.get("STRIIM_VERSION") or "").strip()
+    version_raw = (
+        (env.get("STRIIM_VERSION") or "").strip()
+        if striim_version is None
+        else striim_version
+    )
 
     parts: list[str] = []
-    if manifest_raw:
+    if resolved_manifest is not None:
+        mpath = resolved_manifest.resolve()
+        try:
+            if mpath.is_file():
+                msha = hashlib.sha256(mpath.read_bytes()).hexdigest()
+                parts.append(f"manifest:{mpath}:{msha}")
+            else:
+                parts.append(f"manifest-missing:{mpath}")
+        except OSError:
+            parts.append(f"manifest-unreadable:{mpath}")
+    elif manifest_raw:
         mpath = resolve_against(manifest_raw, cwd)
         try:
             if mpath.is_file():
