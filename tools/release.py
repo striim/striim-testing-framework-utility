@@ -898,6 +898,73 @@ def _expected_export_payload_files(export_dir: Path) -> set[str]:
     return expected
 
 
+def _expected_export_payload_specs(
+    export_dir: Path,
+    version: str,
+    commit: str,
+) -> dict[str, tuple[str, bool]]:
+    """Independently compute ``{rel: (sha256, executable)}`` from the clean export tree."""
+    specs: dict[str, tuple[str, bool]] = {
+        _PROVENANCE_REL: (hashlib.sha256(_render_provenance(version, commit)).hexdigest(), False)
+    }
+    for p in sorted(export_dir.rglob("*")):
+        if not p.is_file() or p.is_symlink():
+            continue
+        rel = _validate_rel_path(p.relative_to(export_dir).as_posix())
+        if _is_payload_allowed(rel):
+            specs[rel] = (
+                hashlib.sha256(p.read_bytes()).hexdigest(),
+                bool(p.stat().st_mode & 0o111),
+            )
+    return specs
+
+
+def _expected_export_launcher_specs(export_dir: Path) -> dict[str, str]:
+    """Compute ``{module_name: sha256}`` for shipped launcher modules in ``export_dir``."""
+    pkg_dir = export_dir / "launcher" / LAUNCHER_PACKAGE
+    specs: dict[str, str] = {}
+    for mod in sorted(_LAUNCHER_MODULES):
+        path = pkg_dir / mod
+        if not path.is_file() or path.is_symlink():
+            raise Refused(f"clean export missing launcher module: launcher/{LAUNCHER_PACKAGE}/{mod}")
+        specs[mod] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return specs
+
+
+def _validate_bundle_with_launcher_loader(
+    payload_bytes: bytes,
+    inv_bytes: bytes,
+    rel_bytes: bytes,
+    export_dir: Path | None,
+) -> None:
+    """Validate ``_data/`` using the launcher's own ``inventory.load_bundle`` loader."""
+    launcher_root = (export_dir / "launcher") if export_dir is not None else (ROOT / "launcher")
+    if not (launcher_root / LAUNCHER_PACKAGE / "inventory.py").is_file():
+        raise Refused(f"cannot locate launcher inventory loader under {launcher_root}")
+    added = str(launcher_root) not in sys.path
+    if added:
+        sys.path.insert(0, str(launcher_root))
+    try:
+        from striim_test_launcher import errors as launcher_errors
+        from striim_test_launcher import inventory as launcher_inventory
+
+        with tempfile.TemporaryDirectory(prefix="striim-wheel-bundle-check-") as tmp:
+            data_dir = Path(tmp)
+            (data_dir / "payload.tar.gz").write_bytes(payload_bytes)
+            (data_dir / "inventory.json").write_bytes(inv_bytes)
+            (data_dir / "release.json").write_bytes(rel_bytes)
+            try:
+                launcher_inventory.load_bundle(data_dir)
+            except launcher_errors.LauncherError as exc:
+                raise Refused(f"launcher load_bundle rejected wheel _data/: {exc.message}") from exc
+    finally:
+        if added:
+            try:
+                sys.path.remove(str(launcher_root))
+            except ValueError:
+                pass
+
+
 def validate_wheel(
     wheel_path: Path,
     *,
@@ -905,6 +972,7 @@ def validate_wheel(
     expected_commit: str | None = None,
     root_project: dict | None = None,
     expected_payload_files: set[str] | None = None,
+    export_dir: Path | None = None,
 ) -> dict:
     """Validate a built launcher wheel and its nested payload against strict allowlists.
 
@@ -1049,6 +1117,16 @@ def validate_wheel(
             if want_hash != f"sha256={digest_b64}" or want_size != str(len(raw)):
                 raise Refused(f"wheel RECORD mismatch for {name!r}")
 
+        # Compare staged launcher module bytes directly against the clean export when given.
+        if export_dir is not None:
+            want_launcher = _expected_export_launcher_specs(export_dir)
+            for mod, want_sha in want_launcher.items():
+                got_sha = hashlib.sha256(zf.read(f"{LAUNCHER_PACKAGE}/{mod}")).hexdigest()
+                if got_sha != want_sha:
+                    raise Refused(
+                        f"wheel launcher module {LAUNCHER_PACKAGE}/{mod!r} bytes differ from clean export"
+                    )
+
         # Validate release.json, inventory.json, and nested payload.tar.gz.
         rel_bytes = zf.read(f"{LAUNCHER_PACKAGE}/_data/release.json")
         inv_bytes = zf.read(f"{LAUNCHER_PACKAGE}/_data/inventory.json")
@@ -1065,6 +1143,12 @@ def validate_wheel(
         raise Refused(f"invalid gitSha in release.json: {commit!r}")
     if expected_commit is not None and commit != expected_commit:
         raise Refused(f"release.json gitSha {commit!r} != expected {expected_commit!r}")
+    if inv_doc.get("schemaVersion") != 1:
+        raise Refused(f"invalid inventory.json schemaVersion in wheel: {inv_doc.get('schemaVersion')!r}")
+    if inv_doc.get("version") != version:
+        raise Refused(f"inventory.json version {inv_doc.get('version')!r} != wheel version {version!r}")
+    if inv_doc.get("gitSha") != commit:
+        raise Refused(f"inventory.json gitSha {inv_doc.get('gitSha')!r} != release gitSha {commit!r}")
     payload_sha = hashlib.sha256(payload_bytes).hexdigest()
     inv_sha = hashlib.sha256(inv_bytes).hexdigest()
     if rel_doc.get("payloadSha256") != payload_sha or rel_doc.get("inventorySha256") != inv_sha:
@@ -1074,6 +1158,7 @@ def validate_wheel(
     ).hexdigest()
     if rel_doc.get("releaseDigest") != want_rel_digest:
         raise Refused("release.json releaseDigest mismatch")
+    _validate_bundle_with_launcher_loader(payload_bytes, inv_bytes, rel_bytes, export_dir)
 
     inv_entries = inv_doc.get("entries")
     if not isinstance(inv_entries, list) or not inv_entries:
@@ -1122,6 +1207,20 @@ def validate_wheel(
         raise Refused(
             f"nested payload membership differs from export: extra={extra[:5]}, missing={missing[:5]}"
         )
+    if export_dir is not None:
+        want_specs = _expected_export_payload_specs(export_dir, version, commit)
+        if set(seen_payload) != set(want_specs):
+            extra = sorted(set(seen_payload) - set(want_specs))
+            missing = sorted(set(want_specs) - set(seen_payload))
+            raise Refused(
+                f"nested payload membership differs from export: extra={extra[:5]}, missing={missing[:5]}"
+            )
+        for rel, (want_sha, want_exe) in want_specs.items():
+            got_sha = hashlib.sha256(seen_payload[rel]).hexdigest()
+            if got_sha != want_sha:
+                raise Refused(f"nested payload bytes for {rel!r} differ from clean export")
+            if inv_map[rel]["executable"] != want_exe:
+                raise Refused(f"nested payload mode for {rel!r} differs from clean export")
 
     # Verify required framework entry points, markers, provenance stamp, SERVICE_KEYS, and fixtures.
     for required in _REQUIRED_PAYLOAD_FILES:
@@ -1228,6 +1327,7 @@ def build_wheel(
             expected_commit=commit,
             root_project=root_proj,
             expected_payload_files=_expected_export_payload_files(export_dir),
+            export_dir=export_dir,
         )
 
         target_dir.mkdir(parents=True, exist_ok=True)
