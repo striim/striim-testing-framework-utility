@@ -310,9 +310,9 @@ the framework's maintainers give it to you, or you build it from a clone:
 ```
 git clone https://github.com/striim/striim-testing-framework-utility.git
 cd striim-testing-framework-utility
-python3.12 -m venv .venv-build
-.venv-build/bin/pip install "setuptools>=68" wheel packaging pyyaml
-.venv-build/bin/python tools/release.py --build-wheel --ref HEAD --out-dir dist
+python3.12 -m venv .venv
+.venv/bin/pip install "setuptools>=68" wheel packaging pyyaml
+.venv/bin/python tools/release.py --build-wheel --ref HEAD --out-dir dist
 ```
 
 The last line it prints is the wheel's path,
@@ -431,9 +431,16 @@ front of the command, such as `SLT_STACK_PREFIX=a`, stays in front:
 | In a clone | With pip |
 |---|---|
 | `python -m livetest.cli start postgres` | `striim-test service live --targets gold-targets.yaml start postgres` |
-| `python -m inttest.cli stop all` | `striim-test service integration --targets gold-targets.yaml stop all` |
+| `python -m inttest.cli stop postgres` | `striim-test service integration --targets gold-targets.yaml stop postgres` |
 | `python -m livetest.ownership replay <ledger>` | `striim-test ledger replay --targets gold-targets.yaml <ledger>` |
 | `python -m livetest.preflight --restart-app-nodes` | `striim-test preflight --targets gold-targets.yaml --restart-app-nodes` |
+
+`service live ... start` and `preflight` read the ownership settings from your shell, not from `.env`, as
+the clone's commands do. Export them first:
+
+```
+export SLT_INFRA_OWNERSHIP=shared SLT_KEEP_SERVICES=1
+```
 
 `striim-test --help` lists the commands and `striim-test <command> --help` explains one.
 
@@ -477,8 +484,8 @@ match, reinstall the wheel with `--force-reinstall --no-deps`.
 
 ### Clean up and uninstall
 
-`striim-test cleanup` is **report-only**: it lists what is in the data directory, with sizes, and
-deletes nothing. Its first group holds older repaired copies of the release you run; its second group
+`striim-test cleanup` is a **report-only** inventory: it lists what is in the data directory, with
+sizes, and deletes nothing. Its first group holds older repaired copies of the release you run; its second group
 is what you have to check yourself: other releases, folders it does not recognise, copies in use, and
 copies a Docker container still refers to. Before you delete a directory by hand:
 
@@ -487,19 +494,23 @@ copies a Docker container still refers to. Before you delete a directory by hand
 - remove the containers that refer to it with `docker rm` or `docker compose down`. A stopped
   container still refers to its folder.
 
-To remove the framework completely, stop the services first, with the same Striim settings your runs
-use, since uninstalling removes neither containers nor working copies:
+To remove the framework completely, first stop the services your runs started, since uninstalling
+removes neither containers nor working copies. Use the same Striim settings your runs use, and name each
+service (`docker ps` shows them as `slt-<name>` and `int-<name>`):
 
 ```
-striim-test service live --targets gold-targets.yaml stop all
-striim-test service integration --targets gold-targets.yaml stop all
+striim-test service live --targets gold-targets.yaml stop striim postgres
+striim-test service integration --targets gold-targets.yaml stop postgres
 striim-test cleanup
 pip uninstall striim-testing-framework-utility
 ```
 
-`stop all` also deletes the services' data. Then, once no container and no other project on this
-machine uses it, delete the `striim-test` data directory named above. The Striim Docker image stays
-until you remove it (`docker image ls`).
+A stop also deletes the service's data. Everyone who runs this framework on the machine shares these
+containers, so stop them only when nobody else is using them. `stop all` stops every service, those that
+other people or other checkouts started included; use it only when this Docker is yours alone.
+
+Then, once no container and no other project on this machine uses it, delete the `striim-test` data
+directory named above. The Striim Docker image stays until you remove it (`docker image ls`).
 
 ### Need to import or edit the framework?
 

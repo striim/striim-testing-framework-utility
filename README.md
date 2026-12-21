@@ -67,8 +67,8 @@ striim-test run --targets gold-targets.yaml
 ```
 
 The first launch unpacks the framework into a working copy in your user data directory; later launches
-check it and reuse it. `striim-test repair` replaces a damaged working copy, and `striim-test cleanup`
-is a report-only inventory of that directory: it deletes nothing.
+check it and reuse it. `striim-test repair` replaces a damaged working copy. `striim-test cleanup` is a
+report-only inventory of that directory: it deletes nothing.
 
 Main limits: one run at a time per project (a runner of yours that leaves a detached process behind
 ends that protection), no `import livetest` or `import inttest` from your own scripts, and no native

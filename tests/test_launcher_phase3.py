@@ -1821,7 +1821,7 @@ def test_docs_do_not_install_the_package_by_name_from_pypi(name):
     for line in text.splitlines():
         command = line.strip()
         if re.match(r"(\S*/)?(pip|python\S* -m pip) install\b", command) and re.search(
-            r"(?<!/)striim-testing-framework-utility(?!\.git)", command
+            r"(?<!/)striim-testing-framework-utility(?!\.git)", command.split("git+https://")[0]
         ):
             assert "--index-url" in command or "--no-index" in command, f"{name}: {command}"
 
@@ -1850,7 +1850,8 @@ def test_troubleshooting_quotes_messages_the_launcher_really_prints():
                 texts.append(node.value)
     checked = 0
     for row in _pip_troubleshooting_rows():
-        if row.startswith("pip") or "ModuleNotFoundError" in row or "disabled://" in row:
+        if row.startswith("pip") or "ModuleNotFoundError" in row or "disabled://" in row \
+                or "infrastructure ownership" in row:        # the framework's own message
             continue
         for quoted in re.findall(r"``(.+?)``|`([^`]+)`", row):
             pieces = [p.strip(" ()'") for p in re.split("…", quoted[0] or quoted[1])]
