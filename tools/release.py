@@ -23,13 +23,25 @@ release only, pins the template to the current commit and commits that.
 from __future__ import annotations
 
 import argparse
+import ast
+import base64
 import datetime
+import email.parser
+import gzip
+import hashlib
+import io
+import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
-from pathlib import Path
+import tarfile
+import tempfile
+import tomllib
+import zipfile
+from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parents[1]
 PYPROJECTS = ("pyproject.toml", "scripts/live/pyproject.toml", "scripts/integration/pyproject.toml")
@@ -65,6 +77,67 @@ BUILTIN_DENY = [
     ("host", r"\b10\.\d{1,3}\.\d{1,3}\.\d{1,3}\b"), ("host", r"\b192\.168\.\d{1,3}\.\d{1,3}\b"),
     ("host", r"\b172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}\b"),
 ]
+
+# --- Launcher wheel build & validation constants --------------------------------------------
+LAUNCHER_PYPROJECT = "launcher/pyproject.toml"
+LAUNCHER_PACKAGE = "striim_test_launcher"
+LAUNCHER_ENTRY_POINT = "striim_test_launcher.cli:main"
+WHEEL_BUILD_TIMEOUT_S = 120
+
+_PAYLOAD_EXACT_FILES = frozenset({
+    "LICENSE",
+    "tools/python/striim_api.py",
+    "scripts/integration/java/pom.xml",
+})
+_PAYLOAD_ALLOWED_PREFIXES = (
+    "scripts/cli/striim_test/",
+    "scripts/live/livetest/",
+    "scripts/live/services/",
+    "scripts/live/regression/",
+    "scripts/integration/inttest/",
+    "scripts/integration/services/",
+    "scripts/integration/regression/",
+    "scripts/integration/java/src/main/",
+)
+_PAYLOAD_FORBIDDEN_SUFFIXES = (
+    ".deb", ".rpm", ".tar.gz", ".tgz", ".zip", ".jar", ".war", ".class",
+    ".pem", ".jks", ".p12", ".key", ".pyc", ".pyo",
+)
+_PAYLOAD_FORBIDDEN_SEGMENTS = frozenset({
+    "tests", "__pycache__", "target", ".state", ".local-evidence",
+    "runs", "lifecycle", "site-packages", "dist-packages",
+})
+_PAYLOAD_ALLOWED_ENV_FILE = "scripts/live/services/striim/.env"
+_PAYLOAD_ALLOWED_STRIIM_ENV_KEYS = frozenset({
+    "INSTANTCLIENT_VERSION", "INSTANTCLIENT_ZIPFILE", "INSTANTCLIENT_FOLDER",
+})
+_PROVENANCE_REL = "scripts/live/livetest/_provenance.py"
+_REQUIRED_EXPORT_FILES = (
+    "pyproject.toml",
+    "LICENSE",
+    "launcher/pyproject.toml",
+    "launcher/striim_test_launcher/__init__.py",
+    "launcher/striim_test_launcher/__main__.py",
+    "launcher/striim_test_launcher/cli.py",
+    "launcher/striim_test_launcher/errors.py",
+    "launcher/striim_test_launcher/inventory.py",
+    "launcher/striim_test_launcher/lease.py",
+    "launcher/striim_test_launcher/platform_paths.py",
+    "launcher/striim_test_launcher/project_binding.py",
+    "scripts/live/livetest/__init__.py",
+    "scripts/live/livetest/plugin.py",
+    "scripts/live/livetest/paths.py",
+    "scripts/cli/striim_test/cli.py",
+    "scripts/cli/striim_test/_bootstrap.py",
+    "scripts/cli/striim_test/pytest_guard.py",
+    "scripts/integration/inttest/plugin.py",
+    "scripts/integration/inttest/paths.py",
+    "scripts/integration/java/pom.xml",
+    "tools/python/striim_api.py",
+)
+_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 
 
 class Refused(Exception):
@@ -368,6 +441,646 @@ def run_suites(repo, python, dry):
             raise SystemExit(f"suite failed in {where}; nothing was changed")
 
 
+# --- Launcher wheel build & validation ------------------------------------------------------
+
+def _validate_rel_path(raw: str) -> str:
+    if not isinstance(raw, str) or not raw:
+        raise Refused(f"unsafe path in archive: {raw!r}")
+    if "\x00" in raw or "\\" in raw or any(ord(c) < 32 for c in raw):
+        raise Refused(f"unsafe path in archive: {raw!r}")
+    if raw.startswith("/") or _DRIVE_RE.match(raw):
+        raise Refused(f"absolute path in archive: {raw!r}")
+    parts = raw.split("/")
+    if any(p in ("", ".", "..") for p in parts) or PurePosixPath(raw).as_posix() != raw:
+        raise Refused(f"non-canonical or traversing path in archive: {raw!r}")
+    return raw
+
+
+def _parse_service_keys_ast(source: str, label: str) -> tuple[str, ...]:
+    """Parse ``SERVICE_KEYS`` from ``scripts/live/livetest/paths.py`` using AST only."""
+    try:
+        tree = ast.parse(source, filename=label)
+    except SyntaxError as exc:
+        raise Refused(f"{label} is not valid Python: {exc}") from exc
+    tuples: dict[str, tuple[str, ...]] = {}
+    for node in tree.body:
+        if not isinstance(node, ast.Assign) or len(node.targets) != 1:
+            continue
+        target = node.targets[0]
+        if not isinstance(target, ast.Name):
+            continue
+        name = target.id
+        if isinstance(node.value, (ast.Tuple, ast.List)) and all(
+            isinstance(el, ast.Constant) and isinstance(el.value, str) for el in node.value.elts
+        ):
+            tuples[name] = tuple(el.value for el in node.value.elts)
+        elif name == "SERVICE_KEYS":
+            resolved = _eval_name_add(node.value, tuples)
+            if resolved is not None:
+                tuples[name] = resolved
+    keys = tuples.get("SERVICE_KEYS")
+    if not keys:
+        raise Refused(f"{label} does not declare a parseable non-empty SERVICE_KEYS tuple")
+    return keys
+
+
+def _eval_name_add(node: ast.AST, env: dict[str, tuple[str, ...]]) -> tuple[str, ...] | None:
+    if isinstance(node, ast.Name):
+        return env.get(node.id)
+    if isinstance(node, (ast.Tuple, ast.List)) and all(
+        isinstance(el, ast.Constant) and isinstance(el.value, str) for el in node.elts
+    ):
+        return tuple(el.value for el in node.elts)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = _eval_name_add(node.left, env)
+        right = _eval_name_add(node.right, env)
+        if left is not None and right is not None:
+            return left + right
+    return None
+
+
+def _is_payload_allowed(rel: str) -> bool:
+    if rel in _PAYLOAD_EXACT_FILES:
+        return True
+    if not rel.startswith(_PAYLOAD_ALLOWED_PREFIXES):
+        return False
+    parts = rel.split("/")
+    if "tests" in parts or "__pycache__" in parts:
+        return False
+    if rel.endswith((".pyc", ".pyo")):
+        return False
+    return True
+
+
+def _check_payload_denylist(rel: str, data: bytes) -> None:
+    parts = rel.split("/")
+    for seg in parts:
+        if seg in _PAYLOAD_FORBIDDEN_SEGMENTS:
+            raise Refused(f"forbidden path segment {seg!r} in payload entry {rel!r}")
+    low = rel.lower()
+    for suf in _PAYLOAD_FORBIDDEN_SUFFIXES:
+        if low.endswith(suf):
+            raise Refused(f"forbidden artifact extension {suf!r} in payload entry {rel!r}")
+    leaf = parts[-1]
+    if leaf == "fake-gcp-key.json" or leaf == "machine.env" or "sa-key" in leaf.lower():
+        raise Refused(f"forbidden secret/local file in payload: {rel!r}")
+    if leaf == ".env":
+        if rel != _PAYLOAD_ALLOWED_ENV_FILE:
+            raise Refused(f"forbidden .env file in payload: {rel!r}")
+        for raw_line in data.decode("utf-8", errors="replace").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            key, sep, _ = line.partition("=")
+            if not sep or key.strip() not in _PAYLOAD_ALLOWED_STRIIM_ENV_KEYS:
+                raise Refused(
+                    f"unexpected key {key.strip()!r} in {_PAYLOAD_ALLOWED_ENV_FILE}; "
+                    f"only {sorted(_PAYLOAD_ALLOWED_STRIIM_ENV_KEYS)} are allowed"
+                )
+
+
+def _norm_req(req: str) -> str:
+    try:
+        from packaging.requirements import Requirement
+        parsed = Requirement(req)
+        name = re.sub(r"[-_.]+", "-", parsed.name).lower()
+        specs = ",".join(sorted(str(s) for s in parsed.specifier))
+        marker = f"; {parsed.marker}" if parsed.marker else ""
+        return f"{name}{specs}{marker}"
+    except Exception:
+        return re.sub(r"\s+", " ", req.strip()).replace("'", '"').lower()
+
+
+def _expected_requires_dist(root_proj: dict) -> set[str]:
+    expected = {_norm_req(d) for d in root_proj.get("dependencies") or []}
+    for extra, deps in (root_proj.get("optional-dependencies") or {}).items():
+        for dep in deps:
+            expected.add(_norm_req(f'{dep}; extra == "{extra}"'))
+    return expected
+
+
+def _render_provenance(version: str, commit: str) -> bytes:
+    return (
+        '"""Generated release build provenance; do not edit."""\n'
+        f'VERSION = "{version}"\n'
+        f'GIT_SHA = "{commit}"\n'
+        "DIRTY = False\n"
+        'BUILT_FROM = "release"\n'
+    ).encode("utf-8")
+
+
+def _export_git_ref(repo: Path, ref: str, dest: Path) -> str:
+    """Resolve ``ref`` and unpack a clean ``git archive`` into ``dest``; returns 40-hex commit."""
+    commit = git(repo, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}", check=False)
+    if not commit or not _HEX40_RE.fullmatch(commit):
+        raise Refused(f"unsupported ref {ref!r}: does not resolve to a commit in {repo}")
+    proc = subprocess.run(
+        ["git", "-C", str(repo), "archive", "--format=tar", commit],
+        capture_output=True,
+        timeout=WHEEL_BUILD_TIMEOUT_S,
+    )
+    if proc.returncode != 0:
+        raise Refused(f"git archive {ref!r} failed: {proc.stderr.decode('utf-8', 'replace').strip()}")
+    with tarfile.open(fileobj=io.BytesIO(proc.stdout), mode="r:") as tf:
+        for member in tf.getmembers():
+            if member.issym() or member.islnk():
+                raise Refused(f"ref {ref!r} archive contains a link ({member.name!r}); unsupported")
+            if member.isdir():
+                continue
+            if not member.isreg():
+                raise Refused(f"ref {ref!r} archive contains a non-regular entry ({member.name!r})")
+            rel = _validate_rel_path(member.name)
+            target = dest / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            src = tf.extractfile(member)
+            if src is None:
+                raise Refused(f"cannot read archived member {rel!r}")
+            with src:
+                target.write_bytes(src.read())
+            mode = 0o755 if (member.mode & 0o111) else 0o644
+            os.chmod(target, mode)
+    return commit
+
+
+def _validate_supported_export(export_dir: Path, ref: str) -> tuple[str, dict]:
+    """Fail with ``Refused`` if the exported ref lacks launcher support or has mismatched metadata."""
+    missing = [rel for rel in _REQUIRED_EXPORT_FILES if not (export_dir / rel).is_file()]
+    if missing:
+        raise Refused(
+            f"ref {ref!r} is not supported for launcher wheel builds: missing "
+            + ", ".join(missing[:6])
+            + (f" (+{len(missing) - 6} more)" if len(missing) > 6 else "")
+        )
+    if not any((export_dir / "scripts/live/regression").rglob("test.yaml")):
+        raise Refused(f"ref {ref!r} has no live regression fixtures under scripts/live/regression/")
+    if not any((export_dir / "scripts/integration/regression").rglob("test.yaml")):
+        raise Refused(
+            f"ref {ref!r} has no integration regression fixtures under scripts/integration/regression/"
+        )
+
+    root_toml = tomllib.loads((export_dir / "pyproject.toml").read_text(encoding="utf-8"))
+    launcher_toml = tomllib.loads((export_dir / LAUNCHER_PYPROJECT).read_text(encoding="utf-8"))
+    root_proj = root_toml.get("project") or {}
+    launcher_proj = launcher_toml.get("project") or {}
+
+    version = read_version((export_dir / "pyproject.toml").read_text(encoding="utf-8"))
+    parse(version)
+    for rel in (*PYPROJECTS, LAUNCHER_PYPROJECT):
+        got = read_version((export_dir / rel).read_text(encoding="utf-8"))
+        if got != version:
+            raise Refused(f"ref {ref!r}: {rel} version {got!r} != pyproject.toml version {version!r}")
+    for rel in RUNTIME_VERSIONS:
+        got = read_runtime_version((export_dir / rel).read_text(encoding="utf-8"))
+        if got != version:
+            raise Refused(f"ref {ref!r}: {rel} __version__ {got!r} != {version!r}")
+
+    for field in ("name", "requires-python", "dependencies", "optional-dependencies"):
+        if launcher_proj.get(field) != root_proj.get(field):
+            raise Refused(
+                f"ref {ref!r}: {LAUNCHER_PYPROJECT} project.{field} differs from pyproject.toml"
+            )
+    scripts = launcher_proj.get("scripts") or {}
+    if scripts != {"striim-test": LAUNCHER_ENTRY_POINT}:
+        raise Refused(
+            f"ref {ref!r}: {LAUNCHER_PYPROJECT} [project.scripts] must be "
+            f"{{'striim-test': {LAUNCHER_ENTRY_POINT!r}}}, got {scripts!r}"
+        )
+
+    init_text = (export_dir / "scripts/live/livetest/__init__.py").read_text(encoding="utf-8")
+    if "from livetest import _provenance" not in init_text:
+        raise Refused(
+            f"ref {ref!r}: scripts/live/livetest/__init__.py does not load livetest._provenance"
+        )
+    _parse_service_keys_ast(
+        (export_dir / "scripts/live/livetest/paths.py").read_text(encoding="utf-8"),
+        "scripts/live/livetest/paths.py",
+    )
+    return version, root_proj
+
+
+def _build_payload_data(
+    export_dir: Path,
+    version: str,
+    commit: str,
+    dest_data_dir: Path,
+) -> tuple[bytes, bytes, bytes]:
+    """Create deterministic ``payload.tar.gz``, ``inventory.json``, and ``release.json``."""
+    files: dict[str, tuple[bytes, bool]] = {}
+    for p in sorted(export_dir.rglob("*")):
+        if p.is_symlink():
+            raise Refused(f"symlink refused in export tree: {p.relative_to(export_dir)}")
+        if not p.is_file():
+            continue
+        rel = _validate_rel_path(p.relative_to(export_dir).as_posix())
+        if not _is_payload_allowed(rel):
+            continue
+        if rel == _PROVENANCE_REL:
+            raise Refused(f"{_PROVENANCE_REL} must be generated at release build time, not committed")
+        data = p.read_bytes()
+        _check_payload_denylist(rel, data)
+        executable = bool(p.stat().st_mode & 0o111)
+        files[rel] = (data, executable)
+
+    files[_PROVENANCE_REL] = (_render_provenance(version, commit), False)
+
+    seen_lower: dict[str, str] = {}
+    for rel in sorted(files):
+        low = rel.lower()
+        if low in seen_lower:
+            raise Refused(f"case-colliding payload files: {seen_lower[low]!r} and {rel!r}")
+        seen_lower[low] = rel
+
+    tar_buf = io.BytesIO()
+    with gzip.GzipFile(filename="", mode="wb", fileobj=tar_buf, mtime=0) as gz:
+        with tarfile.open(fileobj=gz, mode="w", format=tarfile.PAX_FORMAT) as tf:
+            for rel in sorted(files):
+                data, executable = files[rel]
+                info = tarfile.TarInfo(name=rel)
+                info.size = len(data)
+                info.mode = 0o755 if executable else 0o644
+                info.mtime = 0
+                info.uid = 0
+                info.gid = 0
+                info.uname = ""
+                info.gname = ""
+                info.type = tarfile.REGTYPE
+                tf.addfile(info, io.BytesIO(data))
+    payload_bytes = tar_buf.getvalue()
+    payload_sha = hashlib.sha256(payload_bytes).hexdigest()
+
+    inv_entries = [
+        {
+            "executable": files[rel][1],
+            "path": rel,
+            "sha256": hashlib.sha256(files[rel][0]).hexdigest(),
+            "type": "file",
+        }
+        for rel in sorted(files)
+    ]
+    inventory_bytes = (
+        json.dumps(
+            {
+                "entries": inv_entries,
+                "gitSha": commit,
+                "schemaVersion": 1,
+                "version": version,
+            },
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n"
+    ).encode("utf-8")
+    inventory_sha = hashlib.sha256(inventory_bytes).hexdigest()
+
+    release_digest = hashlib.sha256(
+        f"{version}\n{commit}\n{payload_sha}\n{inventory_sha}\n".encode("utf-8")
+    ).hexdigest()
+    release_bytes = (
+        json.dumps(
+            {
+                "builtFrom": "release",
+                "gitSha": commit,
+                "inventorySha256": inventory_sha,
+                "payloadSha256": payload_sha,
+                "releaseDigest": release_digest,
+                "schemaVersion": 1,
+                "version": version,
+            },
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n"
+    ).encode("utf-8")
+
+    dest_data_dir.mkdir(parents=True, exist_ok=True)
+    (dest_data_dir / "payload.tar.gz").write_bytes(payload_bytes)
+    (dest_data_dir / "inventory.json").write_bytes(inventory_bytes)
+    (dest_data_dir / "release.json").write_bytes(release_bytes)
+    return payload_bytes, inventory_bytes, release_bytes
+
+
+def validate_wheel(
+    wheel_path: Path,
+    *,
+    expected_version: str | None = None,
+    expected_commit: str | None = None,
+    root_project: dict | None = None,
+) -> dict:
+    """Validate a built launcher wheel and its nested payload against strict allowlists.
+
+    Raises ``Refused`` on any violation. Returns parsed ``release.json`` on success.
+    """
+    wheel_path = Path(wheel_path)
+    if not wheel_path.is_file() or wheel_path.suffix != ".whl":
+        raise Refused(f"not a wheel file: {wheel_path}")
+
+    with zipfile.ZipFile(wheel_path, "r") as zf:
+        names = zf.namelist()
+        if len(names) != len(set(names)):
+            raise Refused(f"wheel {wheel_path.name} contains duplicate entries")
+        seen_lower: dict[str, str] = {}
+        for name in names:
+            _validate_rel_path(name)
+            low = name.lower()
+            if low in seen_lower:
+                raise Refused(f"wheel {wheel_path.name} has case-colliding entries: {seen_lower[low]!r} vs {name!r}")
+            seen_lower[low] = name
+            if "__pycache__" in name.split("/") or name.endswith((".pyc", ".pyo")):
+                raise Refused(f"wheel {wheel_path.name} contains bytecode: {name!r}")
+
+        dist_infos = sorted({n.split("/")[0] for n in names if n.split("/")[0].endswith(".dist-info")})
+        if len(dist_infos) != 1:
+            raise Refused(f"wheel {wheel_path.name} must have exactly one .dist-info dir, got {dist_infos}")
+        dist_info = dist_infos[0]
+
+        top_levels = sorted({n.split("/")[0] for n in names if n.split("/")[0] != dist_info})
+        if top_levels != [LAUNCHER_PACKAGE]:
+            raise Refused(
+                f"wheel {wheel_path.name} must contain only top-level package {LAUNCHER_PACKAGE!r}, "
+                f"got {top_levels!r}"
+            )
+
+        allowed_dist_info = {
+            f"{dist_info}/METADATA",
+            f"{dist_info}/WHEEL",
+            f"{dist_info}/RECORD",
+            f"{dist_info}/entry_points.txt",
+            f"{dist_info}/top_level.txt",
+            f"{dist_info}/LICENSE",
+            f"{dist_info}/licenses/LICENSE",
+        }
+        allowed_data = {
+            f"{LAUNCHER_PACKAGE}/_data/payload.tar.gz",
+            f"{LAUNCHER_PACKAGE}/_data/inventory.json",
+            f"{LAUNCHER_PACKAGE}/_data/release.json",
+        }
+        for name in names:
+            if name.startswith(dist_info + "/"):
+                if name not in allowed_dist_info:
+                    raise Refused(f"unexpected .dist-info entry in wheel: {name!r}")
+            elif name.startswith(f"{LAUNCHER_PACKAGE}/_data/"):
+                if name not in allowed_data:
+                    raise Refused(f"unexpected _data entry in wheel: {name!r}")
+            elif name.startswith(f"{LAUNCHER_PACKAGE}/"):
+                rest = name[len(LAUNCHER_PACKAGE) + 1 :]
+                if "/" in rest or not rest.endswith(".py"):
+                    raise Refused(f"unexpected entry in launcher package: {name!r}")
+            else:
+                raise Refused(f"unexpected wheel entry: {name!r}")
+
+        for req_entry in (
+            f"{dist_info}/METADATA",
+            f"{dist_info}/WHEEL",
+            f"{dist_info}/RECORD",
+            f"{dist_info}/entry_points.txt",
+            f"{dist_info}/top_level.txt",
+            *sorted(allowed_data),
+        ):
+            if req_entry not in names:
+                raise Refused(f"wheel {wheel_path.name} is missing required entry {req_entry!r}")
+
+        top_txt = [ln.strip() for ln in zf.read(f"{dist_info}/top_level.txt").decode("utf-8").splitlines() if ln.strip()]
+        if top_txt != [LAUNCHER_PACKAGE]:
+            raise Refused(f"wheel top_level.txt must be [{LAUNCHER_PACKAGE!r}], got {top_txt!r}")
+
+        ep_text = zf.read(f"{dist_info}/entry_points.txt").decode("utf-8")
+        if f"striim-test = {LAUNCHER_ENTRY_POINT}" not in ep_text:
+            raise Refused(f"wheel entry_points.txt missing striim-test = {LAUNCHER_ENTRY_POINT}")
+
+        meta = email.parser.Parser().parsestr(zf.read(f"{dist_info}/METADATA").decode("utf-8"))
+        version = (meta.get("Version") or "").strip()
+        if expected_version is not None and version != expected_version:
+            raise Refused(f"wheel METADATA Version {version!r} != expected {expected_version!r}")
+        if root_project is not None:
+            if (meta.get("Name") or "").strip() != root_project["name"]:
+                raise Refused(f"wheel METADATA Name {meta.get('Name')!r} != {root_project['name']!r}")
+            if (meta.get("Requires-Python") or "").strip() != root_project["requires-python"]:
+                raise Refused(
+                    f"wheel METADATA Requires-Python {meta.get('Requires-Python')!r} != "
+                    f"{root_project['requires-python']!r}"
+                )
+            got_extras = {v.strip() for v in (meta.get_all("Provides-Extra") or [])}
+            want_extras = set((root_project.get("optional-dependencies") or {}).keys())
+            if got_extras != want_extras:
+                raise Refused(f"wheel METADATA Provides-Extra {sorted(got_extras)} != {sorted(want_extras)}")
+            got_reqs = {_norm_req(v) for v in (meta.get_all("Requires-Dist") or [])}
+            want_reqs = _expected_requires_dist(root_project)
+            if got_reqs != want_reqs:
+                raise Refused(
+                    f"wheel METADATA Requires-Dist mismatch: extra={sorted(got_reqs - want_reqs)}, "
+                    f"missing={sorted(want_reqs - got_reqs)}"
+                )
+
+        # Verify RECORD hashes for every member except RECORD itself.
+        record_rel = f"{dist_info}/RECORD"
+        recorded: dict[str, tuple[str, str]] = {}
+        for line in zf.read(record_rel).decode("utf-8").splitlines():
+            if not line.strip():
+                continue
+            parts = line.split(",")
+            if len(parts) != 3:
+                raise Refused(f"malformed RECORD line: {line!r}")
+            recorded[parts[0]] = (parts[1], parts[2])
+        if set(recorded) != set(names):
+            raise Refused("wheel RECORD entries do not match archive entries")
+        for name in names:
+            if name == record_rel:
+                continue
+            raw = zf.read(name)
+            digest_b64 = base64.urlsafe_b64encode(hashlib.sha256(raw).digest()).rstrip(b"=").decode("ascii")
+            want_hash, want_size = recorded[name]
+            if want_hash != f"sha256={digest_b64}" or want_size != str(len(raw)):
+                raise Refused(f"wheel RECORD mismatch for {name!r}")
+
+        # Validate release.json, inventory.json, and nested payload.tar.gz.
+        rel_bytes = zf.read(f"{LAUNCHER_PACKAGE}/_data/release.json")
+        inv_bytes = zf.read(f"{LAUNCHER_PACKAGE}/_data/inventory.json")
+        payload_bytes = zf.read(f"{LAUNCHER_PACKAGE}/_data/payload.tar.gz")
+
+    rel_doc = json.loads(rel_bytes.decode("utf-8"))
+    inv_doc = json.loads(inv_bytes.decode("utf-8"))
+    if rel_doc.get("schemaVersion") != 1 or rel_doc.get("builtFrom") != "release":
+        raise Refused("invalid release.json schema or builtFrom in wheel")
+    if rel_doc.get("version") != version:
+        raise Refused(f"release.json version {rel_doc.get('version')!r} != wheel version {version!r}")
+    commit = rel_doc.get("gitSha") or ""
+    if not _HEX40_RE.fullmatch(commit):
+        raise Refused(f"invalid gitSha in release.json: {commit!r}")
+    if expected_commit is not None and commit != expected_commit:
+        raise Refused(f"release.json gitSha {commit!r} != expected {expected_commit!r}")
+    payload_sha = hashlib.sha256(payload_bytes).hexdigest()
+    inv_sha = hashlib.sha256(inv_bytes).hexdigest()
+    if rel_doc.get("payloadSha256") != payload_sha or rel_doc.get("inventorySha256") != inv_sha:
+        raise Refused("release.json digests do not match payload.tar.gz / inventory.json")
+    want_rel_digest = hashlib.sha256(
+        f"{version}\n{commit}\n{payload_sha}\n{inv_sha}\n".encode("utf-8")
+    ).hexdigest()
+    if rel_doc.get("releaseDigest") != want_rel_digest:
+        raise Refused("release.json releaseDigest mismatch")
+
+    inv_entries = inv_doc.get("entries")
+    if not isinstance(inv_entries, list) or not inv_entries:
+        raise Refused("inventory.json has no entries")
+    inv_map: dict[str, dict] = {}
+    for entry in inv_entries:
+        path = _validate_rel_path(entry.get("path"))
+        if path in inv_map:
+            raise Refused(f"duplicate inventory entry: {path!r}")
+        if entry.get("type") != "file" or not isinstance(entry.get("executable"), bool):
+            raise Refused(f"invalid inventory entry: {entry!r}")
+        if not _HEX64_RE.fullmatch(entry.get("sha256") or ""):
+            raise Refused(f"invalid sha256 in inventory for {path!r}")
+        inv_map[path] = entry
+
+    seen_payload: dict[str, bytes] = {}
+    seen_lower_p: dict[str, str] = {}
+    with tarfile.open(fileobj=io.BytesIO(payload_bytes), mode="r:gz") as tf:
+        for member in tf.getmembers():
+            if member.issym() or member.islnk() or not member.isreg():
+                raise Refused(f"non-regular or link entry in nested payload: {member.name!r}")
+            rel = _validate_rel_path(member.name)
+            if rel in seen_payload:
+                raise Refused(f"duplicate nested payload entry: {rel!r}")
+            low = rel.lower()
+            if low in seen_lower_p:
+                raise Refused(f"case-colliding nested payload entries: {seen_lower_p[low]!r} vs {rel!r}")
+            seen_lower_p[low] = rel
+            if rel != _PROVENANCE_REL and not _is_payload_allowed(rel):
+                raise Refused(f"nested payload entry outside allowlist: {rel!r}")
+            src = tf.extractfile(member)
+            data = src.read() if src is not None else b""
+            _check_payload_denylist(rel, data)
+            inv = inv_map.get(rel)
+            if inv is None:
+                raise Refused(f"nested payload entry missing from inventory: {rel!r}")
+            if bool(member.mode & 0o111) != inv["executable"]:
+                raise Refused(f"nested payload executable bit mismatch for {rel!r}")
+            if hashlib.sha256(data).hexdigest() != inv["sha256"]:
+                raise Refused(f"nested payload SHA-256 mismatch for {rel!r}")
+            seen_payload[rel] = data
+
+    if set(seen_payload) != set(inv_map):
+        raise Refused("nested payload files do not match inventory.json entries")
+
+    # Verify required framework markers, provenance stamp, SERVICE_KEYS, and regression fixtures.
+    for required in (
+        "scripts/live/livetest/plugin.py",
+        "scripts/live/livetest/paths.py",
+        _PROVENANCE_REL,
+        "tools/python/striim_api.py",
+    ):
+        if required not in seen_payload:
+            raise Refused(f"nested payload missing required file: {required!r}")
+    if not any(p.startswith("scripts/live/regression/") and p.endswith("/test.yaml") for p in seen_payload):
+        raise Refused("nested payload missing live regression fixtures")
+    if not any(p.startswith("scripts/integration/regression/") and p.endswith("/test.yaml") for p in seen_payload):
+        raise Refused("nested payload missing integration regression fixtures")
+
+    _parse_service_keys_ast(
+        seen_payload["scripts/live/livetest/paths.py"].decode("utf-8"),
+        "payload:scripts/live/livetest/paths.py",
+    )
+    _validate_provenance_source(
+        seen_payload[_PROVENANCE_REL].decode("utf-8"),
+        expected_version=version,
+        expected_commit=commit,
+    )
+    return rel_doc
+
+
+def _validate_provenance_source(source: str, *, expected_version: str, expected_commit: str) -> None:
+    try:
+        tree = ast.parse(source, filename=_PROVENANCE_REL)
+    except SyntaxError as exc:
+        raise Refused(f"{_PROVENANCE_REL} syntax error: {exc}") from exc
+    values: dict[str, object] = {}
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            if isinstance(node.value, ast.Constant):
+                values[node.targets[0].id] = node.value.value
+    want = {
+        "VERSION": expected_version,
+        "GIT_SHA": expected_commit,
+        "DIRTY": False,
+        "BUILT_FROM": "release",
+    }
+    if values != want:
+        raise Refused(f"{_PROVENANCE_REL} stamp mismatch: got {values!r}, expected {want!r}")
+
+
+def build_wheel(
+    repo: Path,
+    *,
+    ref: str = "HEAD",
+    out_dir: Path | None = None,
+    python: str = sys.executable,
+) -> Path:
+    """Build and validate the launcher wheel from a clean ``git archive`` export of ``ref``.
+
+    Refuses unsupported refs before creating ``out_dir`` or writing any artifact.
+    Produces a wheel only (never an sdist).
+    """
+    repo = Path(repo).resolve()
+    target_dir = (repo / "dist") if out_dir is None else Path(out_dir).resolve()
+
+    with tempfile.TemporaryDirectory(prefix="striim-wheel-build-") as tmp:
+        tmp_path = Path(tmp)
+        export_dir = tmp_path / "export"
+        export_dir.mkdir()
+        commit = _export_git_ref(repo, ref, export_dir)
+        version, root_proj = _validate_supported_export(export_dir, ref)
+
+        staging = tmp_path / "launcher-staging"
+        shutil.copytree(export_dir / "launcher", staging)
+        shutil.copy2(export_dir / "LICENSE", staging / "LICENSE")
+        _build_payload_data(export_dir, version, commit, staging / LAUNCHER_PACKAGE / "_data")
+
+        wheel_tmp = tmp_path / "wheel-out"
+        wheel_tmp.mkdir()
+        build_script = (
+            "import sys; from setuptools import build_meta; "
+            "print(build_meta.build_wheel(sys.argv[1]))"
+        )
+        env = dict(os.environ)
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        try:
+            proc = subprocess.run(
+                [python, "-c", build_script, str(wheel_tmp)],
+                cwd=str(staging),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=WHEEL_BUILD_TIMEOUT_S,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise Refused(f"wheel build timed out after {WHEEL_BUILD_TIMEOUT_S}s") from exc
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "").strip()[-2000:]
+            raise Refused(f"wheel build failed (exit {proc.returncode}): {detail}")
+
+        built = sorted(wheel_tmp.iterdir())
+        wheels = [p for p in built if p.suffix == ".whl"]
+        non_wheels = [p for p in built if p.suffix != ".whl"]
+        if non_wheels or len(wheels) != 1:
+            raise Refused(
+                f"wheel build must produce exactly one .whl (no sdist); got {[p.name for p in built]}"
+            )
+        built_wheel = wheels[0]
+        validate_wheel(
+            built_wheel,
+            expected_version=version,
+            expected_commit=commit,
+            root_project=root_proj,
+        )
+
+        target_dir.mkdir(parents=True, exist_ok=True)
+        final_wheel = target_dir / built_wheel.name
+        tmp_dest = target_dir / f".{built_wheel.name}.tmp-{os.getpid()}"
+        shutil.copy2(built_wheel, tmp_dest)
+        os.replace(tmp_dest, final_wheel)
+        return final_wheel
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("version", nargs="?", help="the release version, X.Y.Z")
@@ -376,6 +1089,12 @@ def main(argv=None):
     p.add_argument("--push", action="store_true", help="--apply, then push main + the tag and create the GitHub release")
     p.add_argument("--bootstrap-pin", action="store_true",
                    help="before the first release: pin the consumer template to the current commit")
+    p.add_argument("--build-wheel", action="store_true",
+                   help="build and validate the launcher wheel from a clean git archive export")
+    p.add_argument("--ref", default="HEAD",
+                   help="git ref to export for --build-wheel (default: HEAD)")
+    p.add_argument("--out-dir", type=Path, default=None,
+                   help="output directory for --build-wheel (default: <repo>/dist)")
     p.add_argument("--skip-tests", action="store_true", help="do not run the hermetic suites")
     p.add_argument("--python", default=sys.executable, help="interpreter for the suites (default: this one)")
     p.add_argument("--notes-file", type=Path, help="hand-written notes (Markdown) instead of generated ones")
@@ -385,6 +1104,16 @@ def main(argv=None):
     p.add_argument("--no-fetch", action="store_true", help="compare with the last fetched origin/main")
     p.add_argument("--repo", type=Path, default=ROOT, help=argparse.SUPPRESS)
     args = p.parse_args(argv)
+    if args.build_wheel:
+        if args.version or args.bump or args.bootstrap_pin:
+            p.error("--build-wheel cannot be combined with a version, --bump, or --bootstrap-pin")
+        try:
+            wheel = build_wheel(args.repo, ref=args.ref, out_dir=args.out_dir, python=args.python)
+        except Refused as e:
+            print(f"release: refused: {e}", file=sys.stderr)
+            return 2
+        print(f"Built and validated launcher wheel: {wheel}")
+        return 0
     if args.bootstrap_pin:
         if args.version or args.bump:
             p.error("--bootstrap-pin takes no version")
@@ -425,6 +1154,12 @@ def main(argv=None):
             path = repo / rel
             setter = set_version if rel in PYPROJECTS else set_runtime_version
             path.write_text(setter(path.read_text(), version))
+    launcher_pp = repo / LAUNCHER_PYPROJECT
+    if launcher_pp.is_file():
+        old_launcher = read_version(launcher_pp.read_text())
+        step(f"{LAUNCHER_PYPROJECT}: version {old_launcher} -> {version}")
+        if not dry:
+            launcher_pp.write_text(set_version(launcher_pp.read_text(), version))
     notes = repo / NOTES
     step(f"{NOTES}: add this entry\n{entry}")
     if not dry:
@@ -437,7 +1172,10 @@ def main(argv=None):
             upgrading.write_text(promoted, encoding="utf-8")
 
     body = entry.split("\n", 2)[2]                       # the entry without its heading
-    commands = [(["git", "add", *current, *pins, NOTES, *([UPGRADING] if promoted is not None else [])], None),
+    extra_files = ([LAUNCHER_PYPROJECT] if launcher_pp.is_file() else []) + (
+        [UPGRADING] if promoted is not None else []
+    )
+    commands = [(["git", "add", *current, *pins, NOTES, *extra_files], None),
                 (["git", "commit", "-q", "-m", f"Release {tag}"], None),
                 (["git", "tag", "-a", tag, "--cleanup=verbatim", "-m", body], "<the entry above, without its heading>")]
     for cmd, shown in commands:
