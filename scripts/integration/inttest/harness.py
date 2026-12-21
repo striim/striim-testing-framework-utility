@@ -17,6 +17,7 @@ caller actually drives an operator.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -29,6 +30,47 @@ from pathlib import Path
 from . import manifest as manifest_mod
 from . import paths
 from . import waevent as waevent_mod
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _release_stamped_tree(repo_root: Path) -> bool:
+    """True when ``scripts/live/livetest/_provenance.py`` carries a release stamp."""
+    prov = repo_root / "scripts/live/livetest/_provenance.py"
+    if prov.is_symlink() or not prov.is_file():
+        return False
+    try:
+        import ast
+        tree = ast.parse(prov.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, SyntaxError):
+        return False
+    values = {}
+    for node in tree.body:
+        if (isinstance(node, ast.Assign) and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name) and isinstance(node.value, ast.Constant)):
+            values[node.targets[0].id] = node.value.value
+    return values.get("BUILT_FROM") == "release" and values.get("DIRTY") is False
+
+
+def _shipped_driver_digests(repo_root: Path) -> dict[str, str]:
+    sums = repo_root / "scripts/live/services/striim/deps.sha256"
+    if sums.is_symlink() or not sums.is_file():
+        return {}
+    digests = {}
+    for line in sums.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        if len(parts) == 2:
+            digests[parts[1]] = parts[0].lower()
+    return digests
 
 
 def _extra_jars() -> list:
@@ -48,13 +90,18 @@ def _extra_jars() -> list:
     import os as _os
     from pathlib import Path as _Path
     jars = []
-    deps = (_Path(__file__).resolve().parents[3]
-            / "scripts/live/services/striim/images/striim/deps")
+    repo_root = _Path(__file__).resolve().parents[3]
+    deps = repo_root / "scripts/live/services/striim/images/striim/deps"
     if deps.is_dir():
-        jars += [str(j) for j in sorted(deps.glob("terajdbc-*.jar"))]
-        # Vertica's, for the same reason: a Vertica writer module compiles against it as a
-        # system jar and does not shade it.
-        jars += [str(j) for j in sorted(deps.glob("vertica-jdbc-*.jar"))]
+        candidates = sorted(deps.glob("terajdbc-*.jar")) + sorted(deps.glob("vertica-jdbc-*.jar"))
+        if _release_stamped_tree(repo_root):
+            shipped = _shipped_driver_digests(repo_root)
+            for j in candidates:
+                expected = shipped.get(j.name)
+                if expected and not j.is_symlink() and j.is_file() and _sha256_file(j) == expected:
+                    jars.append(str(j))
+        else:
+            jars += [str(j) for j in candidates]
     extra = _os.environ.get("INT_EXTRA_CLASSPATH", "").strip()
     if extra:
         jars += [p for p in extra.split(_os.pathsep) if p]
@@ -112,22 +159,61 @@ def _source_names(sources: list[Path]) -> list[str]:
     return sorted(os.path.relpath(p, _JAVA_DIR) for p in sources)
 
 
+def _source_digest(sources: list[Path]) -> str:
+    """Canonical SHA-256 over every harness source file's relative path and content digest."""
+    entries = {os.path.relpath(p, _JAVA_DIR): _sha256_file(p) for p in sources}
+    payload = "".join(f"{entries[k]}  {k}\n" for k in sorted(entries)).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _expected_jar_name() -> str | None:
+    """Return ``inttest-harness.jar`` when ``pom.xml`` pins ``<finalName>${project.artifactId}</finalName>``."""
+    try:
+        text = _JAVA_POM.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    if "<artifactId>inttest-harness</artifactId>" in text and "<finalName>${project.artifactId}</finalName>" in text:
+        return "inttest-harness.jar"
+    return None
+
+
 def _is_stale(jar: Path) -> bool:
+    if jar.is_symlink() or not jar.is_file():
+        return True
+    expected_name = _expected_jar_name()
+    if expected_name is not None and jar.name != expected_name:
+        return True
     jar_mtime = jar.stat().st_mtime
     sources = _sources()
+    rec_path = _source_record(jar)
+    if rec_path.is_symlink() or not rec_path.is_file():
+        return True
     try:
-        recorded = _source_record(jar).read_text().splitlines()
+        doc = json.loads(rec_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return True
+    if not isinstance(doc, dict) or doc.get("schemaVersion") != 1:
+        return True
+    if doc.get("jarName") != jar.name:
+        return True
+    if doc.get("sources") != _source_names(sources):
+        return True
+    if any(p.stat().st_mtime > jar_mtime for p in sources):
+        return True
+    try:
+        if doc.get("sourcesSha256") != _source_digest(sources):
+            return True
+        if doc.get("jarSha256") != _sha256_file(jar):
+            return True
     except OSError:
         return True
-    if recorded != _source_names(sources):
-        return True
-    return any(p.stat().st_mtime > jar_mtime for p in sources)
+    return False
 
 
 def ensure_harness_jar() -> Path:
     """Locate the built harness jar, (re)building it with `mvn clean package` when
-    it is missing, older than the harness's own Java sources/pom, or its source record
-    differs from them (a deleted source).
+    it is missing, older than the harness's own Java sources/pom, or its source/jar record
+    differs from them (a deleted/edited source or tampered jar).
 
     Returns the absolute path to the shaded jar. Raises `HarnessError` if the
     build fails or produces no unambiguous `inttest-harness-*.jar`."""
@@ -147,7 +233,11 @@ def ensure_harness_jar() -> Path:
 
 def _build_harness_jar() -> Path:
     # `clean`: a deleted source's class stays in target/classes and would be shaded back in.
-    sources = _source_names(_sources())
+    # Capture source names and content digest BEFORE running Maven so mid-build edits cannot be
+    # vouched for by the resulting record.
+    sources = _sources()
+    src_names = _source_names(sources)
+    src_digest = _source_digest(sources)
     from livetest import dockercmd
     r = dockercmd.run(["mvn", "-q", "-f", str(_JAVA_POM), "clean", "package"],
                       timeout=dockercmd.BUILD_TIMEOUT_S, cwd=str(_JAVA_DIR))
@@ -160,7 +250,14 @@ def _build_harness_jar() -> Path:
         raise HarnessError(
             f"harness build succeeded but no unambiguous inttest-harness-*.jar found in "
             f"{_JAVA_DIR / 'target'} (found: {[p.name for p in built]})")
-    _source_record(built[0]).write_text("\n".join(sources) + "\n")
+    record = {
+        "jarName": built[0].name,
+        "jarSha256": _sha256_file(built[0]),
+        "schemaVersion": 1,
+        "sources": src_names,
+        "sourcesSha256": src_digest,
+    }
+    _source_record(built[0]).write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return built[0]
 
 

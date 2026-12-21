@@ -14,6 +14,16 @@
 # records each one's digest the first time it sees it and checks it on every later build.
 set -euo pipefail
 
+# Refuse direct runs inside a release-stamped working copy (a git clone has no _provenance.py).
+_SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+for _PROV_FILE in "${_SCRIPT_DIR}/../../livetest/_provenance.py" "${_SCRIPT_DIR}/_provenance.py"; do
+  if [ -f "$_PROV_FILE" ] && grep -Eq '^[[:space:]]*BUILT_FROM[[:space:]]*=[[:space:]]*["'\'']release["'\''][[:space:]]*$' "$_PROV_FILE"; then
+    echo "ERROR: download-dependencies.sh is disabled in a released working copy." >&2
+    echo "  Provide Striim via STRIIM_URL (native mode), or export a manifest or package URL for striim-test (Docker mode)." >&2
+    exit 2
+  fi
+done
+
 # Load defaults from the .env docker compose reads, but let an already-set environment
 # variable WIN (so `STRIIM_VERSION=5.4.0.6C ./download-dependencies.sh`, and the live
 # harness passing a release version, are honored). `set -a; . .env` would clobber the

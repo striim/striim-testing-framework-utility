@@ -464,11 +464,41 @@ def _clear_installer_identity(striim_dir: Path) -> None:
         path.unlink()
 
 
+def _has_release_stamp(module_file) -> bool:
+    """True when a release-stamped ``_provenance.py`` sits beside ``module_file``.
+
+    A git clone carries no ``_provenance.py`` (it is generated only at release build time), so this
+    returns False in every clone.
+    """
+    prov = Path(module_file).resolve().parent / "_provenance.py"
+    if prov.is_symlink() or not prov.is_file():
+        return False
+    try:
+        import ast
+        tree = ast.parse(prov.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, SyntaxError):
+        return False
+    values = {}
+    for node in tree.body:
+        if (isinstance(node, ast.Assign) and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name) and isinstance(node.value, ast.Constant)):
+            values[node.targets[0].id] = node.value.value
+    sha = values.get("GIT_SHA")
+    return (
+        values.get("BUILT_FROM") == "release"
+        and values.get("DIRTY") is False
+        and isinstance(values.get("VERSION"), str) and bool(values["VERSION"])
+        and isinstance(sha, str) and len(sha) == 40
+        and all(c in "0123456789abcdef" for c in sha)
+    )
+
+
 def _in_checkout() -> bool:
-    """True unless this module runs from a site-packages tree: a clone, an editable install or a
-    plain copy of the repo is a checkout (the one place installers may still be downloaded)."""
+    """True unless this module runs from a site-packages tree or a release-stamped working copy:
+    a clone, an editable install or a plain copy of the repo is a checkout (the one place
+    installers may still be downloaded)."""
     from livetest import layout
-    return not layout.in_install_tree(__file__)
+    return not layout.in_install_tree(__file__) and not _has_release_stamp(__file__)
 
 
 def candidate_mode() -> bool:

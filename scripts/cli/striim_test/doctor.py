@@ -511,6 +511,14 @@ def check_installers(env: dict) -> list:
     raw = (env.get(sp.DEPS_MANIFEST_ENV) or "").strip()
     if not raw:
         if not sp._in_checkout():
+            pkg_url = (env.get("_STRIIM_TEST_PACKAGES_URL") or "").strip()
+            if pkg_url:
+                return [_ok("installers", f"packages URL configured ({pkg_url}); installers will "
+                                          f"be downloaded and pinned on first run (doctor never "
+                                          f"downloads)")]
+            hint = (env.get("_STRIIM_TEST_MISSING_SOURCE_HINT") or "").strip()
+            if hint:
+                return [_fail("installers", hint)]
             return [_fail("installers", f"{sp.DEPS_MANIFEST_ENV} is unset, and an installed "
                                         f"framework builds Striim only from a manifest; see "
                                         f"docs/RUN-YOUR-FIRST-TEST.md, \"3b. Docker mode\"")]
@@ -1241,6 +1249,10 @@ def run_checks(env: dict, clone: Path, cases=(), probe=None, docker=None, tcp=No
             checks += check_installers(env)
             checks += check_docker_disk(env, dotenv, disk=disk, present=present)
             checks += check_sizing(env, dotenv, info=info, cpus=cpus)
+        elif not native:
+            from livetest import striim_provision as sp
+            if not sp._in_checkout():
+                checks += check_installers(env)
     if cases:
         checks += bad
         need, unreadable = required_services(live)
