@@ -356,7 +356,9 @@ def test_live_maintenance_uses_selected_project_case_roots(reg_cli, tmp_path):
 
     xdg = tmp_path / "xdg"
     locks = tmp_path / "locks"
-    env = _clean_sub_env({"XDG_DATA_HOME": str(xdg), "SLT_LOCK_DIR": str(locks)})
+    env = _clean_sub_env(
+        {"XDG_DATA_HOME": str(xdg), "SLT_LOCK_DIR": str(locks), "STRIIM_URL": "http://127.0.0.1:9"}
+    )
 
     for case_id in ("orders-cdc", "extra-smoke"):
         r_pre = subprocess.run(
@@ -1597,7 +1599,9 @@ def test_project_without_live_suite_does_not_select_bundled_live_cases(reg_cli, 
     )
     xdg = tmp_path / "xdg"
     locks = tmp_path / "locks"
-    env = _clean_sub_env({"XDG_DATA_HOME": str(xdg), "SLT_LOCK_DIR": str(locks)})
+    env = _clean_sub_env(
+        {"XDG_DATA_HOME": str(xdg), "SLT_LOCK_DIR": str(locks), "STRIIM_URL": "http://127.0.0.1:9"}
+    )
 
     # Bundled hello-single MUST NOT be matched by preflight.
     r_pre = subprocess.run(
@@ -2179,7 +2183,9 @@ def test_project_without_live_suite_preserves_dotenv_live_case_root(reg_cli, tmp
     (proj / ".env").write_text("SLT_LIVE_CASES=tests/live\n", encoding="utf-8")
     xdg = tmp_path / "xdg"
     locks = tmp_path / "locks"
-    env = _clean_sub_env({"XDG_DATA_HOME": str(xdg), "SLT_LOCK_DIR": str(locks)})
+    env = _clean_sub_env(
+        {"XDG_DATA_HOME": str(xdg), "SLT_LOCK_DIR": str(locks), "STRIIM_URL": "http://127.0.0.1:9"}
+    )
 
     r_svc = subprocess.run(
         [
@@ -2253,7 +2259,9 @@ def test_empty_fallback_case_dir_refuses_stale_contents_file_symlink_and_unreada
     )
     xdg = tmp_path / "xdg"
     locks = tmp_path / "locks"
-    env = _clean_sub_env({"XDG_DATA_HOME": str(xdg), "SLT_LOCK_DIR": str(locks)})
+    env = _clean_sub_env(
+        {"XDG_DATA_HOME": str(xdg), "SLT_LOCK_DIR": str(locks), "STRIIM_URL": "http://127.0.0.1:9"}
+    )
 
     # Control: clean .empty-live-cases lets service-only postgres succeed past target lookup.
     r_ok = subprocess.run(

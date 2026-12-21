@@ -476,7 +476,7 @@ def test_real_wheel_maintenance_entry_points_run_inside_working_copy(installed_c
     r_restart = subprocess.run(
         [str(installed_cli), "preflight", "--targets", "gold-targets.yaml", "--restart-app-nodes"],
         cwd=proj,
-        env=env,
+        env={**env, "STRIIM_URL": "http://127.0.0.1:9"},
         capture_output=True,
         text=True,
         timeout=30,
