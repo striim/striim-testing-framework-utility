@@ -10,6 +10,7 @@ import json
 import os
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tarfile
@@ -479,18 +480,37 @@ def test_docker_manifest_driver_digests_teradata_opt_in_and_single_read_key(tmp_
     )
     assert rc == 0 and seen_td[-1]["SLT_STRIIM_NATIVE_ONLY"] == "0"
 
-    # 4. Single-read proof: even if the manifest file mutates during key calculation,
-    #    project_binding.effective_installer_digest uses the already-read manifest_sha256
-    #    without reading the file a second time, so key and bound SHA always agree!
-    m_swap = _make_manifest(tmp_path / "swap", driver_digests=driver_digests, salt=b"A")
-    alt_bytes = _make_manifest(tmp_path / "swap-b", driver_digests=driver_digests, salt=b"B").read_bytes()
+    # 4. Single-read proof (under-lease swap): hold B for pre-lease pass 1; expose A for
+    #    under-lease read_and_validate_manifest (pass 2); swap back to B ONLY during pass 2's
+    #    effective_installer_digest call, then restore A right after. If key calculation rereads
+    #    the file from disk it sees B (matching pass 1's key -> launches home B with bound SHA A!).
+    #    With a single read, pass 2 computes key(A) != key(B), reacquires for A, and launches home A
+    #    with bound SHA A.
+    bytes_a = _make_manifest(tmp_path / "swap-a", driver_digests=driver_digests, salt=b"A").read_bytes()
+    bytes_b = _make_manifest(tmp_path / "swap-b", driver_digests=driver_digests, salt=b"B").read_bytes()
+    m_swap = _make_manifest(tmp_path / "swap", driver_digests=driver_digests, salt=b"B")
+    m_swap.write_bytes(bytes_b)
+
+    orig_read_fn = cli.read_and_validate_manifest
     orig_key_fn = cli.effective_installer_digest
+    pass_num = {"n": 0}
+
+    def staged_read_fn(path, *args, **kwargs):
+        pass_num["n"] += 1
+        if pass_num["n"] == 2:
+            m_swap.write_bytes(bytes_a)
+        return orig_read_fn(path, *args, **kwargs)
 
     def mutating_key_fn(*args, **kwargs):
-        # Mutate the file right when effective_installer_digest runs; a second read would disagree!
-        m_swap.write_bytes(alt_bytes)
-        return orig_key_fn(*args, **kwargs)
+        if pass_num["n"] == 2:
+            m_swap.write_bytes(bytes_b)
+        try:
+            return orig_key_fn(*args, **kwargs)
+        finally:
+            if pass_num["n"] == 2:
+                m_swap.write_bytes(bytes_a)
 
+    monkeypatch.setattr(cli, "read_and_validate_manifest", staged_read_fn)
     monkeypatch.setattr(cli, "effective_installer_digest", mutating_key_fn)
     captured = []
     rc2 = cli.launch(
@@ -502,8 +522,10 @@ def test_docker_manifest_driver_digests_teradata_opt_in_and_single_read_key(tmp_
     )
     assert rc2 == 0
     boot = json.loads(captured[-1]["_STRIIM_TEST_LAUNCHER_BOOTSTRAP"])
-    # Stable launch with those exact final bytes picks the SAME working copy home.
+    # Stable launch with bytes_a picks the SAME working copy home as captured.
+    monkeypatch.setattr(cli, "read_and_validate_manifest", orig_read_fn)
     monkeypatch.setattr(cli, "effective_installer_digest", orig_key_fn)
+    m_swap.write_bytes(bytes_a)
     stable = []
     rc3 = cli.launch(
         ["list", "--targets", str(proj)],
@@ -513,7 +535,7 @@ def test_docker_manifest_driver_digests_teradata_opt_in_and_single_read_key(tmp_
         exec_fn=lambda py, argv, env: stable.append(env) or 0,
     )
     assert rc3 == 0
-    assert boot["expectedManifestSha256"] == _sha256(alt_bytes)
+    assert boot["expectedManifestSha256"] == _sha256(bytes_a)
     assert captured[-1]["SLT_FRAMEWORK_HOME"] == stable[-1]["SLT_FRAMEWORK_HOME"]
 
 
@@ -567,6 +589,29 @@ def test_launcher_only_generated_output_checks_and_symlinked_work_refusal(tmp_pa
     assert mysql.is_file()
     assert not (files_dir / "slt-installer-identity.json").exists()
     assert not (files_dir / "slt-optional-jars.json").exists()
+
+    # With SLT_TERADATA_JDBC=1, a valid staged Teradata jar MUST survive a second launch.
+    td_homes = []
+    rc_td1 = cli.launch(
+        ["list", "--targets", str(proj)],
+        env={"XDG_DATA_HOME": str(xdg), "SLT_TERADATA_JDBC": "1"},
+        cwd=tmp_path,
+        data_dir=data_dir,
+        exec_fn=lambda py, argv, env: td_homes.append(Path(env["SLT_FRAMEWORK_HOME"])) or 0,
+    )
+    assert rc_td1 == 0
+    td_deps = td_homes[0] / "scripts/live/services/striim/images/striim/deps"
+    td_jar = td_deps / TERADATA_JAR
+    td_jar.write_bytes(drivers[TERADATA_JAR])
+    rc_td2 = cli.launch(
+        ["list", "--targets", str(proj)],
+        env={"XDG_DATA_HOME": str(xdg), "SLT_TERADATA_JDBC": "1"},
+        cwd=tmp_path,
+        data_dir=data_dir,
+        exec_fn=lambda *a: 0,
+    )
+    assert rc_td2 == 0
+    assert td_jar.is_file() and td_jar.read_bytes() == drivers[TERADATA_JAR]
 
     # Exact harness jar names allowed; stale-named jar refused as integrity mismatch (exit 2 naming repair).
     tdir = work_dir / "scripts/integration/java/target"
@@ -1142,4 +1187,196 @@ def test_expanded_case_root_service_start_and_docker_manifest_staging_zero_downl
             os.environ["SLT_STRIIM_DEPS_MANIFEST"] = old
     assert (ctx / "images" / "striim" / "deps" / REQUIRED_DEBS[0]).is_file()
     assert not trap_marker.exists()
+
+
+# --- 9. Non-HTTP no-source sentinel (zero transport under proxy), switch validation, sentinel mode
+
+@pytest.mark.git_checkout
+def test_no_source_sentinel_never_reaches_http_adapter_with_proxy_set(installed_cli, tmp_path):
+    """With no Striim source and HTTP_PROXY/HTTPS_PROXY set (and NO_PROXY unset):
+    - requests.adapters.HTTPAdapter.send is NEVER called for service live start striim (exit 1),
+      preflight (exit 1), live run (exit 1), doctor (exit 2), or integration run (exit 0);
+    - a positive control confirms the sitecustomize adapter hook is active in the child."""
+    proj = tmp_path / "proj-proxy"
+    shutil.copytree(REPO / "templates" / "consumer-repo", proj)
+    (proj / "tests" / "integration").mkdir(parents=True)
+    (proj / "tests" / "integration" / "test_pure_int.py").write_text(
+        "def test_pure_int():\n    assert 1 + 1 == 2\n", encoding="utf-8"
+    )
+    (proj / "gold-targets.yaml").write_text(
+        "schemaVersion: 1\n"
+        "targets: []\n"
+        "suites:\n"
+        "  live: tests/live\n"
+        "  integration: tests/integration\n"
+        "stateDir: .state\n",
+        encoding="utf-8",
+    )
+    (proj / ".env").write_text("SLT_INFRA_OWNERSHIP=shared\nSLT_KEEP_SERVICES=1\n", encoding="utf-8")
+
+    # Install a sitecustomize.py that intercepts requests.adapters.HTTPAdapter.send across
+    # launcher, dispatch, pytest, preflight, and livetest.cli without performing real I/O.
+    hook_dir = tmp_path / "hook-py"
+    hook_dir.mkdir()
+    loaded_marker = tmp_path / "adapter-hook-loaded.txt"
+    sent_marker = tmp_path / "adapter-send-called.jsonl"
+    (hook_dir / "sitecustomize.py").write_text(
+        "import json\n"
+        "from pathlib import Path\n"
+        "import requests.adapters\n"
+        f"Path({str(loaded_marker)!r}).write_text('LOADED\\n', encoding='utf-8')\n"
+        "_orig_send = requests.adapters.HTTPAdapter.send\n"
+        "def _blocked_send(self, request, *args, **kwargs):\n"
+        f"    with Path({str(sent_marker)!r}).open('a', encoding='utf-8') as fh:\n"
+        "        fh.write(json.dumps({'url': request.url, 'proxies': kwargs.get('proxies')}) + '\\n')\n"
+        "    raise requests.exceptions.ConnectionError('blocked by test adapter hook')\n"
+        "requests.adapters.HTTPAdapter.send = _blocked_send\n",
+        encoding="utf-8",
+    )
+
+    xdg = tmp_path / "xdg"
+    locks = tmp_path / "locks"
+    proxy_env = _clean_sub_env(
+        {
+            "XDG_DATA_HOME": str(xdg),
+            "SLT_LOCK_DIR": str(locks),
+            "SLT_INFRA_OWNERSHIP": "shared",
+            "SLT_KEEP_SERVICES": "1",
+            "HTTP_PROXY": "http://127.0.0.1:9999",
+            "HTTPS_PROXY": "http://127.0.0.1:9999",
+            "PYTHONPATH": str(hook_dir),
+        }
+    )
+
+    # Positive control: an ordinary HTTP request in the venv Python DOES trip the adapter hook.
+    venv_py = installed_cli.parent / "python"
+    ctrl = subprocess.run(
+        [str(venv_py), "-c", "import requests\ntry:\n    requests.post('http://127.0.0.1:1/probe')\nexcept Exception:\n    pass\n"],
+        env=proxy_env, capture_output=True, text=True, timeout=30,
+    )
+    assert ctrl.returncode == 0
+    assert loaded_marker.is_file()
+    assert sent_marker.is_file() and "127.0.0.1:9999" in sent_marker.read_text(encoding="utf-8")
+    sent_marker.unlink()
+    loaded_marker.unlink()
+
+    # Now drive every no-source command through the real installed CLI under HTTP_PROXY/HTTPS_PROXY.
+    cases = (
+        (["service", "live", "start", "striim", "--targets", "gold-targets.yaml"], 1),
+        (["preflight", "--targets", "gold-targets.yaml", "--tests", "orders-cdc"], 1),
+        (["run", "--tier", "live", "--targets", "gold-targets.yaml"], 1),
+        (["doctor", "--targets", "gold-targets.yaml"], 2),
+        (["run", "--tier", "integration", "--targets", "gold-targets.yaml"], 0),
+    )
+    for argv, want_rc in cases:
+        r = subprocess.run(
+            [str(installed_cli), *argv],
+            cwd=proj, env=proxy_env, capture_output=True, text=True, timeout=60,
+        )
+        assert r.returncode == want_rc, f"argv={argv} rc={r.returncode}\nstdout:\n{r.stdout}\nstderr:\n{r.stderr}"
+        assert loaded_marker.is_file(), f"adapter hook did not load for {argv}"
+        assert not sent_marker.exists(), (
+            f"argv={argv} reached HTTPAdapter.send under proxy: "
+            f"{sent_marker.read_text(encoding='utf-8') if sent_marker.exists() else ''}"
+        )
+
+
+@pytest.mark.git_checkout
+def test_invalid_native_only_switch_rejected_with_exit_2_before_replacing(installed_cli, tmp_path):
+    """SLT_STRIIM_NATIVE_ONLY must be validated with paths.parse_flag's exact rule (only '0',
+    '1', or unset/blank) BEFORE the launcher replaces it; 'true' and ' 1' exit 2 naming the
+    switch, while '1' with a manifest keeps the contradiction refusal."""
+    files, drivers = _source_bundle_files()
+    data_dir = _make_bundle(tmp_path / "data", files)
+    proj_u = _make_project(tmp_path / "proj-unit")
+    xdg = tmp_path / "xdg-unit"
+    driver_digests = {k: _sha256(v) for k, v in drivers.items()}
+    m_unit = _make_manifest(tmp_path / "m-unit", driver_digests=driver_digests)
+
+    for bad_val in ("true", "yes", " 1", "2"):
+        for extra in (
+            {"SLT_STRIIM_DEPS_MANIFEST": str(m_unit)},
+            {"STRIIM_URL": "http://127.0.0.1:9080"},
+            {},
+        ):
+            with pytest.raises(errors.LauncherError, match="SLT_STRIIM_NATIVE_ONLY") as exc:
+                cli.launch(
+                    ["run", "--targets", str(proj_u)],
+                    env={"XDG_DATA_HOME": str(xdg), "SLT_STRIIM_NATIVE_ONLY": bad_val, **extra},
+                    cwd=tmp_path,
+                    data_dir=data_dir,
+                    exec_fn=lambda *a: pytest.fail("must not launch with invalid switch"),
+                )
+            assert exc.value.code == 2
+
+    # Existing contradiction: SLT_STRIIM_NATIVE_ONLY=1 with a manifest -> exit 2.
+    with pytest.raises(errors.LauncherError, match="SLT_STRIIM_NATIVE_ONLY") as exc:
+        cli.launch(
+            ["run", "--targets", str(proj_u)],
+            env={
+                "XDG_DATA_HOME": str(xdg),
+                "SLT_STRIIM_DEPS_MANIFEST": str(m_unit),
+                "SLT_STRIIM_NATIVE_ONLY": "1",
+            },
+            cwd=tmp_path,
+            data_dir=data_dir,
+            exec_fn=lambda *a: pytest.fail("must not launch"),
+        )
+    assert exc.value.code == 2
+
+    # End-to-end installed CLI: preflight and doctor with SLT_STRIIM_NATIVE_ONLY=true + shell manifest -> exit 2.
+    proj = tmp_path / "proj-cli"
+    shutil.copytree(REPO / "templates" / "consumer-repo", proj)
+    real_m = _make_manifest(tmp_path / "real-m")
+    env = _clean_sub_env(
+        {
+            "XDG_DATA_HOME": str(tmp_path / "xdg-cli"),
+            "SLT_LOCK_DIR": str(tmp_path / "locks"),
+            "SLT_INFRA_OWNERSHIP": "shared",
+            "SLT_KEEP_SERVICES": "1",
+            "SLT_STRIIM_DEPS_MANIFEST": str(real_m),
+            "SLT_STRIIM_NATIVE_ONLY": "true",
+        }
+    )
+    for argv in (
+        ["preflight", "--targets", "gold-targets.yaml", "--tests", "orders-cdc"],
+        ["doctor", "--targets", "gold-targets.yaml"],
+    ):
+        r = subprocess.run(
+            [str(installed_cli), *argv],
+            cwd=proj, env=env, capture_output=True, text=True, timeout=60,
+        )
+        assert r.returncode == 2, f"argv={argv} rc={r.returncode}\nstdout:\n{r.stdout}\nstderr:\n{r.stderr}"
+        assert "SLT_STRIIM_NATIVE_ONLY" in r.stderr
+
+
+def test_writable_or_shared_inode_sentinel_replaced_atomically_with_0444(tmp_path):
+    """ensure_no_source_manifest checks file mode (0o444) and link count (nlink == 1) on reuse,
+    and atomically replaces a writable or hard-linked copy with a fresh 0o444 inode without
+    chmodding any shared inode."""
+    app_dir = tmp_path / "striim-test"
+    first = striim_source.ensure_no_source_manifest(app_dir)
+    assert stat.S_IMODE(first.lstat().st_mode) == 0o444
+    content = first.read_bytes()
+
+    # Replace sentinel with identical bytes at writable mode 0o644 AND hard-link to a sibling file.
+    sibling = tmp_path / "shared-sibling.json"
+    sibling.write_bytes(content)
+    os.chmod(sibling, 0o644)
+    os.chmod(first, 0o644)
+    first.unlink()
+    os.link(sibling, first)
+    shared_ino = first.lstat().st_ino
+    assert stat.S_IMODE(first.lstat().st_mode) == 0o644
+    assert first.lstat().st_nlink == 2
+
+    # Re-calling ensure_no_source_manifest must atomically replace with a NEW 0o444 inode
+    # and leave the hard-linked sibling's mode untouched at 0o644!
+    second = striim_source.ensure_no_source_manifest(app_dir)
+    st2 = second.lstat()
+    assert stat.S_IMODE(st2.st_mode) == 0o444
+    assert st2.st_ino != shared_ino, "writable/shared sentinel must be replaced atomically, not chmodded in place"
+    assert st2.st_nlink == 1
+    assert stat.S_IMODE(sibling.lstat().st_mode) == 0o644
+
 

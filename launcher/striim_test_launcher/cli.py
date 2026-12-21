@@ -47,6 +47,7 @@ from striim_test_launcher.striim_source import (
     effective_native_only,
     effective_striim_url,
     ensure_no_source_manifest,
+    parse_native_only_flag,
     read_and_validate_manifest,
     resolve_striim_home,
 )
@@ -286,8 +287,10 @@ def _resolve_plan(
         striim_url, striim_url_origin = effective_striim_url(
             base_env, bound.root if bound is not None else None, caller_cwd
         )
-        native_only_eff = effective_native_only(
-            base_env, bound.root if bound is not None else None, caller_cwd
+        native_only_on = parse_native_only_flag(
+            effective_native_only(
+                base_env, bound.root if bound is not None else None, caller_cwd
+            )
         )
         manifest_raw = (base_env.get(DEPS_MANIFEST_ENV) or "").strip()
 
@@ -296,7 +299,7 @@ def _resolve_plan(
                 f"contradictory Striim settings: set either STRIIM_URL (native mode) or "
                 f"{DEPS_MANIFEST_ENV} (Docker mode), not both"
             )
-        if manifest_raw and native_only_eff == "1":
+        if manifest_raw and native_only_on:
             raise LauncherError(
                 f"contradictory Striim settings: {NATIVE_ONLY_ENV}=1 requires STRIIM_URL, "
                 f"but Docker mode was selected via {DEPS_MANIFEST_ENV}; unset {NATIVE_ONLY_ENV} "

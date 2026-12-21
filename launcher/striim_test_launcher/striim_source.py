@@ -25,6 +25,7 @@ import json
 import os
 import re
 import secrets
+import stat
 import tarfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -44,14 +45,15 @@ _DEPS_MANIFEST_KEYS = frozenset({"schemaVersion", "directory", "sha256"})
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 # Plain 5737620 settings used when no Striim source is configured:
-# - URL has a path component so doctor.url_problem() rejects it immediately with exit 2 (CONFIG)
-#   and zero network calls;
-# - host/port 127.0.0.1:1 gives instant ECONNREFUSED (never probes :9080) so plugin._resolve_striim
-#   hits `if native_only: raise RuntimeError(...)` without provisioning or adopting :9080;
-# - an existing unsatisfiable sentinel manifest passes doctor.check_env (so integration-only
-#   `doctor --case` exits 0) while causing any direct ensure_deps/load_striim_deps_manifest call
-#   to fail with StriimDepsError and zero downloads.
-NO_SOURCE_SENTINEL_URL = "http://127.0.0.1:1/no-striim-source-configured"
+# - unsupported non-HTTP scheme ("disabled://") prevents requests from selecting any HTTP/HTTPS
+#   adapter or routing credentials through HTTP_PROXY/HTTPS_PROXY, and doctor.url_problem()
+#   rejects it immediately with exit 2 (CONFIG);
+# - host/port 127.0.0.1:1 with path never probes :9080 so plugin._resolve_striim hits
+#   `if native_only: raise RuntimeError(...)` without provisioning or adopting :9080;
+# - an existing read-only (0o444) unsatisfiable sentinel manifest passes doctor.check_env (so
+#   integration-only `doctor --case` exits 0) while causing any direct ensure_deps /
+#   load_striim_deps_manifest call to fail with StriimDepsError and zero downloads.
+NO_SOURCE_SENTINEL_URL = "disabled://127.0.0.1:1/no-striim-source-configured"
 NO_SOURCE_MANIFEST_NAME = "no-striim-source-configured.json"
 _NO_SOURCE_MANIFEST_BYTES = (
     json.dumps(
@@ -154,21 +156,37 @@ def effective_native_only(
     project_root: Path | None,
     cwd: Path | None = None,
 ) -> str:
-    """Resolve effective ``SLT_STRIIM_NATIVE_ONLY`` across shell > project ``.env`` >
-    ``SLT_FRAMEWORK_DOTENV``."""
-    shell_val = (env.get(NATIVE_ONLY_ENV) or "").strip()
-    if shell_val:
-        return shell_val
+    """Resolve raw ``SLT_STRIIM_NATIVE_ONLY`` across shell > project ``.env`` >
+    ``SLT_FRAMEWORK_DOTENV``, preserving whitespace so ``parse_native_only_flag`` matches
+    ``livetest.paths.parse_flag`` (where ``' 1'`` is invalid)."""
+    shell_raw = env.get(NATIVE_ONLY_ENV)
+    if shell_raw is not None and shell_raw.strip():
+        return shell_raw
     if project_root is not None:
-        proj_val = (read_dotenv(project_root / ".env").get(NATIVE_ONLY_ENV) or "").strip()
-        if proj_val:
+        proj_val = read_dotenv(project_root / ".env").get(NATIVE_ONLY_ENV)
+        if proj_val is not None and proj_val.strip():
             return proj_val
     fw_dotenv = resolve_framework_dotenv(env, cwd)
     if fw_dotenv is not None:
-        fw_val = (read_dotenv(fw_dotenv).get(NATIVE_ONLY_ENV) or "").strip()
-        if fw_val:
+        fw_val = read_dotenv(fw_dotenv).get(NATIVE_ONLY_ENV)
+        if fw_val is not None and fw_val.strip():
             return fw_val
     return ""
+
+
+def parse_native_only_flag(raw: str | None) -> bool:
+    """Validate ``SLT_STRIIM_NATIVE_ONLY`` with ``livetest.paths.parse_flag``'s exact rule:
+    ``'1'`` -> True, ``'0'`` or unset/blank -> False, anything else (including ``'true'`` and
+    ``' 1'``) raises ``LauncherError`` (exit 2) naming the switch."""
+    value = raw or ""
+    if value in ("0", "1"):
+        return value == "1"
+    if not value.strip():
+        return False
+    raise LauncherError(
+        f"{NATIVE_ONLY_ENV}={raw!r}: a switch is 1 (on) or 0 (off), and unset is off. "
+        f"Set it to 1 or 0, or unset it."
+    )
 
 
 def load_shipped_driver_digests(bundle: ReleaseBundle) -> dict[str, str]:
@@ -309,8 +327,14 @@ def ensure_no_source_manifest(app_data_dir: Path) -> Path:
     dest = app_data_dir / NO_SOURCE_MANIFEST_NAME
     if dest.is_symlink():
         raise LauncherError(f"refusing symlink at sentinel manifest path: {dest}")
-    if dest.is_file() and dest.read_bytes() == _NO_SOURCE_MANIFEST_BYTES:
-        return dest.resolve()
+    if dest.is_file():
+        st = dest.lstat()
+        if (
+            stat.S_IMODE(st.st_mode) == 0o444
+            and st.st_nlink == 1
+            and dest.read_bytes() == _NO_SOURCE_MANIFEST_BYTES
+        ):
+            return dest.resolve()
     tmp = app_data_dir / f".{NO_SOURCE_MANIFEST_NAME}.tmp-{os.getpid()}-{secrets.token_hex(4)}"
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, 0o444)
