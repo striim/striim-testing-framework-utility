@@ -242,6 +242,43 @@ def _parse_cleanup_report(stdout: str) -> dict[str, str]:
     return entries
 
 
+def _parse_cleanup_sections(stdout: str) -> tuple[dict[str, str], dict[str, str]]:
+    """Return ``(retired_by_path, preserve_by_path)`` parsed from the two report sections."""
+    retired: dict[str, str] = {}
+    preserve: dict[str, str] = {}
+    section: str | None = None
+    for line in stdout.splitlines():
+        low = line.lower()
+        if low.startswith("proven retired generations"):
+            section = "retired"
+            continue
+        if low.startswith("preserve / verify"):
+            section = "preserve"
+            continue
+        if not line.startswith("  "):
+            if line.strip():
+                section = None
+            continue
+        if " | " in line and section is not None:
+            path_part = line.strip().split(" | ", 1)[0].strip()
+            if section == "retired":
+                retired[path_part] = line
+            else:
+                preserve[path_part] = line
+    return retired, preserve
+
+
+def _regular_bytes_snapshot(paths: list[Path]) -> dict[str, bytes]:
+    """Read exact bytes of known regular fixture files (never special files) to catch
+    same-length in-place overwrites."""
+    out: dict[str, bytes] = {}
+    for p in paths:
+        st = os.lstat(p)
+        assert stat.S_ISREG(st.st_mode), f"expected regular file: {p}"
+        out[str(p)] = p.read_bytes()
+    return out
+
+
 def _clean_sub_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     env = {
         k: v
@@ -1044,6 +1081,13 @@ def test_cleanup_report_only_lists_all_states_and_makes_zero_fs_changes(tmp_path
     proc, release_flag = _hold_lease_in_child(lock_d, curr_d_gen0, tmp_path)
     try:
         snap_before = _lstat_snapshot(xdg)
+        known_regulars = [
+            curr_a_gen0.parent.parent / "leases" / f"{curr_a_gen0.name}.lock",
+            curr_b_gen0.parent.parent / "leases" / f"{curr_b_gen0.name}.lock",
+            curr_a_gen0.parent.parent / "generations" / f"{curr_a_gen0.name}.json",
+            curr_b_gen0.parent.parent / "generations" / f"{curr_b_gen0.name}.json",
+        ]
+        bytes_before = _regular_bytes_snapshot(known_regulars)
         outside_before = os.lstat(outside_scratch)
 
         for argv in (["cleanup"], ["cleanup", "--dry-run"]):
@@ -1051,28 +1095,35 @@ def test_cleanup_report_only_lists_all_states_and_makes_zero_fs_changes(tmp_path
             assert rc == 0
             out = capsys.readouterr().out
             by_path = _parse_cleanup_report(out)
+            retired_by_path, preserve_by_path = _parse_cleanup_sections(out)
 
             # Active generations in current release must NOT be listed.
             for active in (curr_a_gen2, curr_b_gen1, curr_c_gen1, curr_d_gen1):
                 assert str(active) not in by_path, f"active gen {active} must not be listed"
 
-            # Per-path classification checks (each entry's own line).
-            assert "lease: free" in by_path[str(curr_a_gen0)] and "docker: referenced (aaa111111111, running)" in by_path[str(curr_a_gen0)]
-            assert "lease: free" in by_path[str(curr_a_gen1)] and "docker: referenced (bbb222222222, stopped)" in by_path[str(curr_a_gen1)]
-            assert "lease: free" in by_path[str(curr_c_gen0)] and "docker: referenced (eee555555555, stopped)" in by_path[str(curr_c_gen0)]
-            assert "lease: free" in by_path[str(curr_b_gen0)] and "docker: none" in by_path[str(curr_b_gen0)]
-            assert f"lease: held (pid {proc.pid}" in by_path[str(curr_d_gen0)] and "docker: none" in by_path[str(curr_d_gen0)]
-            assert "staging dir" in by_path[str(staging_curr)] and "docker: none" in by_path[str(staging_curr)]
-            assert "docker: referenced (ccc333333333, stopped)" in by_path[str(old_a)]
-            assert "docker: referenced (ddd444444444, running)" in by_path[str(old_compose)]
-            assert "lease: free" in by_path[str(old_b)] and "docker: none" in by_path[str(old_b)]
+            # Only proven-retired, free, unreferenced generations of the invoking release appear
+            # in the retired section.
+            assert set(retired_by_path) == {str(curr_b_gen0)}, retired_by_path
+            assert "lease: free" in retired_by_path[str(curr_b_gen0)] and "docker: none" in retired_by_path[str(curr_b_gen0)]
+
+            # Everything else (container-referenced, leased, staging, other release) goes under preserve/verify.
+            assert "lease: free" in preserve_by_path[str(curr_a_gen0)] and "docker: referenced (aaa111111111, running)" in preserve_by_path[str(curr_a_gen0)]
+            assert "lease: free" in preserve_by_path[str(curr_a_gen1)] and "docker: referenced (bbb222222222, stopped)" in preserve_by_path[str(curr_a_gen1)]
+            assert "lease: free" in preserve_by_path[str(curr_c_gen0)] and "docker: referenced (eee555555555, stopped)" in preserve_by_path[str(curr_c_gen0)]
+            assert f"lease: held (pid {proc.pid}" in preserve_by_path[str(curr_d_gen0)] and "docker: none" in preserve_by_path[str(curr_d_gen0)]
+            assert "staging dir" in preserve_by_path[str(staging_curr)] and "docker: none" in preserve_by_path[str(staging_curr)]
+            assert "docker: referenced (ccc333333333, stopped)" in preserve_by_path[str(old_a)]
+            assert "docker: referenced (ddd444444444, running)" in preserve_by_path[str(old_compose)]
+            assert "lease: free" in preserve_by_path[str(old_b)] and "docker: none" in preserve_by_path[str(old_b)]
             assert "size:" in by_path[str(curr_b_gen0)] and "size:" in by_path[str(staging_curr)]
 
+            assert "inventory" in out.lower()
             assert "report-only" in out.lower()
             assert "rm -rf" in out
 
-        # ZERO filesystem changes: exact lstat tree match (modes, inodes, nlinks, sizes).
+        # ZERO filesystem changes: exact lstat tree match + byte-level equality on known locks/pointers.
         assert _lstat_snapshot(xdg) == snap_before
+        assert _regular_bytes_snapshot(known_regulars) == bytes_before
         outside_after = os.lstat(outside_scratch)
         assert (outside_after.st_mode, outside_after.st_ino, outside_after.st_nlink) == (
             outside_before.st_mode,
@@ -1082,6 +1133,229 @@ def test_cleanup_report_only_lists_all_states_and_makes_zero_fs_changes(tmp_path
     finally:
         unreadable_dir.chmod(0o755)
         _stop_lease_child(proc, release_flag)
+
+
+def test_cleanup_classification_separates_other_release_active_records_nested_project_and_keep_file(
+    tmp_path, capsys
+):
+    """Regression for finding 9018: neutral inventory heading; removal advice names ONLY proven
+    retired generations of the invoking release. Another release's active .g1, work/saved-runs
+    with outcome.json, a release holding only a keep file (no work/), and a nested consumer
+    project all appear under preserve / verify before removing."""
+    b_old = _make_bundle(tmp_path / "b-032", version="0.3.2", git_sha="2" * 40)
+    b_new = _make_bundle(tmp_path / "b-033", version="0.3.3", git_sha="3" * 40)
+    proj = tmp_path / "proj"
+    manifest = _make_project(proj)
+    xdg = tmp_path / "xdg"
+    bin_dir = tmp_path / "fake-bin"
+    _make_docker_stub(bin_dir, containers=[])
+    env = {
+        "XDG_DATA_HOME": str(xdg),
+        "HOME": str(tmp_path),
+        "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+    }
+
+    # Launch and repair both 0.3.2 and 0.3.3 -> each has retired gen0 and active .g1.
+    homes_032: list[Path] = []
+    homes_033: list[Path] = []
+    assert cli.launch(
+        ["list", "--targets", str(manifest)],
+        env=env,
+        cwd=proj,
+        data_dir=b_old,
+        exec_fn=lambda exe, argv, cenv: (homes_032.append(Path(cenv["SLT_FRAMEWORK_HOME"])), 0)[1],
+        platform="linux",
+    ) == 0
+    assert cli.launch(["repair", "--targets", str(manifest)], env=env, cwd=proj, data_dir=b_old, platform="linux") == 0
+    assert cli.launch(
+        ["list", "--targets", str(manifest)],
+        env=env,
+        cwd=proj,
+        data_dir=b_new,
+        exec_fn=lambda exe, argv, cenv: (homes_033.append(Path(cenv["SLT_FRAMEWORK_HOME"])), 0)[1],
+        platform="linux",
+    ) == 0
+    assert cli.launch(["repair", "--targets", str(manifest)], env=env, cwd=proj, data_dir=b_new, platform="linux") == 0
+    capsys.readouterr()
+
+    gen0_032 = homes_032[0]
+    rel_032 = gen0_032.parent.parent
+    gen0_033 = homes_033[0]
+    gen1_033 = gen0_033.parent / f"{gen0_033.name}.g1"
+
+    # Unrecognized entries in invoking release's work/ and other release's work/:
+    saved_runs = rel_032 / "work" / "saved-runs"
+    saved_runs.mkdir(parents=True)
+    (saved_runs / "outcome.json").write_text('{"ok": true}\n', encoding="utf-8")
+
+    nested_proj = gen0_033.parent / "my-project"
+    shutil.copytree(REPO / "templates" / "consumer-repo", nested_proj)
+
+    # A release directory with NO work/ dir containing a 14-byte `keep` file.
+    rel_keep = xdg / "striim-test" / "0.3.1+012345abcdef"
+    rel_keep.mkdir(parents=True)
+    (rel_keep / "keep").write_bytes(b"keep this file")
+
+    # Run cleanup from the OLDER 0.3.2 bundle.
+    rc = cli.launch(["cleanup"], env=env, cwd=proj, data_dir=b_old, platform="linux")
+    assert rc == 0
+    out = capsys.readouterr().out
+    retired, preserve = _parse_cleanup_sections(out)
+
+    # Neutral heading, NOT "old or staging entries".
+    assert "old or staging entr" not in out.lower()
+    assert "inventory" in out.lower()
+
+    # ONLY 0.3.2's proven-retired gen0 is in retired.
+    assert set(retired) == {str(gen0_032)}, retired
+
+    # Reviewer's 4 rows MUST be in preserve/verify, NEVER in retired:
+    assert str(gen1_033) in preserve and "active" in preserve[str(gen1_033)].lower()
+    assert str(gen0_033) in preserve
+    assert str(saved_runs) in preserve and "unrecognized" in preserve[str(saved_runs)].lower()
+    assert str(nested_proj) in preserve and "unrecognized" in preserve[str(nested_proj)].lower()
+    assert str(rel_keep) in preserve
+    assert "empty" not in preserve[str(rel_keep)].lower(), preserve[str(rel_keep)]
+    assert "no work/" in preserve[str(rel_keep)].lower() or "missing work/" in preserve[str(rel_keep)].lower()
+
+    # Guidance warns about ownership, retiring across all venvs, and rechecking live use.
+    low = out.lower()
+    assert "ownership" in low
+    assert "virtual environment" in low or "venv" in low
+    assert "recheck" in low
+
+
+def test_cleanup_bounds_staging_lease_probes_and_size_walk_on_large_fixture(
+    tmp_path, capsys, monkeypatch
+):
+    """Regression for finding 9020: unparsed staging dirs probe each release's leases at most
+    once per release, and the size walk respects a visit budget and reports partial size."""
+    from striim_test_launcher import maintenance
+
+    b_curr = _make_bundle(tmp_path / "b-curr", version="0.3.3", git_sha="3" * 40)
+    xdg = tmp_path / "xdg"
+    bin_dir = tmp_path / "fake-bin"
+    _make_docker_stub(bin_dir, containers=[])
+    env = {
+        "XDG_DATA_HOME": str(xdg),
+        "HOME": str(tmp_path),
+        "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+    }
+
+    rel_dir = xdg / "striim-test" / "0.3.1+111111111111"
+    work_dir = rel_dir / "work"
+    leases_dir = rel_dir / "leases"
+    work_dir.mkdir(parents=True)
+    leases_dir.mkdir(parents=True)
+
+    # 40 unparsed staging dirs + 40 free lock files -> must do 40 probes (cached), NOT 1,600.
+    for i in range(40):
+        (work_dir / f".staging-aborted-{i:03d}").mkdir()
+        (leases_dir / f"proj-{i:03d}-{i:016x}.lock").write_text("", encoding="utf-8")
+
+    # One large directory with 80 files tested under a 25-entry visit budget -> partial size `>=`.
+    big = work_dir / f"big-{'a' * 16}"
+    big.mkdir()
+    for i in range(80):
+        (big / f"f{i:03d}.txt").write_bytes(b"x" * 100)
+
+    probe_calls = 0
+    orig_probe = maintenance._probe_lease
+
+    def counting_probe(lock_path: Path):
+        nonlocal probe_calls
+        probe_calls += 1
+        return orig_probe(lock_path)
+
+    monkeypatch.setattr(maintenance, "_probe_lease", counting_probe)
+    monkeypatch.setattr(maintenance, "MAX_SIZE_WALK_ENTRIES", 25)
+
+    rc = cli.launch(["cleanup"], env=env, cwd=tmp_path, data_dir=b_curr, platform="linux")
+    assert rc == 0
+    out = capsys.readouterr().out
+    # 40 cached probes for the release's leases + 1 probe for `big`'s own lock = 41 (never 40*40=1600).
+    assert probe_calls <= 45, f"expected cached per-release lease probing, got {probe_calls} probes"
+    by_path = _parse_cleanup_report(out)
+    assert "size: >=" in by_path[str(big)], by_path[str(big)]
+
+
+def test_cleanup_handles_oversized_and_deeply_nested_pointers_beside_healthy_entry(
+    tmp_path, capsys
+):
+    """Regression for finding 9021: an oversized sparse pointer or deeply nested JSON pointer
+    is treated as uncertain metadata under preserve/verify without aborting healthy entries."""
+    b_curr = _make_bundle(tmp_path / "b-curr", version="0.3.3", git_sha="3" * 40)
+    proj_a = tmp_path / "proj-a"
+    man_a = _make_project(proj_a)
+    proj_b = tmp_path / "proj-b"
+    man_b = _make_project(proj_b)
+    proj_c = tmp_path / "proj-c"
+    man_c = _make_project(proj_c)
+    xdg = tmp_path / "xdg"
+    bin_dir = tmp_path / "fake-bin"
+    _make_docker_stub(bin_dir, containers=[])
+    env = {
+        "XDG_DATA_HOME": str(xdg),
+        "HOME": str(tmp_path),
+        "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+    }
+
+    homes: list[Path] = []
+    for m, p in ((man_a, proj_a), (man_b, proj_b), (man_c, proj_c)):
+        assert cli.launch(
+            ["list", "--targets", str(m)],
+            env=env,
+            cwd=p,
+            data_dir=b_curr,
+            exec_fn=lambda exe, argv, cenv: (homes.append(Path(cenv["SLT_FRAMEWORK_HOME"])), 0)[1],
+            platform="linux",
+        ) == 0
+        assert cli.launch(["repair", "--targets", str(m)], env=env, cwd=p, data_dir=b_curr, platform="linux") == 0
+    capsys.readouterr()
+    gen0_a, gen0_b, gen0_c = homes
+    rel_dir = gen0_a.parent.parent
+
+    # Replace proj_a pointer with a 64 MiB sparse regular file.
+    ptr_a = rel_dir / "generations" / f"{gen0_a.name}.json"
+    with ptr_a.open("wb") as fh:
+        fh.truncate(64 * 1024 * 1024)
+
+    # Confirm read_active_generation fails immediately on size limit (never allocating 64 MiB).
+    from striim_test_launcher import maintenance
+
+    with pytest.raises(errors.LauncherError, match="exceeds maximum size"):
+        maintenance.read_active_generation(rel_dir, gen0_a.name)
+
+    # Replace proj_c pointer with valid JSON padded past MAX_POINTER_BYTES (proves size cap
+    # rejects oversized valid JSON, not only invalid null bytes).
+    ptr_c = rel_dir / "generations" / f"{gen0_c.name}.json"
+    orig_c_text = ptr_c.read_text(encoding="utf-8")
+    ptr_c.write_text((" " * (maintenance.MAX_POINTER_BYTES + 256)) + orig_c_text, encoding="utf-8")
+
+    # Also confirm deeply nested JSON (within MAX_POINTER_BYTES) is caught cleanly as LauncherError.
+    nested_ptr = rel_dir / "generations" / f"nested-{'f' * 16}.json"
+    nested_ptr.write_text("[" * 1500 + "]" * 1500, encoding="utf-8")
+    with pytest.raises(
+        errors.LauncherError,
+        match=r"(corrupt generation pointer|unsupported generation pointer schema)",
+    ):
+        maintenance.read_active_generation(rel_dir, f"nested-{'f' * 16}")
+
+    # Healthy proj_b pointer stays intact.
+    ptr_b = rel_dir / "generations" / f"{gen0_b.name}.json"
+    ptr_b_bytes = ptr_b.read_bytes()
+
+    rc = cli.launch(["cleanup"], env=env, cwd=proj_b, data_dir=b_curr, platform="linux")
+    assert rc == 0
+    out = capsys.readouterr().out
+    retired, preserve = _parse_cleanup_sections(out)
+
+    # Healthy proj_b retired gen0 is cleanly reported in retired section.
+    assert set(retired) == {str(gen0_b)}, retired
+    # Both oversized pointers (64 MiB sparse and 4 KiB+ padded valid JSON) stay in preserve/verify.
+    assert str(gen0_a) in preserve and "uncertain" in preserve[str(gen0_a)].lower()
+    assert str(gen0_c) in preserve and "uncertain" in preserve[str(gen0_c)].lower()
+    assert ptr_b.read_bytes() == ptr_b_bytes
 
 
 @pytest.mark.parametrize(
@@ -1095,6 +1369,7 @@ def test_cleanup_report_only_lists_all_states_and_makes_zero_fs_changes(tmp_path
         "inspect_truncated",
         "inspect_wrong_id",
         "inspect_empty_obj",
+        "inspect_id_only",
         "inspect_bind_missing_source",
         "ps_timeout",
         "inspect_timeout",
@@ -1155,6 +1430,13 @@ def test_cleanup_report_only_reports_unknown_docker_and_stays_bounded_with_zero_
             containers=[{"Id": "abc1234567890000"}],
             inspect_raw_stdout=json.dumps([{}]),
         )
+    elif mode == "inspect_id_only":
+        full_id = "a" * 64
+        _make_docker_stub(
+            bin_dir,
+            containers=[{"Id": full_id}],
+            inspect_raw_stdout=json.dumps([{"Id": full_id}]),
+        )
     elif mode == "inspect_bind_missing_source":
         _make_docker_stub(
             bin_dir,
@@ -1182,21 +1464,33 @@ def test_cleanup_report_only_reports_unknown_docker_and_stays_bounded_with_zero_
     assert rc == 0
     assert elapsed < 3.0, f"cleanup took too long ({elapsed:.2f}s) in mode={mode}"
     out = capsys.readouterr().out
-    by_path = _parse_cleanup_report(out)
-    assert str(gen0) in by_path
-    assert "docker: unknown" in by_path[str(gen0)], by_path[str(gen0)]
+    retired, preserve = _parse_cleanup_sections(out)
+    assert str(gen0) not in retired, "unknown Docker state must not appear in removal section"
+    assert str(gen0) in preserve
+    assert "docker: unknown" in preserve[str(gen0)], preserve[str(gen0)]
     assert _lstat_snapshot(xdg) == snap_before
 
 
-def test_cleanup_report_only_never_hangs_on_fifo_lock_or_special_files(tmp_path, capsys):
-    """Regression for finding 8977: a FIFO at a lease path or inside an old generation must
-    never be opened or block cleanup; full lstat tree remains unchanged."""
+def test_cleanup_accepts_legitimate_empty_or_nullable_docker_fields_as_none(tmp_path, capsys):
+    """Positive control for finding 9019: legitimate empty or nullable Mounts/HostConfig
+    fields still report `docker: none` (unlike ID-only records which report `unknown`)."""
     b_curr = _make_bundle(tmp_path / "b-curr", version="0.3.3", git_sha="3" * 40)
     proj = tmp_path / "proj"
     manifest = _make_project(proj)
     xdg = tmp_path / "xdg"
     bin_dir = tmp_path / "fake-bin"
-    _make_docker_stub(bin_dir, containers=[])
+    full_id = "b" * 64
+    _make_docker_stub(
+        bin_dir,
+        containers=[
+            {
+                "Id": full_id,
+                "State": {"Running": False},
+                "Mounts": None,
+                "HostConfig": {"Binds": None, "Mounts": None},
+            }
+        ],
+    )
     env = {
         "XDG_DATA_HOME": str(xdg),
         "HOME": str(tmp_path),
@@ -1216,24 +1510,76 @@ def test_cleanup_report_only_never_hangs_on_fifo_lock_or_special_files(tmp_path,
     assert cli.launch(["repair", "--targets", str(manifest)], env=env, cwd=proj, data_dir=b_curr, platform="linux") == 0
     capsys.readouterr()
 
-    # Replace the lease file with a real FIFO and also drop a FIFO inside gen0.
+    rc = cli.launch(["cleanup"], env=env, cwd=proj, data_dir=b_curr, platform="linux")
+    assert rc == 0
+    out = capsys.readouterr().out
+    retired, _preserve = _parse_cleanup_sections(out)
+    assert str(gen0) in retired and "docker: none" in retired[str(gen0)]
+
+
+def test_cleanup_report_only_never_hangs_on_fifo_lock_or_special_files(tmp_path):
+    """Regression for findings 8977 & 9022: run cleanup inside a bounded child subprocess so a
+    blocking FIFO open fails within the deadline instead of hanging forever; also verify exact
+    bytes of known regular pointer files remain untouched."""
+    b_curr = _make_bundle(tmp_path / "b-curr", version="0.3.3", git_sha="3" * 40)
+    proj = tmp_path / "proj"
+    manifest = _make_project(proj)
+    xdg = tmp_path / "xdg"
+    bin_dir = tmp_path / "fake-bin"
+    _make_docker_stub(bin_dir, containers=[])
+    env = {
+        "XDG_DATA_HOME": str(xdg),
+        "HOME": str(tmp_path),
+        "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+        "PYTHONPATH": str(LAUNCHER_DIR),
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+
+    homes: list[Path] = []
+    assert cli.launch(
+        ["list", "--targets", str(manifest)],
+        env=env,
+        cwd=proj,
+        data_dir=b_curr,
+        exec_fn=lambda exe, argv, cenv: (homes.append(Path(cenv["SLT_FRAMEWORK_HOME"])), 0)[1],
+        platform="linux",
+    ) == 0
+    gen0 = homes[0]
+    assert cli.launch(["repair", "--targets", str(manifest)], env=env, cwd=proj, data_dir=b_curr, platform="linux") == 0
+
     lock_path = gen0.parent.parent / "leases" / f"{gen0.name}.lock"
     lock_path.unlink()
     os.mkfifo(lock_path)
     os.mkfifo(gen0 / "hanging.fifo")
+    ptr_path = gen0.parent.parent / "generations" / f"{gen0.name}.json"
 
     snap_before = _lstat_snapshot(xdg)
-    t0 = time.monotonic()
-    rc = cli.launch(["cleanup"], env=env, cwd=proj, data_dir=b_curr, platform="linux")
-    elapsed = time.monotonic() - t0
+    bytes_before = _regular_bytes_snapshot([ptr_path])
 
-    assert rc == 0
-    assert elapsed < 2.0, f"cleanup hung on FIFO ({elapsed:.2f}s)"
-    out = capsys.readouterr().out
-    by_path = _parse_cleanup_report(out)
-    assert str(gen0) in by_path
-    assert "lease: unknown" in by_path[str(gen0)], by_path[str(gen0)]
+    child_code = (
+        "import sys; from pathlib import Path; "
+        "from striim_test_launcher import cli; "
+        f"rc = cli.launch(['cleanup'], cwd=Path({str(proj)!r}), data_dir=Path({str(b_curr)!r}), platform='linux'); "
+        "sys.exit(rc)"
+    )
+    try:
+        res = subprocess.run(
+            [sys.executable, "-c", child_code],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+        )
+    except subprocess.TimeoutExpired as exc:
+        pytest.fail(f"cleanup hung on FIFO past 3.0s deadline: {exc}")
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    retired, preserve = _parse_cleanup_sections(res.stdout)
+    assert str(gen0) not in retired
+    assert str(gen0) in preserve
+    assert "lease: unknown" in preserve[str(gen0)], preserve[str(gen0)]
     assert _lstat_snapshot(xdg) == snap_before
+    assert _regular_bytes_snapshot([ptr_path]) == bytes_before
 
 
 def test_cleanup_report_only_symlink_dotdot_xdg_matches_canonical_docker_bind(tmp_path, capsys):
@@ -1449,9 +1795,12 @@ def test_docs_cover_pip_route_without_packages_url_and_keep_editable_route():
         assert "reuse" in text.lower() or "reuses" in text.lower(), name
         assert "detached" in text.lower() or "close" in text.lower(), name
 
-    # Upgrading guide warns that stopping containers alone leaves stopped container references.
+    # Upgrading guide warns that stopping containers alone leaves stopped container references
+    # and instructs users to retire the version across venvs / verify ownership before removal.
     assert "docker rm" in upgrading or "docker compose down" in upgrading
     assert "stopped" in upgrading.lower()
+    assert "ownership" in upgrading.lower() or "virtual environment" in upgrading.lower()
+    assert "inventory" in readme.lower() and "inventory" in setup.lower()
 
 
 @pytest.mark.git_checkout
