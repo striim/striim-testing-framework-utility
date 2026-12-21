@@ -44,7 +44,7 @@ DEPS_SHA256_REL = "scripts/live/services/striim/deps.sha256"
 _DEPS_MANIFEST_KEYS = frozenset({"schemaVersion", "directory", "sha256"})
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
-# Plain 5737620 settings used when no Striim source is configured:
+# Plain clone settings used when no Striim source is configured:
 # - unsupported non-HTTP scheme ("disabled://") prevents requests from selecting any HTTP/HTTPS
 #   adapter or routing credentials through HTTP_PROXY/HTTPS_PROXY, and doctor.url_problem()
 #   rejects it immediately with exit 2 (CONFIG);

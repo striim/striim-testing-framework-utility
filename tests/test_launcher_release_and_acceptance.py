@@ -1,4 +1,4 @@
-"""Release wheel build/validation, clean-venv acceptance, A-targets-B, and clone parity vs 5737620."""
+"""Release wheel build/validation, clean-venv acceptance, A-targets-B, and clone parity."""
 from __future__ import annotations
 
 import importlib.util
@@ -20,7 +20,7 @@ from pathlib import Path
 import pytest
 
 REPO = Path(__file__).resolve().parents[1]
-BASELINE_COMMIT = "5737620"
+UNSUPPORTED_REF = "v0.3.2"      # the last release without the launcher
 
 _spec = importlib.util.spec_from_file_location("release", REPO / "tools" / "release.py")
 release = importlib.util.module_from_spec(_spec)
@@ -179,7 +179,7 @@ def test_release_build_produces_validated_wheel_only_and_excludes_tests(built_wh
 def test_unsupported_ref_fails_before_writing_any_artifact(tmp_path):
     out_dir = tmp_path / "never-created"
     rc = release.main(
-        ["--repo", str(REPO), "--build-wheel", "--ref", BASELINE_COMMIT, "--out-dir", str(out_dir)]
+        ["--repo", str(REPO), "--build-wheel", "--ref", UNSUPPORTED_REF, "--out-dir", str(out_dir)]
     )
     assert rc == 2
     assert not out_dir.exists()
@@ -546,7 +546,7 @@ def test_real_wheel_two_projects_run_concurrently_and_missing_targets_exits_2(in
     assert len(work_dirs) == 2
 
 
-# --- clone parity vs 5737620 ----------------------------------------------------------------
+# --- clone parity: the lease helper changes nothing in a clone -------------------------------
 
 _HEX32_RE = re.compile(r"^[0-9a-f]{32}$")
 _VOLATILE_HEX32_KEYS = frozenset({"SLT_INVOCATION_ID", "invocationId"})
@@ -703,21 +703,26 @@ def _export_commit_to_dir(commit: str, dest: Path) -> None:
         tf.extractall(dest, filter="data")
 
 
-@pytest.mark.git_checkout
-def test_clone_parity_against_baseline_5737620(tmp_path):
-    """Normalized comparison of clone outputs (help, errors, exit codes, run records, guard,
-    child env, doctor) between current HEAD clone and baseline commit 5737620."""
-    check = subprocess.run(
-        ["git", "-C", str(REPO), "rev-parse", "--verify", "--quiet", f"{BASELINE_COMMIT}^{{commit}}"],
-        capture_output=True,
-        text=True,
-        timeout=30,
+def _turn_off_lease_helper(clone_root: Path) -> None:
+    """Make ``_lease_pass_fds`` return ``()`` whatever the environment says: the framework without
+    the one thing the launcher adds to it."""
+    dispatch = clone_root / "scripts" / "cli" / "striim_test" / "dispatch.py"
+    text = dispatch.read_text(encoding="utf-8")
+    off, n = re.subn(
+        r"(?ms)^def _lease_pass_fds\(.*?(?=^def )", "def _lease_pass_fds(env=None):\n    return ()\n\n\n", text
     )
-    if check.returncode != 0:
-        pytest.skip(f"baseline commit {BASELINE_COMMIT} not present in git history")
+    assert n == 1, "dispatch.py no longer defines _lease_pass_fds"
+    dispatch.write_text(off, encoding="utf-8")
 
+
+@pytest.mark.git_checkout
+def test_clone_outputs_are_the_same_without_the_lease_helper(tmp_path):
+    """Normalized comparison of clone outputs (help, errors, exit codes, run records, guard,
+    child env, doctor) between this checkout and the same commit with the lease helper turned off.
+    The comparison is with this tree, not an old commit, so a change to any output stays free."""
     base_clone = tmp_path / "baseline-clone"
-    _export_commit_to_dir(BASELINE_COMMIT, base_clone)
+    _export_commit_to_dir("HEAD", base_clone)
+    _turn_off_lease_helper(base_clone)
     locks = tmp_path / "locks"
 
     # 1. Help & error text + exit codes
@@ -747,11 +752,11 @@ def test_clone_parity_against_baseline_5737620(tmp_path):
     )
     assert mutated_norm != base_snap["normalized"]["identity"]
 
-    # Mutation 2: bumping all 7 version files on a clean export to 0.3.3 MUST pass parity
-    # (identity.version matches 0.3.3 before normalization, and everything else matches baseline).
+    # Mutation 2: bumping all 7 version files on a clean export MUST pass parity
+    # (identity.version matches it before normalization, and everything else matches baseline).
     bumped_clone = tmp_path / "bumped-clone"
     _export_commit_to_dir("HEAD", bumped_clone)
-    next_version = "0.3.3"
+    next_version = release.bump(curr_snap["expected_version"], "patch")
     for rel in (*release.PYPROJECTS, release.LAUNCHER_PYPROJECT):
         p = bumped_clone / rel
         p.write_text(release.set_version(p.read_text(encoding="utf-8"), next_version), encoding="utf-8")

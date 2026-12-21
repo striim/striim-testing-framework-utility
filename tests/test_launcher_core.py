@@ -721,3 +721,35 @@ def test_external_overrides_passed_through_unchanged(tmp_path):
     )
     assert rc == 0
     assert captured[0]["SLT_SERVICES_DIR"] == str(ext_svc)
+
+
+# --- help text ------------------------------------------------------------------------------
+
+def _described_options(help_text: str) -> set[str]:
+    """The options the help explains: those starting a line under ``options:``/``arguments:``."""
+    import re
+
+    return set(re.findall(r"^  (--[a-z-]+|-h)", help_text, re.M))
+
+
+def test_help_explains_every_framework_option_and_shows_how_to_pass_a_project():
+    """The launcher prints its own help before any working copy exists, so it must explain each
+    option the framework's own parsers accept."""
+    import argparse
+
+    from striim_test import cli as framework_cli
+    from striim_test_launcher import cli
+
+    subparsers = next(
+        a for a in framework_cli.build_parser()._actions if isinstance(a, argparse._SubParsersAction)
+    )
+    for command, parser in subparsers.choices.items():
+        want = {o for a in parser._actions for o in a.option_strings if o.startswith("--")} - {"--help"}
+        missing = want - _described_options(cli._SUB_HELP[command])
+        assert not missing, f"striim-test {command} --help does not explain {sorted(missing)}"
+    for command in cli._ALL_COMMANDS:
+        assert f"  {command} " in cli._TOP_HELP
+        assert f"usage: striim-test {command}" in cli._SUB_HELP[command]
+    assert "gold-targets.yaml" in cli._TOP_HELP
+    assert {"--tests", "--teardown", "--restart-app-nodes"} <= _described_options(cli._SUB_HELP["preflight"])
+    assert "--force" in _described_options(cli._SUB_HELP["service"])

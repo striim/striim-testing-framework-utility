@@ -170,51 +170,39 @@ def installed_cli(wheel_path, tmp_path_factory):
     return _install_wheel_offline_venv(wheel_path, venv_dir)
 
 
-# --- 1. Plain-clone invariant: scripts/ diff is strictly the lease-fd helper ----------------
+# --- 1. Plain-clone invariant: scripts/ knows the launcher only through the lease helper ----
 
-def test_scripts_diff_against_baseline_is_only_lease_fd_helper_and_known_keys_match(tmp_path):
-    """Under scripts/, only dispatch.py and runner.py (the lease-fd helper) may differ from
-    5737620, and doctor.known_keys(REPO) must stay identical to 5737620."""
-    for ref in ("5737620", "921c18f"):
-        check = subprocess.run(
-            ["git", "-C", str(REPO), "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        if check.returncode != 0:
-            pytest.skip(f"commit {ref} not present in this checkout")
-
-    diff_from_phase1 = subprocess.run(
-        ["git", "-C", str(REPO), "diff", "921c18f", "--", "scripts"],
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-    assert diff_from_phase1.returncode == 0
-    assert diff_from_phase1.stdout == "", f"unexpected scripts/ diff from 921c18f:\n{diff_from_phase1.stdout[:2000]}"
-
-    changed_from_base = subprocess.run(
-        ["git", "-C", str(REPO), "diff", "--name-only", "5737620", "--", "scripts"],
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-    assert changed_from_base.returncode == 0
-    assert sorted(changed_from_base.stdout.splitlines()) == [
-        "scripts/cli/striim_test/dispatch.py",
-        "scripts/cli/striim_test/runner.py",
-    ]
-
+def test_framework_tree_knows_the_launcher_only_through_the_lease_helper():
+    """The framework runs as a plain clone. Under scripts/, the launcher's private names appear only
+    in the lease-descriptor helper (dispatch.py defines it, runner.py calls it), and no launcher
+    setting is a framework setting. Checked on content, so other framework changes are free."""
     from striim_test import doctor
-    from test_launcher_release_and_acceptance import _export_commit_to_dir
+    from striim_test_launcher import _child_bootstrap, lease, maintenance
 
-    base = tmp_path / "base"
-    _export_commit_to_dir("5737620", base)
-    base_exact, base_pats = doctor.known_keys(base)
-    curr_exact, curr_pats = doctor.known_keys(REPO)
-    assert curr_exact == base_exact, f"diff={curr_exact ^ base_exact}"
-    assert [p.pattern for p in curr_pats] == [p.pattern for p in base_pats]
+    private = {
+        lease.LEASE_FD_ENV,
+        lease.LEASE_TIMEOUT_ENV,
+        maintenance.DOCKER_TIMEOUT_ENV,
+        _child_bootstrap.BOOTSTRAP_ENV,
+        striim_source.PACKAGES_URL_ENV,
+        "striim_test_launcher",
+        "_lease_pass_fds",
+    }
+    found: dict[str, set[str]] = {}
+    for f in sorted((REPO / "scripts").rglob("*")):
+        rel = f.relative_to(REPO).as_posix()
+        if not f.is_file() or f.suffix in (".pyc", ".jar", ".class") or "/tests/" in rel or "/target/" in rel:
+            continue
+        text = f.read_text(encoding="utf-8", errors="replace")
+        hits = {name for name in private if name in text}
+        if hits:
+            found[rel] = hits
+    assert found == {
+        "scripts/cli/striim_test/dispatch.py": {lease.LEASE_FD_ENV, "_lease_pass_fds"},
+        "scripts/cli/striim_test/runner.py": {"_lease_pass_fds"},
+    }
+    exact, _patterns = doctor.known_keys(REPO)
+    assert not exact & private
 
 
 # --- 2. Release wheel replaces download-dependencies.sh with an exit-2 stub -----------------
@@ -1023,10 +1011,10 @@ def test_bootstrap_refuses_exec_time_manifest_swap_and_dotenv_url_edits(installe
     assert r4.returncode == 2 and "STRIIM_URL" in r4.stderr
 
 
-# --- 7. Clone purity: inherited launcher vars & stray _provenance.py leave clone at 5737620 -
+# --- 7. Clone purity: inherited launcher vars & stray _provenance.py change nothing ---------
 
 def test_clone_ignores_inherited_private_env_and_stray_provenance(tmp_path, monkeypatch):
-    """Because scripts/ is strictly at 921c18f (plain clone + lease helper only):
+    """Because scripts/ is a plain clone plus the lease helper:
     - a clone inheriting stale private launcher vars runs list with exit 0;
     - a stray _provenance.py in a clone does not alter _in_checkout() or harness._is_stale();
     - _resolve_striim in a clone does not emit an extra machine.env STRIIM_URL warning."""
@@ -1052,7 +1040,7 @@ def test_clone_ignores_inherited_private_env_and_stray_provenance(tmp_path, monk
     assert r.returncode == 0, f"stdout:\n{r.stdout}\nstderr:\n{r.stderr}"
     assert "orders-cdc" in r.stdout
 
-    # Stray _provenance.py does not change _in_checkout() (plain 5737620 behavior).
+    # Stray _provenance.py does not change _in_checkout() (a clone ignores it).
     from livetest import striim_provision as sp
 
     fake_live = tmp_path / "stray-clone" / "scripts" / "live" / "livetest"

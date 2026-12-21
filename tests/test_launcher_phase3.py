@@ -1803,6 +1803,108 @@ def test_docs_cover_pip_route_without_packages_url_and_keep_editable_route():
     assert "inventory" in readme.lower() and "inventory" in setup.lower()
 
 
+PIP_DOCS = (
+    "README.md",
+    "docs/SET-UP-YOUR-OWN-REPO.md",
+    "docs/UPGRADING.md",
+    "docs/TROUBLESHOOTING.md",
+    "docs/internals/RELEASING.md",
+)
+
+
+@pytest.mark.parametrize("name", PIP_DOCS)
+def test_docs_do_not_install_the_package_by_name_from_pypi(name):
+    """The package is not on PyPI, so a `pip install` by name fails today and would install a
+    stranger's package if the name were taken. Only a named index or a wheel folder may use it."""
+    text = (REPO / name).read_text(encoding="utf-8")
+    assert "not on PyPI" in " ".join(text.replace("*", "").split()), f"{name} must say the package is not on PyPI"
+    for line in text.splitlines():
+        command = line.strip()
+        if re.match(r"(\S*/)?(pip|python\S* -m pip) install\b", command) and re.search(
+            r"(?<!/)striim-testing-framework-utility(?!\.git)", command
+        ):
+            assert "--index-url" in command or "--no-index" in command, f"{name}: {command}"
+
+
+def _pip_troubleshooting_rows() -> list[str]:
+    text = (REPO / "docs" / "TROUBLESHOOTING.md").read_text(encoding="utf-8")
+    section = text.split("## Pip-installed `striim-test`\n", 1)[1].split("\n## ", 1)[0]
+    rows = [r.split(" | ")[0].lstrip("| ") for r in section.splitlines() if r.startswith("| ")]
+    return rows[1:]
+
+
+def test_troubleshooting_quotes_messages_the_launcher_really_prints():
+    """Each launcher message in the pip troubleshooting table is found in the launcher's source, so
+    a reworded message cannot leave the table behind. pip's and Python's own messages are skipped."""
+    import ast
+
+    texts: list[str] = []
+    for src in sorted((LAUNCHER_DIR / "striim_test_launcher").glob("*.py")):
+        for node in ast.walk(ast.parse(src.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.JoinedStr):
+                texts.append("".join(
+                    v.value if isinstance(v, ast.Constant)
+                    else _setting_name(v) for v in node.values
+                ))
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                texts.append(node.value)
+    checked = 0
+    for row in _pip_troubleshooting_rows():
+        if row.startswith("pip") or "ModuleNotFoundError" in row or "disabled://" in row:
+            continue
+        for quoted in re.findall(r"``(.+?)``|`([^`]+)`", row):
+            pieces = [p.strip(" ()'") for p in re.split("…", quoted[0] or quoted[1])]
+            pieces = [p for p in pieces if len(p) > 3]
+            assert any(all(p in t for p in pieces) for t in texts), f"no launcher message has {pieces}"
+            checked += 1
+    assert checked >= 10
+
+
+def _setting_name(value) -> str:
+    """The text an f-string field contributes when it is one of the launcher's setting names."""
+    import ast
+
+    from striim_test_launcher import striim_source
+
+    if isinstance(value, ast.FormattedValue) and isinstance(value.value, ast.Name):
+        found = getattr(striim_source, value.value.id, None)
+        if isinstance(found, str):
+            return found
+        if value.value.id == "key":
+            return striim_source.DEPS_MANIFEST_ENV
+    return "\x00"
+
+
+def test_documented_manifest_snippet_makes_a_manifest_the_launcher_accepts(tmp_path):
+    from striim_test_launcher import striim_source
+
+    text = (REPO / "docs" / "SET-UP-YOUR-OWN-REPO.md").read_text(encoding="utf-8")
+    snippet = text.split("python3 - <<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+    folder = tmp_path / "installers"
+    folder.mkdir()
+    drivers = [
+        "sqljdbc_6.0.8112.200_enu.tar.gz",
+        "mysql-connector-java-8.0.30.zip",
+        "vertica-jdbc-25.3.0-0.jar",
+        "jmx_prometheus_javaagent-0.16.1.jar",
+        "instantclient-basic-linux.x64-21.6.0.0.0dbru.zip",
+    ]
+    debs = [f"striim-{part}-5.4.2-Linux.deb" for part in ("dbms", "node", "agent", "samples")]
+    for name in drivers + debs:
+        (folder / name).write_bytes(name.encode())
+    (folder / ".gitignore").write_text("*\n")          # as in a clone's deps folder
+    (folder / "extra-lib").mkdir()
+    subprocess.run([sys.executable, "-c", snippet], cwd=folder, check=True, timeout=30)
+
+    files = _minimal_framework_files()
+    files["scripts/live/services/striim/deps.sha256"] = (
+        "".join(f"{hashlib.sha256(n.encode()).hexdigest()}  {n}\n" for n in drivers).encode(), False
+    )
+    bundle = inventory.load_bundle(_make_bundle(tmp_path / "data", files))
+    got = striim_source.read_and_validate_manifest(folder / "deps-manifest.json", bundle)
+    assert set(got.digests) == set(drivers + debs)
+
+
 @pytest.mark.git_checkout
 def test_installed_wheel_repair_and_report_only_cleanup_end_to_end(tmp_path):
     """End-to-end subprocess test through the real wheel-installed ``striim-test`` console script."""

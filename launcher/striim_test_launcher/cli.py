@@ -93,46 +93,86 @@ commands:
 options:
   -h, --help            show this help message and exit
   --version             show the installed framework version and exit
+
+Start in your test repo, with its project manifest:
+  striim-test doctor --targets gold-targets.yaml
+  striim-test run --targets gold-targets.yaml
+
+Every command but fetch, cleanup and repair --fetch needs --targets PATH, or GOLD_TARGETS set to it.
+`striim-test COMMAND --help` explains one command.
 """
+
+_TARGETS_HELP = "  --targets PATH        your project manifest (default: $GOLD_TARGETS)\n"
+_TIER_SUITE_HELP = (
+    "  --tier TIER           only this tier: live, integration, perf, or a tier a project runner\n"
+    "                        declares (default: live and integration)\n"
+    "  --suite SUITE         only the cases under this folder, relative to the project root, or the\n"
+    "                        project runner of this name\n"
+)
 
 _SUB_HELP = {
     "service": (
-        "usage: striim-test service {live,integration} [--targets PATH] <start|stop> [ARGS ...]\n\n"
-        "Start or stop live (livetest.cli) or integration (inttest.cli) services inside the\n"
-        "verified working copy. Requires --targets PATH or GOLD_TARGETS.\n"
+        "usage: striim-test service {live,integration} [--targets PATH] {start,stop} NAME [NAME ...]\n\n"
+        "Start or stop the services of one tier inside the verified working copy (the framework's\n"
+        "`python -m livetest.cli` or `python -m inttest.cli`).\n\n"
+        "arguments:\n"
+        "  NAME                  a service name such as postgres, or all; live also takes striim\n\n"
+        "options:\n" + _TARGETS_HELP +
+        "  --force               live stop only: stop even while other live runs use the stack\n"
     ),
     "ledger": (
-        "usage: striim-test ledger replay [--targets PATH] <LEDGER_FILE>\n\n"
-        "Replay an unfinished ownership ledger (livetest.ownership replay) inside the\n"
-        "verified working copy. Requires --targets PATH or GOLD_TARGETS.\n"
+        "usage: striim-test ledger replay [--targets PATH] LEDGER_FILE\n\n"
+        "Repeat the clean-up recorded in an ownership ledger, inside the verified working copy (the\n"
+        "framework's `python -m livetest.ownership replay`). `striim-test doctor` names leftover ledgers.\n\n"
+        "options:\n" + _TARGETS_HELP
     ),
     "preflight": (
-        "usage: striim-test preflight [--targets PATH] [ARGS ...]\n\n"
-        "Run livetest.preflight inside the verified working copy.\n"
-        "Requires --targets PATH or GOLD_TARGETS.\n"
+        "usage: striim-test preflight [--targets PATH] [--tests ID ...] [--teardown] [--restart-app-nodes]\n\n"
+        "Bring up what live tests need, or take it down, inside the verified working copy (the\n"
+        "framework's `python -m livetest.preflight`).\n\n"
+        "options:\n" + _TARGETS_HELP +
+        "  --tests ID ...        the live tests whose services to bring up or take down\n"
+        "  --teardown            take them down instead\n"
+        "  --restart-app-nodes   restart the shared Striim app nodes once; ignores --tests\n"
     ),
     "list": (
         "usage: striim-test list --targets PATH [--tier TIER] [--suite SUITE]\n\n"
-        "Offline: collect and print selected case IDs. Requires --targets PATH or GOLD_TARGETS.\n"
+        "Offline: collect and print selected case IDs.\n\n"
+        "options:\n" + _TARGETS_HELP + _TIER_SUITE_HELP
     ),
     "run": (
         "usage: striim-test run [PATH] --targets PATH [--tier TIER] [--suite SUITE]\n"
         "                       [--case ID ...] [--parallel] [--keep-resources] [--dry-run]\n\n"
-        "Run selected tiers and runners. Requires --targets PATH or GOLD_TARGETS.\n"
+        "Run selected tiers and runners.\n\n"
+        "arguments:\n"
+        "  PATH                  only the cases under this case dir, test.yaml or folder of cases\n\n"
+        "options:\n" + _TARGETS_HELP + _TIER_SUITE_HELP +
+        "  --case ID ...         only these cases, by the id `striim-test list` prints\n"
+        "  --parallel            run three tests at a time; not with the perf tier\n"
+        "  --keep-resources      keep each test's app, tables and slots whatever the result\n"
+        "  --dry-run             print what would run and deploy nothing\n"
     ),
     "doctor": (
         "usage: striim-test doctor --targets PATH [--case PATH ...] [--strict]\n\n"
-        "Check .env, Striim and required services. Requires --targets PATH or GOLD_TARGETS.\n"
+        "Check .env, Striim and the services the selected cases require; one line per check.\n\n"
+        "options:\n" + _TARGETS_HELP +
+        "  --case PATH ...       a case dir, its test.yaml, or a folder of cases\n"
+        "  --strict              fail, rather than warn, on anything that would skip a selected case\n"
     ),
     "fetch": (
         "usage: striim-test fetch --gcs-prefix gs://BUCKET/TOOL/RELEASE --destination DIR [--endpoint URL]\n\n"
-        "Download and verify a runnable example bundle.\n"
+        "Download and verify a runnable example bundle.\n\n"
+        "options:\n"
+        "  --gcs-prefix PREFIX   where the bundle is published; its publisher gives it\n"
+        "  --destination DIR     an empty or missing folder to unpack the bundle into\n"
+        "  --endpoint URL        a local storage emulator (anonymous credentials)\n"
     ),
     "repair": (
         "usage: striim-test repair [--targets PATH | --fetch]\n\n"
         "Build a fresh verified working copy generation beside the existing one without editing\n"
-        "in place or touching project state. Requires --targets PATH (or GOLD_TARGETS), or\n"
-        "--fetch to repair the fetch working copy.\n"
+        "in place or touching project state.\n\n"
+        "options:\n" + _TARGETS_HELP +
+        "  --fetch               repair the working copy `striim-test fetch` uses\n"
     ),
     "cleanup": (
         "usage: striim-test cleanup [--dry-run]\n\n"
