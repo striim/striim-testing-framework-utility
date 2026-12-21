@@ -26,8 +26,14 @@ _HARNESS_LOCK = "scripts/integration/java/.int-harness-build.lock"
 _HARNESS_JAVA_DIR = "scripts/integration/java"
 _HARNESS_TARGET_DIR = "scripts/integration/java/target"
 _HARNESS_RESOURCES_PREFIX = "scripts/integration/java/src/main/resources/"
-_HARNESS_JAR_RE = re.compile(r"^(?:original-)?inttest-harness(?:-[A-Za-z0-9._-]+)?\.jar$")
-_HARNESS_SOURCES_RE = re.compile(r"^inttest-harness(?:-[A-Za-z0-9._-]+)?\.jar\.sources$")
+_HARNESS_ALLOWED_JARS = frozenset({
+    "inttest-harness.jar",
+    "original-inttest-harness.jar",
+})
+_HARNESS_ALLOWED_SOURCES = frozenset({
+    "inttest-harness.jar.sources",
+    "original-inttest-harness.jar.sources",
+})
 _PROVENANCE_REL = "scripts/live/livetest/_provenance.py"
 _DEPS_SHA256_REL = "scripts/live/services/striim/deps.sha256"
 _HARNESS_ALLOWED_TARGET_SUBDIRS = frozenset({
@@ -314,68 +320,32 @@ def validate_payload_archive(payload_path: Path, entries: dict[str, InventoryEnt
         )
 
 
+def check_no_symlink_layout(work_dir: Path) -> None:
+    """Refuse symlinks at ``work_dir`` or its launcher-managed parent directories
+    (``work/``, ``<version>+<digest>/``, and ``striim-test/``) on both extraction and reuse."""
+    to_check = [work_dir, work_dir.parent]
+    if work_dir.parent.name == "work":
+        rel_dir = work_dir.parent.parent
+        to_check.append(rel_dir)
+        if rel_dir.parent.name == "striim-test":
+            to_check.append(rel_dir.parent)
+    for p in to_check:
+        if p.is_symlink():
+            raise LauncherError(
+                f"launcher working-copy directory {p} must not be a symlink; "
+                f"run `striim-test repair` or remove the symlink"
+            )
+
+
 def _ensure_real_dir(path: Path) -> None:
-    """Create ``path`` and parents if needed, refusing any symlink along the created suffix."""
+    """Create ``path`` and parents if needed, refusing any symlink along the managed suffix."""
     if path.is_symlink():
         raise LauncherError(f"refusing symlinked working-copy root: {path}")
+    if path.name == "work" and path.parent.is_symlink():
+        raise LauncherError(f"refusing symlinked release directory: {path.parent}")
     path.mkdir(parents=True, exist_ok=True)
     if path.is_symlink() or not path.is_dir():
         raise LauncherError(f"working-copy root is not a real directory: {path}")
-
-
-def _sync_release_metadata(bundle: ReleaseBundle, work_dir: Path) -> None:
-    """Publish verified ``release.json`` and ``inventory.json`` beside ``work/`` so every
-    framework surface inside a working copy can verify the release tree against the inventory."""
-    if work_dir.parent.name != "work":
-        return
-    rel_dir = work_dir.parent.parent
-    nofollow = getattr(os, "O_NOFOLLOW", 0)
-    for src_path, dest_name, want_sha in (
-        (bundle.inventory_path, "inventory.json", bundle.inventory_sha256),
-        (bundle.release_path, "release.json", sha256_file(bundle.release_path)),
-    ):
-        dest = rel_dir / dest_name
-        if dest.is_symlink():
-            raise LauncherError(
-                f"release metadata {dest} is a symlink; run `striim-test repair`"
-            )
-        if dest.is_file() and sha256_file(dest) == want_sha:
-            continue
-        data = src_path.read_bytes()
-        if hashlib.sha256(data).hexdigest() != want_sha:
-            raise LauncherError(f"installed release metadata digest mismatch for {src_path}")
-        tmp = rel_dir / f".{dest_name}.tmp-{os.getpid()}-{secrets.token_hex(6)}"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, 0o644)
-        try:
-            with os.fdopen(fd, "wb") as fh:
-                fh.write(data)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp, dest)
-        except BaseException:
-            try:
-                if tmp.is_symlink() or tmp.exists():
-                    tmp.unlink()
-            except OSError:
-                pass
-            raise
-
-
-def _verify_release_metadata(bundle: ReleaseBundle, work_dir: Path) -> None:
-    """Ensure ``<release_dir>/{release.json,inventory.json}`` exist and match ``bundle``."""
-    if work_dir.parent.name != "work":
-        return
-    rel_dir = work_dir.parent.parent
-    for src_path, dest_name, want_sha in (
-        (bundle.inventory_path, "inventory.json", bundle.inventory_sha256),
-        (bundle.release_path, "release.json", sha256_file(bundle.release_path)),
-    ):
-        dest = rel_dir / dest_name
-        if dest.is_symlink() or not dest.is_file() or sha256_file(dest) != want_sha:
-            raise LauncherError(
-                f"working copy release metadata mismatch at {dest}. "
-                f"Run `striim-test repair` to rebuild a clean working copy"
-            )
 
 
 def extract_working_copy(bundle: ReleaseBundle, work_dir: Path) -> Path:
@@ -385,17 +355,13 @@ def extract_working_copy(bundle: ReleaseBundle, work_dir: Path) -> Path:
     from prior crashed launches are ignored and never reused.
     """
     validate_payload_archive(bundle.payload_path, bundle.entries)
+    check_no_symlink_layout(work_dir)
     parent = work_dir.parent
     _ensure_real_dir(parent)
-    if work_dir.is_symlink():
-        raise LauncherError(
-            f"working copy {work_dir} is a symlink; run `striim-test repair`"
-        )
     if work_dir.exists():
         verify_working_copy(work_dir, bundle)
         return work_dir
 
-    _sync_release_metadata(bundle, work_dir)
     staging = parent / f".staging-{work_dir.name}-{os.getpid()}-{secrets.token_hex(6)}"
     os.mkdir(staging, 0o700)
     nofollow = getattr(os, "O_NOFOLLOW", 0)
@@ -469,8 +435,8 @@ def _is_allowed_generated_file(rel: str, allowed_resources: frozenset[str]) -> b
         sub = rel[len(_HARNESS_TARGET_DIR) + 1 :]
         if "/" not in sub:
             if sub.lower().endswith(".jar"):
-                return bool(_HARNESS_JAR_RE.fullmatch(sub))
-            return bool(_HARNESS_SOURCES_RE.fullmatch(sub))
+                return sub in _HARNESS_ALLOWED_JARS
+            return sub in _HARNESS_ALLOWED_SOURCES
         top, rest = sub.split("/", 1)
         if rest.lower().endswith(".jar"):
             return False
@@ -506,7 +472,8 @@ def verify_working_copy(
     Any missing/modified/extra file, wrong executable bit, symlink, unexpected jar, or stray
     bytecode raises ``LauncherError`` (exit 2) naming ``striim-test repair``.
     """
-    if work_dir.is_symlink() or not work_dir.is_dir():
+    check_no_symlink_layout(work_dir)
+    if not work_dir.is_dir():
         raise LauncherError(
             f"working copy {work_dir} is missing or not a directory; run `striim-test repair`"
         )
@@ -591,7 +558,6 @@ def verify_working_copy(
 
     if _PROVENANCE_REL in bundle.entries:
         _verify_release_provenance_file(work_dir / _PROVENANCE_REL, bundle)
-        _verify_release_metadata(bundle, work_dir)
 
 
 def _verify_release_provenance_file(prov_path: Path, bundle: ReleaseBundle) -> None:
@@ -638,99 +604,21 @@ def _parse_deps_sha256_file(path: Path) -> dict[str, str]:
     return digests
 
 
-def _harness_sources(java_dir: Path) -> list[Path]:
-    src_dir = java_dir / "src"
-    sources = [p for p in src_dir.rglob("*") if p.is_file()] if src_dir.is_dir() else []
-    pom = java_dir / "pom.xml"
-    if pom.is_file():
-        sources.append(pom)
-    return sources
-
-
-def _harness_source_digest(java_dir: Path, sources: list[Path]) -> tuple[list[str], str]:
-    entries: dict[str, str] = {}
-    for p in sources:
-        rel = os.path.relpath(p, java_dir)
-        entries[rel] = sha256_file(p)
-    names = sorted(entries)
-    payload = "".join(f"{entries[k]}  {k}\n" for k in names).encode("utf-8")
-    return names, hashlib.sha256(payload).hexdigest()
-
-
-def _expected_harness_jar_name(java_dir: Path) -> str | None:
-    """Return ``inttest-harness.jar`` when ``pom.xml`` pins ``<finalName>${project.artifactId}</finalName>``."""
-    pom = java_dir / "pom.xml"
-    try:
-        text = pom.read_text(encoding="utf-8")
-    except OSError:
-        return None
-    if "<artifactId>inttest-harness</artifactId>" in text and "<finalName>${project.artifactId}</finalName>" in text:
-        return "inttest-harness.jar"
-    return None
-
-
-def _select_harness_candidates(target_dir: Path) -> list[Path]:
-    """Mirror ``inttest.harness._candidate_jars()`` exactly."""
-    if not target_dir.is_dir():
-        return []
-    return sorted(
-        p
-        for p in target_dir.glob("inttest-harness*.jar")
-        if not p.name.startswith("original-")
-        and not p.name.endswith(("-sources.jar", "-javadoc.jar"))
-    )
-
-
-def _harness_target_valid(java_dir: Path, target_dir: Path) -> bool:
-    candidates = _select_harness_candidates(target_dir)
-    if len(candidates) != 1:
-        return False
-    selected = candidates[0]
-    if selected.is_symlink() or not selected.is_file():
-        return False
-    expected_name = _expected_harness_jar_name(java_dir)
-    if expected_name is not None and selected.name != expected_name:
-        return False
-    rec_path = selected.with_name(selected.name + ".sources")
-    if rec_path.is_symlink() or not rec_path.is_file():
-        return False
-    try:
-        doc = json.loads(rec_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False
-    if not isinstance(doc, dict) or doc.get("schemaVersion") != 1:
-        return False
-    if doc.get("jarName") != selected.name:
-        return False
-    sources = _harness_sources(java_dir)
-    src_names, src_digest = _harness_source_digest(java_dir, sources)
-    if doc.get("sources") != src_names:
-        return False
-    if doc.get("sourcesSha256") != src_digest:
-        return False
-    if doc.get("jarSha256") != sha256_file(selected):
-        return False
-    jar_mtime = selected.stat().st_mtime
-    if any(p.stat().st_mtime > jar_mtime for p in sources):
-        return False
-    return True
-
-
 def revalidate_generated_outputs(
     work_dir: Path,
     bundle: ReleaseBundle,
     *,
     teradata_opt_in: str = "0",
 ) -> list[str]:
-    """Revalidate generated outputs before reuse, removing any invalid ones so they are rebuilt.
+    """Revalidate generated outputs before reuse, removing any invalid staged drivers so the
+    clone re-stages verified bytes before building.
 
-    1. Staged third-party drivers under ``images/striim/deps/`` are checked against the verified
-       ``deps.sha256``; any mismatching driver (or a leftover Teradata jar when opt-in is disabled)
-       is removed along with stale image identity files.
-    2. The integration shim jar selected by ``inttest.harness._candidate_jars()`` under
-       ``scripts/integration/java/target/`` is checked against its recorded ``jarSha256`` bound to
-       ``sourcesSha256`` and expected ``pom.xml`` finalName; any invalid/stale ``target/`` is
-       removed so the harness rebuilds cleanly.
+    - Staged third-party drivers under ``images/striim/deps/`` must match the verified
+      ``deps.sha256``; any mismatching driver is removed along with stale image identity files.
+    - ``terajdbc-20.00.00.46.jar`` is allowed only when ``SLT_TERADATA_JDBC=1``; otherwise it is
+      removed along with stale image identity files.
+    - ``scripts/integration/java/target/`` is already restricted by ``verify_working_copy`` to the
+      exact expected jar names (``inttest-harness.jar``, ``original-inttest-harness.jar``).
     """
     invalidated: list[str] = []
     teradata_enabled = (teradata_opt_in or "").strip() == "1"
@@ -758,12 +646,5 @@ def revalidate_generated_outputs(
                 p = work_dir / rel_id
                 if p.exists() and not p.is_symlink():
                     p.unlink()
-
-    java_dir = work_dir / _HARNESS_JAVA_DIR
-    target_dir = work_dir / _HARNESS_TARGET_DIR
-    if target_dir.exists():
-        if target_dir.is_symlink() or not target_dir.is_dir() or not _harness_target_valid(java_dir, target_dir):
-            shutil.rmtree(target_dir)
-            invalidated.append("integration harness target/ failed hash/source revalidation")
 
     return invalidated

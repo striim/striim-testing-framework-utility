@@ -187,31 +187,23 @@ def effective_installer_digest(
     *,
     teradata_opt_in: str | None = None,
     resolved_manifest: Path | None = None,
-    packages_url_normalized: str | None = None,
-    striim_version: str | None = None,
+    manifest_sha256: str | None = None,
 ) -> str:
-    """Digest of the effective Striim installer inputs that participate in the working-copy key."""
+    """Digest of the effective Striim installer inputs that participate in the working-copy key.
+
+    When ``manifest_sha256`` is supplied (from the launcher's single manifest read), no second
+    file read occurs.
+    """
     manifest_raw = (env.get("SLT_STRIIM_DEPS_MANIFEST") or "").strip()
-    url_raw = (
-        packages_url_normalized
-        if packages_url_normalized is not None
-        else (env.get("SLT_STRIIM_PACKAGES_URL") or "").strip()
-    )
     teradata_raw = (
         effective_teradata_opt_in(env, project_root, cwd)
         if teradata_opt_in is None
         else teradata_opt_in
     )
-    version_raw = (
-        (env.get("STRIIM_VERSION") or "").strip()
-        if striim_version is None
-        else striim_version
-    )
 
     parts: list[str] = []
-    if url_raw:
-        url_sha = hashlib.sha256(url_raw.encode("utf-8")).hexdigest()
-        parts.append(f"packages-url:{url_sha}:{version_raw}")
+    if resolved_manifest is not None and manifest_sha256 is not None:
+        parts.append(f"manifest:{resolved_manifest.resolve()}:{manifest_sha256}")
     elif resolved_manifest is not None:
         mpath = resolved_manifest.resolve()
         try:

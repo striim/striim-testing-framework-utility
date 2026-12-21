@@ -7,6 +7,7 @@ BEFORE importing engine modules that freeze paths at import time (such as
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import runpy
@@ -16,7 +17,9 @@ from pathlib import Path
 from striim_test_launcher.errors import CONFIG, LauncherError
 from striim_test_launcher.project_binding import BoundProject, check_write_locations
 from striim_test_launcher.striim_source import (
+    DEPS_MANIFEST_ENV,
     NATIVE_ONLY_ENV,
+    NO_SOURCE_SENTINEL_URL,
     PACKAGES_URL_ENV,
 )
 
@@ -79,8 +82,10 @@ def main() -> int:
     protected_roots = [Path(p).resolve() for p in spec["protectedRoots"]]
     manifest_raw = spec.get("manifest")
     expected_teradata = spec.get("teradataOptIn")
-    expected_native = spec.get("nativeMode")
     expected_striim_url = spec.get("expectedStriimUrl")
+    expected_striim_url_origin = spec.get("expectedStriimUrlOrigin")
+    expected_manifest_path = spec.get("expectedManifestPath")
+    expected_manifest_sha256 = spec.get("expectedManifestSha256")
     source_mode = spec.get("sourceMode")
 
     # Never allow SLT_STRIIM_PACKAGES_URL to reach any child module.
@@ -135,26 +140,53 @@ def main() -> int:
                 )
             os.environ["SLT_TERADATA_JDBC"] = norm_clone_td
 
-            # Verify exact effective STRIIM_URL agrees with launcher (catches both mode flips
-            # and nonempty-to-nonempty URL switches) and pin the bound endpoint and native flag.
+            # Verify exact Striim source binding against project/clone dotenv before handoff.
+            # Probe dotenv without the launcher's injected STRIIM_URL so edits made between
+            # launch planning and exec are caught cleanly with exit 2.
+            probe_env = dict(os.environ)
+            if source_mode == "none" or (source_mode == "native" and expected_striim_url_origin == "dotenv"):
+                probe_env.pop("STRIIM_URL", None)
             try:
-                clone_url = (live_paths._lookup("STRIIM_URL", os.environ)[0] or "").strip()
+                dotenv_url = (live_paths._lookup("STRIIM_URL", probe_env)[0] or "").strip()
             except (live_paths.PathConfigError, live_project.ProjectError, live_project.LayoutError) as exc:
                 raise LauncherError(str(exc)) from exc
-            if expected_striim_url is not None and clone_url != expected_striim_url:
-                raise LauncherError(
-                    "STRIIM_URL changed between launcher and clone handoff; retry"
-                )
-            if expected_native is not None and bool(clone_url) != bool(expected_native):
-                raise LauncherError(
-                    "STRIIM_URL mode changed between launcher and clone handoff; retry"
-                )
-            if clone_url:
+
+            if source_mode == "native":
+                if expected_striim_url_origin == "dotenv" and dotenv_url != (expected_striim_url or ""):
+                    raise LauncherError(
+                        "STRIIM_URL changed between launcher and clone handoff; retry"
+                    )
+                os.environ["STRIIM_URL"] = expected_striim_url or dotenv_url
                 os.environ[NATIVE_ONLY_ENV] = "1"
-                if command != "doctor":
-                    os.environ["STRIIM_URL"] = clone_url
-            elif source_mode in ("manifest", "packages_url"):
+                os.environ.pop(DEPS_MANIFEST_ENV, None)
+            elif source_mode == "docker":
+                if dotenv_url:
+                    raise LauncherError(
+                        "STRIIM_URL appeared after Docker mode was bound; retry"
+                    )
+                if not expected_manifest_path or not expected_manifest_sha256:
+                    raise LauncherError("Docker mode missing bound manifest digest")
+                mpath = Path(expected_manifest_path)
+                try:
+                    actual_sha = hashlib.sha256(mpath.read_bytes()).hexdigest()
+                except OSError as exc:
+                    raise LauncherError(
+                        f"bound {DEPS_MANIFEST_ENV} {mpath} is no longer readable: {exc}; retry"
+                    ) from exc
+                if actual_sha != expected_manifest_sha256:
+                    raise LauncherError(
+                        f"{DEPS_MANIFEST_ENV} {mpath} bytes changed after launch binding; retry"
+                    )
+                os.environ[DEPS_MANIFEST_ENV] = str(mpath)
                 os.environ[NATIVE_ONLY_ENV] = "0"
+                os.environ.pop("STRIIM_URL", None)
+            elif source_mode == "none":
+                if dotenv_url:
+                    raise LauncherError(
+                        "STRIIM_URL appeared after no-source mode was bound; retry"
+                    )
+                os.environ["STRIIM_URL"] = NO_SOURCE_SENTINEL_URL
+                os.environ[NATIVE_ONLY_ENV] = "1"
 
             # Maintenance commands import livetest.plugin / preflight which freeze SLT_LIVE_CASES
             # at import time. Export the manifest's case roots (including extra live roots) BEFORE
