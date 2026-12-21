@@ -1,4 +1,4 @@
-"""Project manifest binding, .env reading, installer digest, and path safety checks."""
+"""Project manifest binding, .env/machine.env reading, installer digest, and write-path checks."""
 from __future__ import annotations
 
 import hashlib
@@ -12,6 +12,17 @@ import yaml
 from striim_test_launcher.errors import LauncherError
 
 _OFF_VALUES = frozenset({"off", "0", "false", "no"})
+# Framework-owned subdirectories under <project>/.state that must never redirect into protected trees.
+_STATE_SUBPATHS = (
+    "runs",
+    "lifecycle",
+    "lifecycle/ledgers",
+    ".slt-op-jars",
+    "services",
+    "services/live",
+    "services/integration",
+    ".perf-results",
+)
 
 
 @dataclass(frozen=True)
@@ -46,6 +57,50 @@ def read_dotenv(path: Path) -> dict[str, str]:
     return out
 
 
+def _machine_env_path(env: dict[str, str]) -> Path:
+    """Mirror ``livetest.paths.machine_env_path(env)``."""
+    raw = (env.get("SLT_MACHINE_ENV") or "").strip()
+    if raw:
+        return Path(raw).expanduser()
+    config = (env.get("XDG_CONFIG_HOME") or "").strip()
+    if not config:
+        home = env.get("HOME") or str(Path.home())
+        config = str(Path(home) / ".config")
+    return Path(config).expanduser() / "striim-test" / "machine.env"
+
+
+def _lane_key(key: str) -> bool:
+    """Mirror ``livetest.paths.lane_key(key)``."""
+    return (
+        key in (
+            "SLT_STACK_PREFIX", "INT_STACK_PREFIX", "STRIIM_URL", "CONSOLE_PORT",
+            "PYTHON", "VIRTUAL_ENV", "MAVEN_OPTS", "XDG_CACHE_HOME", "GOLD_TARGETS",
+            "SLT_FRAMEWORK_HOME", "SLT_PROJECT_ROOT", "SLT_LIVE_CASES", "SLT_INT_CASES",
+            "SLT_SERVICES_DIR", "SLT_INT_SERVICES_DIR", "SLT_STATE_DIR",
+        )
+        or key.endswith(("_HOST_PORT", "_CLIENT_PORT"))
+    )
+
+
+def effective_teradata_opt_in(env: dict[str, str], project_root: Path | None) -> str:
+    """Resolve effective ``SLT_TERADATA_JDBC`` across shell > project ``.env`` > ``machine.env``
+    with the same precedence as ``livetest.paths.setting('SLT_TERADATA_JDBC')``."""
+    shell_val = (env.get("SLT_TERADATA_JDBC") or "").strip()
+    if shell_val:
+        return shell_val
+    if project_root is not None:
+        proj_val = (read_dotenv(project_root / ".env").get("SLT_TERADATA_JDBC") or "").strip()
+        if proj_val:
+            return proj_val
+    mpath = _machine_env_path(env)
+    mach_vals = read_dotenv(mpath)
+    if not _lane_key("SLT_TERADATA_JDBC"):
+        mach_val = (mach_vals.get("SLT_TERADATA_JDBC") or "").strip()
+        if mach_val:
+            return mach_val
+    return ""
+
+
 def resolve_against(raw: str, base: Path) -> Path:
     p = Path(raw).expanduser()
     if not p.is_absolute():
@@ -60,7 +115,7 @@ def is_within(candidate: Path, protected: Path) -> bool:
 
 
 def check_not_protected(path: Path, label: str, protected_roots: list[Path]) -> None:
-    """Refuse any path that lands inside the working copy, release dir, or installed payload."""
+    """Refuse any path that resolves inside the working copy, release dir, or installed payload."""
     resolved = path.resolve()
     for root in protected_roots:
         if is_within(resolved, root):
@@ -116,11 +171,15 @@ def bind_project(
     return BoundProject(manifest=manifest, root=root, state_dir=(root / ".state").resolve())
 
 
-def effective_installer_digest(env: dict[str, str], cwd: Path) -> str:
+def effective_installer_digest(
+    env: dict[str, str],
+    cwd: Path,
+    project_root: Path | None = None,
+) -> str:
     """Digest of the effective Striim installer inputs that participate in the working-copy key."""
     manifest_raw = (env.get("SLT_STRIIM_DEPS_MANIFEST") or "").strip()
     url_raw = (env.get("SLT_STRIIM_PACKAGES_URL") or "").strip()
-    teradata_raw = (env.get("SLT_TERADATA_JDBC") or "").strip()
+    teradata_raw = effective_teradata_opt_in(env, project_root)
     version_raw = (env.get("STRIIM_VERSION") or "").strip()
 
     parts: list[str] = []
@@ -139,8 +198,9 @@ def effective_installer_digest(env: dict[str, str], cwd: Path) -> str:
     else:
         parts.append("none")
 
-    if teradata_raw:
-        parts.append(f"teradata:{teradata_raw}")
+    # Normalize unset and "0" to the same disabled state; "1" or any other value gets its own key.
+    td_key = "0" if teradata_raw in ("", "0") else teradata_raw
+    parts.append(f"teradata:{td_key}")
 
     return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()
 
@@ -178,6 +238,15 @@ def check_framework_home_conflict(
                 )
 
 
+def check_lock_dir(env: dict[str, str], cwd: Path, protected_roots: list[Path]) -> None:
+    """Refuse an explicit ``SLT_LOCK_DIR`` that resolves inside protected launcher/working trees."""
+    if "SLT_LOCK_DIR" not in env:
+        return
+    raw = (env.get("SLT_LOCK_DIR") or "").strip()
+    target = resolve_against(raw, cwd) if raw else cwd.resolve()
+    check_not_protected(target, "SLT_LOCK_DIR", protected_roots)
+
+
 def check_state_dir_overrides(
     env: dict[str, str],
     cwd: Path,
@@ -198,6 +267,57 @@ def check_state_dir_overrides(
         )
 
 
+def check_write_locations(
+    env: dict[str, str],
+    cwd: Path,
+    bound: BoundProject | None,
+    protected_roots: list[Path],
+    *,
+    check_state_children: bool = True,
+) -> None:
+    """Validate effective framework write directories (including existing links below ``.state``
+    and ``SLT_LOCK_DIR``) before dispatch. Legitimate external targets stay allowed."""
+    check_lock_dir(env, cwd, protected_roots)
+    if bound is None:
+        return
+    check_not_protected(bound.root, "project root", protected_roots)
+    check_not_protected(bound.state_dir, "stateDir", protected_roots)
+    check_state_dir_overrides(env, cwd, bound.root, protected_roots)
+
+    if check_state_children:
+        raw_state = bound.root / ".state"
+        check_not_protected(raw_state, "stateDir", protected_roots)
+        for sub in _STATE_SUBPATHS:
+            cand = raw_state / sub
+            check_not_protected(cand, f"stateDir/{sub}", protected_roots)
+        # Also check existing immediate children under materialized services workspaces.
+        for tier in ("live", "integration"):
+            svc_tier = raw_state / "services" / tier
+            if svc_tier.is_dir():
+                try:
+                    for entry in svc_tier.iterdir():
+                        check_not_protected(
+                            entry, f"stateDir/services/{tier}/{entry.name}", protected_roots
+                        )
+                except OSError:
+                    pass
+
+    # Check default .local-evidence location when records aren't explicitly off.
+    raw_rec = (env.get("SLT_CASE_RECORDS") or "").strip()
+    if raw_rec.lower() not in _OFF_VALUES:
+        if raw_rec:
+            check_not_protected(resolve_against(raw_rec, cwd), "SLT_CASE_RECORDS", protected_roots)
+        else:
+            check_not_protected(
+                bound.root / ".local-evidence", ".local-evidence", protected_roots
+            )
+            check_not_protected(
+                bound.root / ".local-evidence" / "case-records",
+                "default SLT_CASE_RECORDS",
+                protected_roots,
+            )
+
+
 def resolve_case_records(
     env: dict[str, str],
     cwd: Path,
@@ -214,5 +334,6 @@ def resolve_case_records(
         check_not_protected(resolved, "SLT_CASE_RECORDS", protected_roots)
         return str(resolved)
     default = (project_root / ".local-evidence" / "case-records").resolve()
+    check_not_protected(project_root / ".local-evidence", ".local-evidence", protected_roots)
     check_not_protected(default, "default SLT_CASE_RECORDS", protected_roots)
     return str(default)

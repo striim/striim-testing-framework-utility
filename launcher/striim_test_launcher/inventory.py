@@ -23,7 +23,18 @@ _DRIVE_RE = re.compile(r"^[A-Za-z]:")
 # Closed census allowlist (paths the framework legitimately writes inside its own tree).
 _HARNESS_LOCK = "scripts/integration/java/.int-harness-build.lock"
 _HARNESS_TARGET_DIR = "scripts/integration/java/target"
-_HARNESS_JAR_RE = re.compile(r"^(?:original-)?inttest-harness.*\.jar$")
+_HARNESS_RESOURCES_PREFIX = "scripts/integration/java/src/main/resources/"
+_HARNESS_JAR_RE = re.compile(r"^(?:original-)?inttest-harness(?:-[A-Za-z0-9._-]+)?\.jar$")
+_HARNESS_SOURCES_RE = re.compile(r"^inttest-harness(?:-[A-Za-z0-9._-]+)?\.jar\.sources$")
+_HARNESS_ALLOWED_TARGET_SUBDIRS = frozenset({
+    "classes",
+    "test-classes",
+    "generated-sources",
+    "generated-test-sources",
+    "maven-archiver",
+    "maven-status",
+    "surefire-reports",
+})
 _STRIIM_DEPS_DIR = "scripts/live/services/striim/images/striim/deps"
 _STRIIM_DEB_RE = re.compile(r"^striim-(?:dbms|node|agent|samples)-[A-Za-z0-9._-]+-Linux\.deb$")
 _STRIIM_ALLOWED_THIRD_PARTY_DEPS = frozenset({
@@ -370,19 +381,50 @@ def extract_working_copy(bundle: ReleaseBundle, work_dir: Path) -> Path:
 
 
 def _is_allowed_generated_dir(rel: str) -> bool:
-    return rel == _HARNESS_TARGET_DIR or rel.startswith(_HARNESS_TARGET_DIR + "/")
+    if rel == _HARNESS_TARGET_DIR:
+        return True
+    if not rel.startswith(_HARNESS_TARGET_DIR + "/"):
+        return False
+    sub = rel[len(_HARNESS_TARGET_DIR) + 1 :]
+    top = sub.split("/", 1)[0]
+    return top in _HARNESS_ALLOWED_TARGET_SUBDIRS
 
 
-def _is_allowed_generated_file(rel: str) -> bool:
+def _allowed_target_resources(bundle: ReleaseBundle) -> frozenset[str]:
+    return frozenset(
+        path[len(_HARNESS_RESOURCES_PREFIX) :]
+        for path in bundle.entries
+        if path.startswith(_HARNESS_RESOURCES_PREFIX)
+    )
+
+
+def _is_allowed_generated_file(rel: str, allowed_resources: frozenset[str]) -> bool:
     if rel == _HARNESS_LOCK:
         return True
     if rel in _STRIIM_IDENTITY_FILES:
         return True
     if rel.startswith(_HARNESS_TARGET_DIR + "/"):
         sub = rel[len(_HARNESS_TARGET_DIR) + 1 :]
-        if sub.endswith(".jar"):
-            return "/" not in sub and bool(_HARNESS_JAR_RE.fullmatch(sub))
-        return True
+        if "/" not in sub:
+            if sub.lower().endswith(".jar"):
+                return bool(_HARNESS_JAR_RE.fullmatch(sub))
+            return bool(_HARNESS_SOURCES_RE.fullmatch(sub))
+        top, rest = sub.split("/", 1)
+        if rest.lower().endswith(".jar"):
+            return False
+        if top == "classes":
+            return rest.endswith(".class") or rest in allowed_resources
+        if top == "test-classes":
+            return rest.endswith(".class")
+        if top in ("generated-sources", "generated-test-sources"):
+            return rest.endswith(".java")
+        if top == "maven-archiver":
+            return rest == "pom.properties"
+        if top == "maven-status":
+            return rest.endswith(".lst")
+        if top == "surefire-reports":
+            return rest.endswith((".txt", ".xml"))
+        return False
     if rel.startswith(_STRIIM_DEPS_DIR + "/"):
         sub = rel[len(_STRIIM_DEPS_DIR) + 1 :]
         if "/" in sub:
@@ -409,6 +451,8 @@ def verify_working_copy(
 
     problems: list[str] = []
     seen_files: set[str] = set()
+    seen_inodes: dict[tuple[int, int], str] = {}
+    allowed_resources = _allowed_target_resources(bundle)
 
     def _scan(directory: Path, prefix: str) -> None:
         try:
@@ -439,16 +483,31 @@ def verify_working_copy(
             if not stat.S_ISREG(mode):
                 problems.append(f"non-regular file not allowed in working copy: {rel}")
                 continue
+            if st.st_nlink != 1:
+                problems.append(f"hard-linked file not allowed in working copy: {rel}")
+                continue
+            inode_key = (st.st_dev, st.st_ino)
+            if inode_key in seen_inodes:
+                problems.append(
+                    f"shared inode (hard link) not allowed in working copy: {rel} and {seen_inodes[inode_key]}"
+                )
+                continue
+            seen_inodes[inode_key] = rel
             inv = bundle.entries.get(rel)
             if inv is not None:
                 seen_files.add(rel)
                 if bool(mode & 0o111) != inv.executable:
                     problems.append(f"executable bit changed: {rel}")
                     continue
-                if sha256_file(Path(entry.path)) != inv.sha256:
+                try:
+                    digest = sha256_file(Path(entry.path))
+                except OSError as exc:
+                    problems.append(f"unreadable file in working copy: {rel}: {exc}")
+                    continue
+                if digest != inv.sha256:
                     problems.append(f"file modified (SHA-256 mismatch): {rel}")
                 continue
-            if allow_generated and _is_allowed_generated_file(rel):
+            if allow_generated and _is_allowed_generated_file(rel, allowed_resources):
                 continue
             problems.append(f"unexpected file in working copy: {rel}")
 

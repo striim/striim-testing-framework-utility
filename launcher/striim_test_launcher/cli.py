@@ -1,15 +1,17 @@
 """``striim-test`` pip launcher CLI and maintenance entry points."""
 from __future__ import annotations
 
+import json
 import os
 import sys
+import time
 from pathlib import Path
 from typing import Callable
 
 from striim_test_launcher import data_dir as default_data_dir, package_root, release_version
+from striim_test_launcher._child_bootstrap import BOOTSTRAP_ENV
 from striim_test_launcher.errors import CONFIG, OK, LauncherError
 from striim_test_launcher.inventory import extract_working_copy, load_bundle, verify_working_copy
-from striim_test_launcher.lease import WorkingCopyLease, lease_timeout
 from striim_test_launcher.platform_paths import (
     check_python_version,
     check_supported_platform,
@@ -21,15 +23,16 @@ from striim_test_launcher.project_binding import (
     bind_project,
     check_framework_home_conflict,
     check_not_protected,
-    check_state_dir_overrides,
+    check_write_locations,
     effective_installer_digest,
+    effective_teradata_opt_in,
     resolve_against,
     resolve_case_records,
 )
 
-_FRAMEWORK_COMMANDS = ("list", "run", "doctor", "fetch")
 _ALL_COMMANDS = ("list", "run", "doctor", "fetch", "service", "ledger", "preflight")
 _HELP_FLAGS = frozenset({"-h", "--help"})
+_MAX_KEY_REACQUIRES = 4
 
 _TOP_HELP = """usage: striim-test [-h] [--version] {list,run,doctor,fetch,service,ledger,preflight} ...
 
@@ -158,38 +161,6 @@ def _build_pythonpath(work_dir: Path, existing: str | None) -> str:
     return os.pathsep.join(parts)
 
 
-def _prepare_child_env(
-    base_env: dict[str, str],
-    work_dir: Path,
-    bound: BoundProject | None,
-    *,
-    cwd: Path,
-    protected_roots: list[Path],
-    bind_state_dir: bool,
-) -> dict[str, str]:
-    check_framework_home_conflict(
-        base_env, cwd, bound.root if bound is not None else None, work_dir
-    )
-    child = dict(base_env)
-    child["PYTHONDONTWRITEBYTECODE"] = "1"
-    child["PYTHONPATH"] = _build_pythonpath(work_dir, base_env.get("PYTHONPATH"))
-    child["SLT_FRAMEWORK_HOME"] = str(work_dir.resolve())
-
-    if bound is not None:
-        check_not_protected(bound.root, "project root", protected_roots)
-        check_not_protected(bound.state_dir, "stateDir", protected_roots)
-        check_state_dir_overrides(base_env, cwd, bound.root, protected_roots)
-        child["SLT_PROJECT_ROOT"] = str(bound.root)
-        child["GOLD_TARGETS"] = str(bound.manifest)
-        child["SLT_CASE_RECORDS"] = resolve_case_records(
-            base_env, cwd, bound.root, protected_roots
-        )
-        if bind_state_dir:
-            bound.state_dir.mkdir(parents=True, exist_ok=True)
-            child["SLT_STATE_DIR"] = str(bound.state_dir)
-    return child
-
-
 def _parse_maintenance(
     command: str,
     rest: list[str],
@@ -227,6 +198,111 @@ def _parse_maintenance(
     raise LauncherError(f"unknown command: {command!r}")
 
 
+def _resolve_plan(
+    command: str,
+    rest: list[str],
+    base_env: dict[str, str],
+    caller_cwd: Path,
+    bundle,
+    bundle_dir: Path,
+    platform: str | None,
+):
+    """Resolve manifest, working-copy key, target module/argv, protected roots, and validate inputs."""
+    if command in ("list", "run", "doctor"):
+        raw_targets, _ = _extract_option(rest, "targets", remove=False)
+        bound: BoundProject | None = bind_project(raw_targets, base_env, caller_cwd)
+        _, forwarded = _extract_option(
+            rest, "targets", remove=False, replace_with=str(bound.manifest)
+        )
+        key_dir: Path | str = bound.root
+        installer_digest = effective_installer_digest(base_env, caller_cwd, bound.root)
+        teradata_opt_in = effective_teradata_opt_in(base_env, bound.root)
+    elif command in ("service", "ledger", "preflight"):
+        raw_targets, rest_no_targets = _extract_option(rest, "targets", remove=True)
+        bound = bind_project(raw_targets, base_env, caller_cwd)
+        forwarded = rest_no_targets
+        key_dir = bound.root
+        installer_digest = effective_installer_digest(base_env, caller_cwd, bound.root)
+        teradata_opt_in = effective_teradata_opt_in(base_env, bound.root)
+    else:
+        bound = None
+        forwarded = list(rest)
+        key_dir = "_fetch"
+        installer_digest = effective_installer_digest({}, caller_cwd, None)
+        teradata_opt_in = ""
+
+    key = project_key(key_dir, bundle.release_digest, installer_digest)
+    rel_dir, work_dir, lease_file = working_copy_paths(
+        bundle.version,
+        bundle.release_digest,
+        key,
+        base_env,
+        platform=platform,
+    )
+    protected_roots = [work_dir, rel_dir, package_root(), bundle_dir]
+
+    if command == "fetch":
+        raw_dest, _ = _extract_option(forwarded, "destination", remove=False)
+        if raw_dest:
+            check_not_protected(
+                resolve_against(raw_dest, caller_cwd), "--destination", protected_roots
+            )
+
+    if command in ("service", "ledger", "preflight"):
+        target_module, module_argv = _parse_maintenance(
+            command, forwarded, caller_cwd, protected_roots
+        )
+    else:
+        target_module = "striim_test"
+        module_argv = [command, *forwarded]
+
+    check_framework_home_conflict(
+        base_env, caller_cwd, bound.root if bound is not None else None, work_dir
+    )
+    check_write_locations(
+        base_env,
+        caller_cwd,
+        bound,
+        protected_roots,
+        check_state_children=(bound is not None),
+    )
+
+    child_env = dict(base_env)
+    child_env["PYTHONDONTWRITEBYTECODE"] = "1"
+    child_env["PYTHONPATH"] = _build_pythonpath(work_dir, base_env.get("PYTHONPATH"))
+    child_env["SLT_FRAMEWORK_HOME"] = str(work_dir.resolve())
+    if bound is not None:
+        child_env["SLT_PROJECT_ROOT"] = str(bound.root)
+        child_env["GOLD_TARGETS"] = str(bound.manifest)
+        child_env["SLT_CASE_RECORDS"] = resolve_case_records(
+            base_env, caller_cwd, bound.root, protected_roots
+        )
+        if command in ("run", "list", "service", "ledger", "preflight"):
+            child_env["SLT_STATE_DIR"] = str(bound.state_dir)
+
+    bootstrap_spec = {
+        "command": command,
+        "cwd": str(caller_cwd),
+        "manifest": str(bound.manifest) if bound is not None else None,
+        "module": target_module,
+        "moduleArgv": module_argv,
+        "protectedRoots": [str(p.resolve()) for p in protected_roots],
+        "teradataOptIn": teradata_opt_in,
+    }
+    child_env[BOOTSTRAP_ENV] = json.dumps(bootstrap_spec, sort_keys=True)
+
+    return {
+        "bound": bound,
+        "child_env": child_env,
+        "forwarded": forwarded,
+        "key": key,
+        "lease_file": lease_file,
+        "module_argv": module_argv,
+        "target_module": target_module,
+        "work_dir": work_dir,
+    }
+
+
 def launch(
     argv: list[str],
     *,
@@ -237,7 +313,7 @@ def launch(
     platform: str | None = None,
     python_version=None,
 ) -> int:
-    """Validate, lease, extract/verify, bind project, and launch the target module."""
+    """Validate, lease, recheck under lease, extract/verify, and launch the target module."""
     check_supported_platform(
         platform=platform,
         os_name="nt" if (platform or "").startswith("win") else os.name,
@@ -263,91 +339,73 @@ def launch(
         print(_SUB_HELP[command], end="")
         return OK
 
+    # Deferred POSIX import so native Windows fails cleanly at check_supported_platform above.
+    from striim_test_launcher.lease import WorkingCopyLease, lease_timeout, supervise_child
+
     base_env = dict(os.environ if env is None else env)
     caller_cwd = Path.cwd().resolve() if cwd is None else Path(cwd).resolve()
     bundle_dir = default_data_dir() if data_dir is None else Path(data_dir).resolve()
     bundle = load_bundle(bundle_dir)
 
-    requires_project = command != "fetch"
-    if command in ("list", "run", "doctor"):
-        raw_targets, _ = _extract_option(rest, "targets", remove=False)
-        bound: BoundProject | None = bind_project(raw_targets, base_env, caller_cwd)
-        _, forwarded = _extract_option(
-            rest, "targets", remove=False, replace_with=str(bound.manifest)
+    # Fast early validation before potentially waiting on a busy lease.
+    plan = _resolve_plan(command, rest, base_env, caller_cwd, bundle, bundle_dir, platform)
+    deadline = time.monotonic() + lease_timeout(base_env)
+
+    lease_obj = None
+    for _attempt in range(_MAX_KEY_REACQUIRES):
+        remaining = max(0.0, deadline - time.monotonic())
+        lease_obj = WorkingCopyLease.acquire(
+            plan["lease_file"],
+            plan["work_dir"],
+            timeout=remaining,
+            command=[command, *plan["forwarded"]],
         )
-        key_dir: Path | str = bound.root
-        installer_digest = effective_installer_digest(base_env, caller_cwd)
-    elif command in ("service", "ledger", "preflight"):
-        raw_targets, rest_no_targets = _extract_option(rest, "targets", remove=True)
-        bound = bind_project(raw_targets, base_env, caller_cwd)
-        forwarded = rest_no_targets
-        key_dir = bound.root
-        installer_digest = effective_installer_digest(base_env, caller_cwd)
-    else:
-        # fetch: no project manifest required (creates a new example project directory).
-        bound = None
-        forwarded = list(rest)
-        key_dir = "_fetch"
-        installer_digest = effective_installer_digest({}, caller_cwd)
-
-    key = project_key(key_dir, bundle.release_digest, installer_digest)
-    rel_dir, work_dir, lease_file = working_copy_paths(
-        bundle.version,
-        bundle.release_digest,
-        key,
-        base_env,
-        platform=platform,
-    )
-    protected_roots = [work_dir, rel_dir, package_root(), bundle_dir]
-
-    if command == "fetch":
-        raw_dest, _ = _extract_option(forwarded, "destination", remove=False)
-        if raw_dest:
-            check_not_protected(
-                resolve_against(raw_dest, caller_cwd), "--destination", protected_roots
+        try:
+            # Recheck ALL bound inputs under the lease before verification or dispatch.
+            fresh = _resolve_plan(
+                command, rest, base_env, caller_cwd, bundle, bundle_dir, platform
             )
-
-    if command in ("service", "ledger", "preflight"):
-        module, module_args = _parse_maintenance(command, forwarded, caller_cwd, protected_roots)
-        child_argv = [sys.executable, "-P", "-m", module, *module_args]
-        bind_state_dir = True
+            if fresh["key"] != plan["key"]:
+                lease_obj.release()
+                lease_obj = None
+                plan = fresh
+                if time.monotonic() >= deadline:
+                    raise LauncherError(
+                        "working-copy inputs changed while waiting for the lease and the "
+                        "lease timeout expired before the new working copy could be acquired"
+                    )
+                continue
+            plan = fresh
+            break
+        except BaseException:
+            lease_obj.release()
+            raise
     else:
-        child_argv = [sys.executable, "-P", "-m", "striim_test", command, *forwarded]
-        bind_state_dir = False
+        raise LauncherError(
+            "working-copy inputs changed repeatedly while acquiring the exclusive lease"
+        )
 
-    # Validate environment conflicts and path containment before acquiring the lease or extracting.
-    child_env = _prepare_child_env(
-        base_env,
-        work_dir,
-        bound,
-        cwd=caller_cwd,
-        protected_roots=protected_roots,
-        bind_state_dir=False,
-    )
-
-    timeout = lease_timeout(base_env)
-    lease = WorkingCopyLease.acquire(
-        lease_file, work_dir, timeout=timeout, command=[command, *forwarded]
-    )
     try:
+        work_dir = plan["work_dir"]
         if not work_dir.exists() and not work_dir.is_symlink():
             extract_working_copy(bundle, work_dir)
         else:
             verify_working_copy(work_dir, bundle, allow_generated=True)
 
-        if bind_state_dir and bound is not None:
-            bound.state_dir.mkdir(parents=True, exist_ok=True)
-            child_env["SLT_STATE_DIR"] = str(bound.state_dir)
+        if exec_fn is not None:
+            # Test seam: expose the direct clone module argv and prepared environment.
+            bound = plan["bound"]
+            if bound is not None and command in ("run", "list", "service", "ledger", "preflight"):
+                bound.state_dir.mkdir(parents=True, exist_ok=True)
+            direct_argv = [sys.executable, "-P", "-m", plan["target_module"], *plan["module_argv"]]
+            res = exec_fn(sys.executable, direct_argv, plan["child_env"])
+            lease_obj.release()
+            return OK if res is None else int(res)
 
-        lease.prepare_for_exec()
-        if exec_fn is None:
-            os.execve(sys.executable, child_argv, child_env)
-            return OK  # unreachable
-        res = exec_fn(sys.executable, child_argv, child_env)
-        lease.release()
-        return OK if res is None else int(res)
+        bootstrap_argv = [sys.executable, "-P", "-m", "striim_test_launcher._child_bootstrap"]
+        return supervise_child(bootstrap_argv, plan["child_env"], lease_obj)
     except BaseException:
-        lease.release()
+        lease_obj.release()
         raise
 
 
