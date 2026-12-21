@@ -13,6 +13,7 @@ services:
       # Also in vertica-eon/compose.yaml (EON_S3_ACCESS_KEY, EON_S3_SECRET_KEY): change both.
       MINIO_ROOT_USER: minioadmin
       MINIO_ROOT_PASSWORD: minioadmin-test
+    cpus: ${SLT_MINIO_CPUS:-0.5}
     mem_limit: ${SLT_MINIO_MEM_LIMIT:-512m}
     # Both lines: this machine and its containers (vertica-eon reaches MinIO through
     # host.docker.internal), as the other services publish (docs/SETTINGS.md, SLT_BIND_ADDRESS).

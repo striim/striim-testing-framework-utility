@@ -491,6 +491,9 @@ the last release; the release makes it that version's entry.
 
 **Checks and fixes**
 
+- **MinIO has a CPU limit.** `SLT_MINIO_CPUS` / `INT_MINIO_CPUS`, default `0.5` like gcs, so a
+  project that totals its services' limits counts it.
+
 - **Live failures after an OP-loader recovery restart are reported as downstream of it.** When an
   `exclusive` serial run restarted the app nodes to clear a poisoned OP class loader and the
   cluster did not come back, every later case failed on its own with `ConnectionResetError`. The
