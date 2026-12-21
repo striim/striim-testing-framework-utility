@@ -10,12 +10,13 @@ the last release; the release makes it that version's entry.
 - **Pip-installable `striim-test` CLI launcher wheel.** Teams running tests from their own consumer
   repository can install a released launcher wheel (`pip install "striim-testing-framework-utility==<version>"`)
   instead of maintaining a framework clone alongside their repo. Each release unpacks its verified
-  payload into a per-project working copy under the user data directory, keeps versions side by side
-  across upgrades and uninstalls, binds Striim via `.env` (`STRIIM_URL`) or a shell-exported
-  `SLT_STRIIM_DEPS_MANIFEST` (Docker mode), and adds `striim-test repair` (fresh generation beside a
-  modified copy) and `striim-test cleanup [--dry-run]` (removes unused old generations, old releases
-  and staging dirs while skipping leased and container-referenced trees). Clone mode (`pip install -e`)
-  is unchanged.
+  payload into a per-project working copy under the user data directory (reused and re-verified on
+  subsequent launches), keeps versions side by side across upgrades and uninstalls, binds Striim via
+  `.env` (`STRIIM_URL`) or a shell-exported `SLT_STRIIM_DEPS_MANIFEST` (Docker mode), and adds
+  `striim-test repair` (fresh generation beside a modified copy, including `--fetch`) and
+  report-only `striim-test cleanup` (lists old generations, old releases and staging dirs with
+  sizes, lease status, Docker container references and manual removal instructions without deleting
+  files). Clone mode (`pip install -e`) is unchanged.
 
 **Breaking changes and changed behaviour**
 

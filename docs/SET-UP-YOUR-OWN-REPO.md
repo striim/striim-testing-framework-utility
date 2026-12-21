@@ -295,22 +295,33 @@ Python 3.12+ virtual environment from a released wheel:
 ```
 python3 -m venv .venv && . .venv/bin/activate
 pip install "striim-testing-framework-utility==<version>"
+test -f .env || cp .env.example .env   # initialize .env without overwriting an existing one
 ```
 
-Each launch unpacks the wheel's verified framework payload into a per-project working copy under
+The first launch unpacks the wheel's verified framework payload into a per-project working copy under
 `${XDG_DATA_HOME:-~/.local/share}/striim-test/<version>+<digest>/` on Linux (or
 `~/Library/Application Support/striim-test/<version>+<digest>/` on macOS) and runs the framework's
-own CLI inside it.
+own CLI inside it. Subsequent launches reuse that working copy after re-verifying every shipped file
+and revalidating generated outputs.
 
-### Configure Striim
+### Configure `.env` and Striim
+
+Live runs require ownership settings in `.env` (already in `.env.example` for a fresh consumer
+template). For a shared stack, keep:
+
+```
+SLT_INFRA_OWNERSHIP=shared
+SLT_KEEP_SERVICES=1
+```
 
 No Striim software is bundled in the wheel. Choose one source:
 
 - **Native mode (your own Striim server):** set `STRIIM_URL`, `STRIIM_USER` and `STRIIM_PASS` in
-  your project's `.env`.
-- **Docker mode:** export `SLT_STRIIM_DEPS_MANIFEST` **in your shell** (never in `.env`), pointing
-  to your `deps-manifest.json`, along with your Striim license settings (`COMPANY_NAME`,
-  `CLUSTER_NAME`, `PRODUCT_KEY`, `LICENCE_KEY`) in your shell or `machine.env`
+  your project's `.env` alongside `SLT_INFRA_OWNERSHIP=shared` and `SLT_KEEP_SERVICES=1`.
+- **Docker mode:** keep `SLT_INFRA_OWNERSHIP=shared` and `SLT_KEEP_SERVICES=1` in `.env`, and
+  export `SLT_STRIIM_DEPS_MANIFEST` **in your shell** (never in `.env`), pointing to your
+  `deps-manifest.json`, along with your Striim license settings (`COMPANY_NAME`, `CLUSTER_NAME`,
+  `PRODUCT_KEY`, `LICENCE_KEY`) in your shell or `machine.env`
   ([RUN-YOUR-FIRST-TEST.md](RUN-YOUR-FIRST-TEST.md#3b-docker-mode)):
 
 ```bash
@@ -345,6 +356,7 @@ striim-test preflight --targets gold-targets.yaml --teardown
 
   ```
   striim-test repair --targets gold-targets.yaml
+  striim-test repair --fetch            # for the fetch working copy
   ```
 
   This acquires the exclusive working-copy lease and builds a fresh verified generation beside the
@@ -353,18 +365,20 @@ striim-test preflight --targets gold-targets.yaml --teardown
 - **Side-by-side upgrades:** every release lives in its own `<version>+<digest>/` directory.
   Installing a newer version, upgrading (`pip install --upgrade ...`), or uninstalling never removes
   an older working copy, so running or stopped containers keep their bind mounts.
-- **Cleanup (`striim-test cleanup`):** reclaim old generations, older release working copies and
-  aborted staging directories once containers referencing them are gone:
+- **Inspect old working copies (`striim-test cleanup`):** in this release `striim-test cleanup` is
+  **report-only** — it never deletes files, never changes permissions and never modifies anything on
+  disk (`--dry-run` is accepted as a no-op alias):
 
   ```
-  striim-test cleanup --dry-run   # list what would be removed and what would be skipped
-  striim-test cleanup             # remove unused trees inside the launcher data directory
+  striim-test cleanup
   ```
 
-  `cleanup` skips any tree that currently holds an active lease or is referenced by a running **or
-  stopped** Docker container. If Docker is unreachable or the `docker` CLI is missing or fails,
-  `cleanup` deletes **nothing** and exits 2. It never touches project state or anything outside the
-  launcher's data directory.
+  It lists old releases, old generations and staging directories under the launcher data directory,
+  showing each entry's size, non-blocking lease status and best-effort Docker container reference
+  status (running or stopped, or `unknown` when Docker is unavailable), and prints how to remove
+  unused directories by hand. Stopping containers alone leaves stopped container bind-mount
+  references behind; remove those containers (`docker rm` or `docker compose down`) before deleting
+  an old working copy.
 
 ### Need to import or edit the framework?
 
@@ -381,9 +395,12 @@ pip install -e "git+https://github.com/striim/striim-testing-framework-utility.g
 - **CLI scope only:** direct Python imports of `livetest`, `inttest` or `striim_test` require the
   editable git install above.
 - **Explicit manifest and state dir:** `--targets` or `GOLD_TARGETS` is required, and
-  `gold-targets.yaml` must set `stateDir: .state` literally.
+  `gold-targets.yaml` must set `stateDir: .state` literally. Project state, records and evidence
+  paths must stay outside the launcher data directory across all releases.
 - **One active run per working copy:** an exclusive lease covers each project's working copy from
-  verification until the last child exits. For concurrent runs of the same project, use separate
+  before verification until the CLI and spawned pytest/runner children exit. A user-authored runner
+  that closes unknown inherited file descriptors, or a detached descendant that outlives its runner,
+  releases the lease when the runner exits. For concurrent runs of the same project, use separate
   project directories or lanes.
 - **Docker mode is manifest-only:** export `SLT_STRIIM_DEPS_MANIFEST` in the shell (no Striim
   installers are bundled and no S3 download runs). As in a clone, an unmanaged Striim already

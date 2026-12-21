@@ -12,11 +12,14 @@ past it. [RELEASE-NOTES.md](../RELEASE-NOTES.md) lists every change.
 When using the released launcher wheel (`pip install "striim-testing-framework-utility==<version>"`),
 each release unpacks into its own versioned directory under
 `${XDG_DATA_HOME:-~/.local/share}/striim-test/<version>+<digest>/` on Linux
-(`~/Library/Application Support/striim-test/...` on macOS). Upgrading or uninstalling the wheel
-never removes an older version's working copy so running or stopped containers keep their bind
-mounts. After stopping containers that used an older release, run `striim-test cleanup --dry-run`
-and `striim-test cleanup` to reclaim old releases, old repaired generations and staging directories.
-Clone installs (`pip install -e`) are unaffected.
+(`~/Library/Application Support/striim-test/...` on macOS) and reuses it on later launches after
+re-verification. Upgrading or uninstalling the wheel never removes an older version's working copy
+so running or stopped containers keep their bind mounts. Note that stopping containers alone leaves
+stopped container bind-mount references behind; remove those containers (`docker rm` or
+`docker compose down`) before removing an old working copy. In this release `striim-test cleanup` is
+report-only: it lists old releases, old generations and staging directories with their sizes, lease
+status and Docker references (running or stopped) and prints how to remove unused directories by
+hand. Clone installs (`pip install -e`) are unaffected.
 
 ### Unknown keys in assertion specs (breaking)
 

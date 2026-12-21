@@ -48,15 +48,18 @@ maintaining a framework checkout alongside your repo:
 ```
 python3 -m venv .venv && . .venv/bin/activate     # python3 must be 3.12 or later
 pip install "striim-testing-framework-utility==<version>"
+test -f .env || cp .env.example .env              # initialize .env without overwriting an existing one
 ```
 
-No Striim software is bundled in the wheel. Supply Striim in one of two ways:
+In `.env`, keep the live ownership settings for a shared stack (`SLT_INFRA_OWNERSHIP=shared` and
+`SLT_KEEP_SERVICES=1`), and supply Striim (no Striim software is bundled in the wheel):
 
 - **Native mode (your own Striim server):** set `STRIIM_URL`, `STRIIM_USER` and `STRIIM_PASS` in
-  your project's `.env`.
-- **Docker mode:** export `SLT_STRIIM_DEPS_MANIFEST=/path/to/deps-manifest.json` **in your shell**
-  (not in `.env`), together with your Striim license settings (`COMPANY_NAME`, `CLUSTER_NAME`,
-  `PRODUCT_KEY`, `LICENCE_KEY`) in your shell or `machine.env`
+  your project's `.env` alongside `SLT_INFRA_OWNERSHIP=shared` and `SLT_KEEP_SERVICES=1`.
+- **Docker mode:** keep `SLT_INFRA_OWNERSHIP=shared` and `SLT_KEEP_SERVICES=1` in `.env`, and
+  export `SLT_STRIIM_DEPS_MANIFEST=/path/to/deps-manifest.json` **in your shell** (not in `.env`),
+  together with your Striim license settings (`COMPANY_NAME`, `CLUSTER_NAME`, `PRODUCT_KEY`,
+  `LICENCE_KEY`) in your shell or `machine.env`
   ([docs/RUN-YOUR-FIRST-TEST.md](docs/RUN-YOUR-FIRST-TEST.md#3b-docker-mode)).
 
 Then check and run your suite:
@@ -66,18 +69,23 @@ striim-test doctor --targets gold-targets.yaml
 striim-test run --targets gold-targets.yaml
 ```
 
-The pip launcher unpacks the verified framework payload into a per-project working copy under
+The first launch unpacks the verified framework payload into a per-project working copy under
 `${XDG_DATA_HOME:-~/.local/share}/striim-test/<version>+<digest>/` on Linux
-(`~/Library/Application Support/striim-test/...` on macOS) and verifies it before each launch:
+(`~/Library/Application Support/striim-test/...` on macOS). Later launches reuse that working copy
+after re-verifying every shipped file and revalidating generated outputs:
 
-- **Repair a modified working copy:** `striim-test repair --targets gold-targets.yaml` builds a fresh
-  generation beside the old one without editing in place or touching `.state/`.
+- **Repair an altered working copy:** `striim-test repair --targets gold-targets.yaml` (or
+  `striim-test repair --fetch` for the `fetch` working copy) builds a fresh generation beside the
+  old one without editing in place or touching `.state/`.
 - **Upgrade side by side:** each release gets its own versioned directory; installing, upgrading or
-  uninstalling never removes an older working copy (containers may still bind-mount it).
-- **Reclaim old working copies:** `striim-test cleanup --dry-run` lists old generations, old
-  releases and staging directories that can go; `striim-test cleanup` removes them, skipping any
-  tree that is leased or referenced by a running or stopped Docker container, and deleting nothing
-  if Docker is unreachable.
+  uninstalling never removes an older working copy (running or stopped containers may still
+  bind-mount it).
+- **Inspect old working copies (`striim-test cleanup`):** `striim-test cleanup` is **report-only**
+  in this release (never deletes or modifies files; `--dry-run` is an accepted no-op alias). It
+  lists old releases, old generations and staging directories with their sizes, non-blocking lease
+  status and best-effort Docker container references (running or stopped, or `unknown` when Docker
+  is unavailable), and prints how to remove unused directories by hand once containers referencing
+  them are removed (`docker rm` or `docker compose down`).
 
 **Need to import `livetest`/`inttest` from Python or edit the framework?** Use an editable git
 install instead:
@@ -88,11 +96,13 @@ pip install -e "git+https://github.com/striim/striim-testing-framework-utility.g
 
 **Known limits (pip wheel mode):** CLI-only scope (direct `import livetest`/`inttest` is not
 supported); `--targets` or `GOLD_TARGETS` with literal `stateDir: .state` is required; one active
-run per project working copy (exclusive lease — use separate project directories for parallel runs
-of the same project); Docker mode uses a shell-exported `SLT_STRIIM_DEPS_MANIFEST` (and an unmanaged
-Striim already answering at the default endpoint is reused as native, as in a clone); external path
-overrides (`SLT_SERVICES_DIR`, `servicesRoots`) are caller-owned; native Windows is unsupported
-(exits 2 — use Linux, WSL2 or macOS). See
+run per project working copy (exclusive lease covering the CLI and spawned pytest/runner children;
+a user runner that closes inherited descriptors or spawns a detached descendant that outlives the
+runner releases the lease when the runner exits — use separate project directories for parallel
+runs of the same project); Docker mode uses a shell-exported `SLT_STRIIM_DEPS_MANIFEST` (and an
+unmanaged Striim already answering at the default endpoint is reused as native, as in a clone);
+external path overrides (`SLT_SERVICES_DIR`, `servicesRoots`) are caller-owned; native Windows is
+unsupported (exits 2 — use Linux, WSL2 or macOS). See
 [docs/SET-UP-YOUR-OWN-REPO.md](docs/SET-UP-YOUR-OWN-REPO.md#install-with-pip) for the full guide.
 
 ## The samples
