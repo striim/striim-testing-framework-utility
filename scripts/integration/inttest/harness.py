@@ -41,21 +41,13 @@ def _sha256_file(path: Path) -> str:
 
 
 def _release_stamped_tree(repo_root: Path) -> bool:
-    """True when ``scripts/live/livetest/_provenance.py`` carries a release stamp."""
-    prov = repo_root / "scripts/live/livetest/_provenance.py"
-    if prov.is_symlink() or not prov.is_file():
-        return False
+    """True iff ``repo_root`` is a launcher-verified release working copy (delegates to
+    ``livetest.striim_provision.is_verified_release_tree`` so all framework surfaces share one rule)."""
     try:
-        import ast
-        tree = ast.parse(prov.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, SyntaxError):
+        from livetest import striim_provision as _sp
+    except ImportError:
         return False
-    values = {}
-    for node in tree.body:
-        if (isinstance(node, ast.Assign) and len(node.targets) == 1
-                and isinstance(node.targets[0], ast.Name) and isinstance(node.value, ast.Constant)):
-            values[node.targets[0].id] = node.value.value
-    return values.get("BUILT_FROM") == "release" and values.get("DIRTY") is False
+    return _sp.is_verified_release_tree(repo_root)
 
 
 def _shipped_driver_digests(repo_root: Path) -> dict[str, str]:
@@ -95,8 +87,12 @@ def _extra_jars() -> list:
     if deps.is_dir():
         candidates = sorted(deps.glob("terajdbc-*.jar")) + sorted(deps.glob("vertica-jdbc-*.jar"))
         if _release_stamped_tree(repo_root):
+            from livetest import striim_provision as _sp
+            td_allowed = _sp.teradata_jdbc_opted_in()
             shipped = _shipped_driver_digests(repo_root)
             for j in candidates:
+                if j.name.startswith("terajdbc-") and not td_allowed:
+                    continue
                 expected = shipped.get(j.name)
                 if expected and not j.is_symlink() and j.is_file() and _sha256_file(j) == expected:
                     jars.append(str(j))
@@ -271,14 +267,38 @@ def _build_harness_jar() -> Path:
             f"harness build succeeded but no unambiguous inttest-harness-*.jar found in "
             f"{_JAVA_DIR / 'target'} (found: {[p.name for p in built]})")
     if release_mode:
+        target_dir = _JAVA_DIR / "target"
+        jar = built[0]
+        expected_name = _expected_jar_name()
+        if jar.is_symlink() or not jar.is_file():
+            shutil.rmtree(target_dir, ignore_errors=True)
+            raise HarnessError(f"harness build produced non-regular jar: {jar}")
+        if expected_name is not None and jar.name != expected_name:
+            shutil.rmtree(target_dir, ignore_errors=True)
+            raise HarnessError(
+                f"harness build produced unexpected jar {jar.name!r} (expected {expected_name!r})"
+            )
+        sources_after = _sources()
+        if _source_names(sources_after) != src_names or _source_digest(sources_after) != src_digest:
+            shutil.rmtree(target_dir, ignore_errors=True)
+            raise HarnessError(
+                "harness sources changed during mvn package; discarded inconsistent build"
+            )
         record = {
-            "jarName": built[0].name,
-            "jarSha256": _sha256_file(built[0]),
+            "jarName": jar.name,
+            "jarSha256": _sha256_file(jar),
             "schemaVersion": 1,
             "sources": src_names,
             "sourcesSha256": src_digest,
         }
-        _source_record(built[0]).write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        rec_path = _source_record(jar)
+        if rec_path.is_symlink():
+            shutil.rmtree(target_dir, ignore_errors=True)
+            raise HarnessError(f"refusing to write harness source record through symlink: {rec_path}")
+        rec_path.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        if _is_stale(jar):
+            shutil.rmtree(target_dir, ignore_errors=True)
+            raise HarnessError("harness jar failed post-build revalidation; discarded")
     else:
         _source_record(built[0]).write_text("\n".join(src_names) + "\n")
     return built[0]

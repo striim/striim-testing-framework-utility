@@ -746,6 +746,21 @@ def _resolve_striim(config):
     if _slt_why:
         return _fail(_slt_why)
     native_only = paths.parse_flag("SLT_STRIIM_NATIVE_ONLY", paths.setting("SLT_STRIIM_NATIVE_ONLY"))
+    explicit_striim_url = (paths.setting("STRIIM_URL") or "").strip()
+    if not _sp._in_checkout():
+        bound_mode = (os.environ.get("_STRIIM_TEST_BOUND_MODE") or "").strip()
+        if bound_mode == "docker" and explicit_striim_url:
+            return _hard_fail("STRIIM_URL appeared after Docker mode was bound; retry")
+        if bound_mode == "native":
+            bound_url = (os.environ.get("_STRIIM_TEST_BOUND_STRIIM_URL") or "").strip()
+            if explicit_striim_url != bound_url:
+                return _hard_fail("STRIIM_URL changed after native mode was bound; retry")
+        if native_only and not explicit_striim_url:
+            return _hard_fail("SLT_STRIIM_NATIVE_ONLY=1 requires STRIIM_URL in a released framework")
+        if not native_only and not explicit_striim_url and (os.environ.get("_STRIIM_TEST_SOURCE_BINDING") or "").strip():
+            _bind_err = _sp.ensure_release_striim_source()
+            if _bind_err:
+                return _hard_fail(_bind_err)
     if native_only and tryouts:
         return _hard_fail(f"{_tryout.TRYOUT_ENV} needs the Docker cluster, and SLT_STRIIM_NATIVE_ONLY=1 uses "
                           f"only the Striim at STRIIM_URL")
@@ -790,6 +805,12 @@ def _resolve_striim(config):
                     if not _provision(rel):
                         return None
                     provisioned = True
+            elif not native_only and not explicit_striim_url and not _sp._in_checkout():
+                return _fail(
+                    f"Docker mode (STRIIM_URL unset) in a released framework cannot adopt an "
+                    f"unmanaged Striim answering at {url}; stop what is on that port, or set "
+                    f"STRIIM_URL={url} to run in native mode"
+                )
             else:
                 # Native (a local Striim outside Docker) IS the STRIIM_HOME install, so it is
                 # consistent with the detected version by construction — nothing to redeploy.

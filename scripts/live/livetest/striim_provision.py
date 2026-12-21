@@ -116,10 +116,20 @@ def load_striim_deps_manifest(path=None, env=None) -> tuple:
         path = raw
     mpath = Path(path).expanduser()
     try:
-        text = mpath.read_text(encoding="utf-8")
+        raw_bytes = mpath.read_bytes()
+        text = raw_bytes.decode("utf-8")
     except (OSError, UnicodeDecodeError) as exc:
         raise StriimDepsError(
             f"cannot read Striim deps manifest {mpath}: {exc.__class__.__name__}") from exc
+    if is_verified_release_tree(_repo_root()):
+        bound_path = (e.get("_STRIIM_TEST_BOUND_MANIFEST_PATH") or "").strip()
+        bound_sha = (e.get("_STRIIM_TEST_BOUND_MANIFEST_SHA256") or "").strip().lower()
+        if bound_path and mpath.resolve() != Path(bound_path).resolve():
+            raise StriimDepsError(
+                f"Striim deps manifest path {mpath} differs from launcher-bound manifest {bound_path}")
+        if bound_sha and hashlib.sha256(raw_bytes).hexdigest() != bound_sha:
+            raise StriimDepsError(
+                f"Striim deps manifest {mpath} bytes changed after launcher binding; retry")
     try:
         data = json.loads(text)
     except ValueError as exc:
@@ -312,6 +322,7 @@ def _verified_sources(manifest=None, version=_DEFAULT_STRIIM_VERSION, env=None,
     matches}). A source whose staged copy already matches its digest is not re-hashed: the staged
     bytes are what gets built. Every other source is hashed before anything is copied."""
     ddir, expected = load_striim_deps_manifest(manifest, env)
+    shipped = shipped_dep_digests() if is_verified_release_tree(_repo_root()) else {}
     sources, already = {}, set()
     for name in (_required_deps(version) if names is None else names):
         if name not in expected:
@@ -319,6 +330,10 @@ def _verified_sources(manifest=None, version=_DEFAULT_STRIIM_VERSION, env=None,
                 raise StriimDepsError(f"{TERADATA_JDBC_ENV}=1 but the Striim deps manifest names "
                                       f"no {name}")
             raise StriimDepsError(f"no expected digest for Striim build dependency: {name}")
+        if name in shipped and expected[name] != shipped[name]:
+            raise StriimDepsError(
+                f"digest mismatch for Striim build dependency: {name} does not match the shipped "
+                f"SHA-256 in {Path(SHIPPED_DEP_DIGESTS).name}")
         p = ddir / name
         if p.is_symlink() and ddir not in p.resolve().parents:
             raise StriimDepsError(
@@ -464,41 +479,186 @@ def _clear_installer_identity(striim_dir: Path) -> None:
         path.unlink()
 
 
-def _has_release_stamp(module_file) -> bool:
-    """True when a release-stamped ``_provenance.py`` sits beside ``module_file``.
+def _repo_root() -> Path:
+    return Path(__file__).resolve().parents[3]
 
-    A git clone carries no ``_provenance.py`` (it is generated only at release build time), so this
-    returns False in every clone.
+
+def _sha256_path_bytes(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def is_verified_release_tree(tree_root: Path) -> bool:
+    """True iff ``tree_root`` is a launcher-verified release working copy.
+
+    Requires ALL of:
+    1. ``<tree_root>/scripts/live/livetest/_provenance.py`` is a regular non-symlink file carrying
+       a complete release stamp (``VERSION``, 40-hex ``GIT_SHA``, ``DIRTY = False``, ``BUILT_FROM = "release"``).
+    2. ``<tree_root>`` sits under ``<release_dir>/work/<key>`` beside non-symlink ``release.json``
+       and ``inventory.json`` whose digests verify ``inventory.json``, ``releaseDigest``, and
+       ``_provenance.py`` itself.
+
+    A git clone — even with a stray, partial, or copied ``_provenance.py`` — lacks verified
+    release/inventory metadata beside ``work/`` and always returns False.
     """
-    prov = Path(module_file).resolve().parent / "_provenance.py"
-    if prov.is_symlink() or not prov.is_file():
+    try:
+        root = Path(tree_root).resolve()
+    except OSError:
         return False
+    if root.parent.name != "work":
+        return False
+    rel_dir = root.parent.parent
+    prov = root / "scripts" / "live" / "livetest" / "_provenance.py"
+    rel_path = rel_dir / "release.json"
+    inv_path = rel_dir / "inventory.json"
+    for p in (prov, rel_path, inv_path):
+        if p.is_symlink() or not p.is_file():
+            return False
     try:
         import ast
-        tree = ast.parse(prov.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, SyntaxError):
+        prov_bytes = prov.read_bytes()
+        tree = ast.parse(prov_bytes.decode("utf-8"))
+        rel_doc = json.loads(rel_path.read_text(encoding="utf-8"))
+        inv_bytes = inv_path.read_bytes()
+        inv_doc = json.loads(inv_bytes.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, SyntaxError, ValueError):
         return False
+
     values = {}
     for node in tree.body:
         if (isinstance(node, ast.Assign) and len(node.targets) == 1
                 and isinstance(node.targets[0], ast.Name) and isinstance(node.value, ast.Constant)):
             values[node.targets[0].id] = node.value.value
-    sha = values.get("GIT_SHA")
-    return (
-        values.get("BUILT_FROM") == "release"
-        and values.get("DIRTY") is False
-        and isinstance(values.get("VERSION"), str) and bool(values["VERSION"])
-        and isinstance(sha, str) and len(sha) == 40
-        and all(c in "0123456789abcdef" for c in sha)
+    version = values.get("VERSION")
+    git_sha = values.get("GIT_SHA")
+    if (
+        values.get("BUILT_FROM") != "release"
+        or values.get("DIRTY") is not False
+        or not isinstance(version, str) or not version
+        or not isinstance(git_sha, str) or len(git_sha) != 40
+        or not all(c in "0123456789abcdef" for c in git_sha)
+    ):
+        return False
+
+    if (
+        not isinstance(rel_doc, dict)
+        or rel_doc.get("schemaVersion") != 1
+        or rel_doc.get("builtFrom") != "release"
+        or rel_doc.get("version") != version
+        or rel_doc.get("gitSha") != git_sha
+    ):
+        return False
+    payload_sha = rel_doc.get("payloadSha256")
+    inv_sha = rel_doc.get("inventorySha256")
+    rel_digest = rel_doc.get("releaseDigest")
+    if not (isinstance(payload_sha, str) and _is_hex64(payload_sha)
+            and isinstance(inv_sha, str) and _is_hex64(inv_sha)
+            and isinstance(rel_digest, str) and _is_hex64(rel_digest)):
+        return False
+    if hashlib.sha256(inv_bytes).hexdigest() != inv_sha.lower():
+        return False
+    want_rel = hashlib.sha256(
+        f"{version}\n{git_sha}\n{payload_sha.lower()}\n{inv_sha.lower()}\n".encode("utf-8")
+    ).hexdigest()
+    if rel_digest.lower() != want_rel:
+        return False
+
+    if (
+        not isinstance(inv_doc, dict)
+        or inv_doc.get("schemaVersion") != 1
+        or inv_doc.get("version") != version
+        or inv_doc.get("gitSha") != git_sha
+        or not isinstance(inv_doc.get("entries"), list)
+    ):
+        return False
+    prov_sha = hashlib.sha256(prov_bytes).hexdigest()
+    for entry in inv_doc["entries"]:
+        if (isinstance(entry, dict)
+                and entry.get("path") == "scripts/live/livetest/_provenance.py"
+                and entry.get("type") == "file"
+                and isinstance(entry.get("sha256"), str)
+                and entry["sha256"].lower() == prov_sha):
+            return True
+    return False
+
+
+def ensure_release_striim_source(env=None) -> str | None:
+    """Enforce Striim source presence and lazily materialize a bound packages-URL store at real
+    live execution/provisioning boundaries inside a verified release tree.
+
+    In a clone (not a verified release tree), returns ``None`` immediately (100% inert).
+    Returns an error message on refusal (caller exits 2), or ``None`` when ready.
+    """
+    if not is_verified_release_tree(_repo_root()):
+        return None
+    from livetest import paths
+    target_env = os.environ if env is None else env
+    url = (paths.setting("STRIIM_URL", target_env) or "").strip()
+    bound_mode = (target_env.get("_STRIIM_TEST_BOUND_MODE") or "").strip()
+    bound_url = (target_env.get("_STRIIM_TEST_BOUND_STRIIM_URL") or "").strip()
+    if bound_mode == "docker" and url:
+        return "STRIIM_URL appeared after Docker mode was bound; retry"
+    if bound_mode == "native" and url != bound_url:
+        return "STRIIM_URL changed after native mode was bound; retry"
+    if url:
+        return None
+
+    try:
+        native_only = paths.parse_flag("SLT_STRIIM_NATIVE_ONLY",
+                                       paths.setting("SLT_STRIIM_NATIVE_ONLY", target_env))
+    except paths.FlagError as exc:
+        return str(exc)
+    if native_only:
+        return ("contradictory Striim settings: SLT_STRIIM_NATIVE_ONLY=1 requires STRIIM_URL "
+                "in a released framework")
+
+    binding = (target_env.get("_STRIIM_TEST_SOURCE_BINDING") or "").strip()
+    if binding:
+        try:
+            from striim_test_launcher import errors as _lerr, striim_source as _lsrc
+            mpath, msha = _lsrc.materialize_from_binding(binding)
+        except Exception as exc:
+            return getattr(exc, "message", str(exc))
+        target_env[DEPS_MANIFEST_ENV] = str(mpath)
+        target_env["_STRIIM_TEST_BOUND_MANIFEST_PATH"] = str(mpath)
+        target_env["_STRIIM_TEST_BOUND_MANIFEST_SHA256"] = msha
+        target_env.pop("_STRIIM_TEST_SOURCE_BINDING", None)
+        return None
+
+    manifest_raw = (target_env.get(DEPS_MANIFEST_ENV) or "").strip()
+    if manifest_raw:
+        mpath = Path(manifest_raw).expanduser()
+        if not mpath.is_file():
+            return f"{DEPS_MANIFEST_ENV}={manifest_raw!r} does not exist: {mpath}"
+        bound_path = (target_env.get("_STRIIM_TEST_BOUND_MANIFEST_PATH") or "").strip()
+        bound_sha = (target_env.get("_STRIIM_TEST_BOUND_MANIFEST_SHA256") or "").strip().lower()
+        if bound_path and str(mpath.resolve()) != str(Path(bound_path).resolve()):
+            return f"{DEPS_MANIFEST_ENV} changed after launch binding; retry"
+        if bound_sha:
+            try:
+                actual_sha = hashlib.sha256(mpath.read_bytes()).hexdigest()
+            except OSError as exc:
+                return f"cannot read {DEPS_MANIFEST_ENV} {mpath}: {exc}"
+            if actual_sha != bound_sha:
+                return f"{DEPS_MANIFEST_ENV} {mpath} changed after launch binding; retry"
+        return None
+
+    hint = (target_env.get("_STRIIM_TEST_MISSING_SOURCE_HINT") or "").strip()
+    return hint or (
+        f"no Striim source configured: set STRIIM_URL for native mode, or export "
+        f"{DEPS_MANIFEST_ENV} in the shell for Docker mode"
     )
 
 
 def _in_checkout() -> bool:
-    """True unless this module runs from a site-packages tree or a release-stamped working copy:
+    """True unless this module runs from a site-packages tree or a verified release working copy:
     a clone, an editable install or a plain copy of the repo is a checkout (the one place
     installers may still be downloaded)."""
     from livetest import layout
-    return not layout.in_install_tree(__file__) and not _has_release_stamp(__file__)
+    return not layout.in_install_tree(__file__) and not is_verified_release_tree(_repo_root())
 
 
 def candidate_mode() -> bool:

@@ -511,11 +511,9 @@ def check_installers(env: dict) -> list:
     raw = (env.get(sp.DEPS_MANIFEST_ENV) or "").strip()
     if not raw:
         if not sp._in_checkout():
-            pkg_url = (env.get("_STRIIM_TEST_PACKAGES_URL") or "").strip()
-            if pkg_url:
-                return [_ok("installers", f"packages URL configured ({pkg_url}); installers will "
-                                          f"be downloaded and pinned on first run (doctor never "
-                                          f"downloads)")]
+            if (env.get("_STRIIM_TEST_PACKAGES_CONFIGURED") or "").strip() == "1":
+                return [_ok("installers", "packages URL configured; installers will be downloaded "
+                                          "and pinned on first run (doctor never downloads)")]
             hint = (env.get("_STRIIM_TEST_MISSING_SOURCE_HINT") or "").strip()
             if hint:
                 return [_fail("installers", hint)]
@@ -534,9 +532,15 @@ def check_installers(env: dict) -> list:
     except sp.StriimDepsError as e:
         return [_fail("installers", str(e))]
     names = sp._required_deps(version)
+    if sp.is_verified_release_tree(sp._repo_root()) and sp.teradata_jdbc_opted_in(env):
+        names = [*names, sp.TERADATA_JDBC_JAR]
+    shipped = sp.shipped_dep_digests() if sp.is_verified_release_tree(sp._repo_root()) else {}
     for name in names:
         if name not in expected:
             return [_fail("installers", f"{where}: names no digest for {name}")]
+        if name in shipped and expected[name] != shipped[name]:
+            return [_fail("installers", f"{where}: {name} digest does not match shipped "
+                                        f"{Path(sp.SHIPPED_DEP_DIGESTS).name}")]
         if not (ddir / name).is_file():
             return [_fail("installers", f"{where}: {name} is not in {ddir}")]
     return [_ok("installers", f"{where} names all {len(names)} files for Striim {version}, all "
