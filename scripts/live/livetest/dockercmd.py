@@ -113,7 +113,11 @@ def _spawn(argv, **kw):
     The command is not in the caller's process group, so a signal to that group (striim-test cancelling a
     tier, a Ctrl-C at the terminal) reaches the caller, not the command. The caller's interrupt stops it
     (``run`` and ``stream`` end the group on any exception); if the caller dies instead, the anchor's stdin
-    reaches end-of-file and the anchor kills the group."""
+    reaches end-of-file and the anchor kills the group.
+
+    The command's stdin is /dev/null unless the caller gives one: a background process group that reads the
+    terminal is stopped (SIGTTIN), and `docker compose exec` reads it."""
+    kw.setdefault("stdin", subprocess.DEVNULL)
     anchor = subprocess.Popen(_ANCHOR, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                               stderr=subprocess.DEVNULL, process_group=0)
     try:

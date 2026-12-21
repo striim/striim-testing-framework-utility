@@ -313,3 +313,31 @@ def test_a_command_that_cannot_start_leaves_no_anchor_running(tmp_path, monkeypa
             if p.returncode is None:
                 p.stdin.close()
                 p.wait(timeout=DEADLINE_S)
+
+
+_ON_A_TERMINAL = """
+import os, pty, sys
+sys.exit(os.waitstatus_to_exitcode(pty.spawn([sys.executable, "-c", sys.argv[1]])))
+"""
+
+_READS_STDIN = """
+import sys
+from livetest import dockercmd
+argv = [sys.executable, "-c", "import sys; sys.stdin.read()"]
+if sys.argv[1:] == ["stream"]:
+    code = dockercmd.stream(argv, lambda line: None, timeout=10)
+else:
+    code = dockercmd.run(argv, timeout=10).returncode
+sys.exit(code)
+"""
+
+
+@pytest.mark.parametrize("call", ["run", "stream"])
+def test_a_command_started_from_a_terminal_does_not_read_it(call):
+    # `docker compose exec -T` reads stdin. In a background process group, reading the terminal stops the
+    # command (SIGTTIN), so `livetest.cli start postgres` typed at a terminal hung to its bound.
+    body = _READS_STDIN.replace("sys.argv[1:]", repr([call]))
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(p for p in sys.path if p)}
+    r = subprocess.run([sys.executable, "-c", _ON_A_TERMINAL, body], stdin=subprocess.DEVNULL,
+                       capture_output=True, text=True, timeout=DEADLINE_S, env=env)
+    assert r.returncode == 0, (r.stdout + r.stderr)[-1000:]
