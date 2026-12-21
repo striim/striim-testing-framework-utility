@@ -178,15 +178,6 @@ def striim_env(env) -> dict:
         value = next((v for v in ((d.get(n) or "").strip() for d in layers for n in names) if v), "")
         if value:
             out[key] = value
-    bound_mode = (env.get("_STRIIM_TEST_BOUND_MODE") or "").strip()
-    if bound_mode:
-        eff_url = (env.get("STRIIM_URL") or out.get("STRIIM_URL") or "").strip()
-        if bound_mode == "docker" and eff_url:
-            raise CliError(CONFIG, "STRIIM_URL appeared after Docker mode was bound; retry")
-        if bound_mode == "native":
-            bound_url = (env.get("_STRIIM_TEST_BOUND_STRIIM_URL") or "").strip()
-            if eff_url != bound_url:
-                raise CliError(CONFIG, "STRIIM_URL changed after native mode was bound; retry")
     return out
 
 
@@ -803,13 +794,6 @@ def cmd_run(args, origins) -> int:
         tiers = [(t, p)]
 
     for t, p in tiers:
-        if t == "live" and not args.dry_run:
-            from livetest import striim_provision as _sp
-            if _sp.is_verified_release_tree(_sp._repo_root()):
-                striim_env({**os.environ, **location_env(ctx)})
-                err = _sp.ensure_release_striim_source()
-                if err:
-                    raise CliError(CONFIG, err)
         o = run_tier(ctx, t, p, label=t, cases=cases, collect_only=args.dry_run,
                      parallel=args.parallel, keep=args.keep_resources)
         if args.dry_run:

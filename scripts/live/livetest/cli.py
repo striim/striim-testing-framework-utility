@@ -73,12 +73,6 @@ def _as_coordinator() -> None:
 def cmd_up(targets: list) -> int:
     _as_coordinator()
     services, test_ids, cluster = _resolve_targets(targets)
-    if cluster or test_ids:
-        from livetest import striim_provision as _sp
-        err = _sp.ensure_release_striim_source()
-        if err:
-            print(f"livetest.cli: {err}", file=sys.stderr)
-            return 2
     services = with_dependencies(services)      # `start vertica-eon` starts minio first
     # `all` is a DERIVED list, so the opt-in gate applies to it -- otherwise it hands the
     # operator the very emulators they declined. Named services always come up.

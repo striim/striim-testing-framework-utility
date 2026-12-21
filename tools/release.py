@@ -136,6 +136,13 @@ _LAUNCHER_MODULES = frozenset({
     "striim_source.py",
 })
 _PROVENANCE_REL = "scripts/live/livetest/_provenance.py"
+_DOWNLOAD_DEPS_REL = "scripts/live/services/striim/download-dependencies.sh"
+_DOWNLOAD_DEPS_STUB = (
+    "#!/usr/bin/env bash\n"
+    'echo "ERROR: download-dependencies.sh is disabled in a released framework package." >&2\n'
+    'echo "  Provide Striim via STRIIM_URL (native mode), or export SLT_STRIIM_DEPS_MANIFEST in the shell (Docker mode)." >&2\n'
+    "exit 2\n"
+).encode("utf-8")
 _REQUIRED_EXPORT_FILES = (
     "pyproject.toml",
     "LICENSE",
@@ -173,6 +180,8 @@ _REQUIRED_PAYLOAD_FILES = (
     "scripts/live/livetest/preflight.py",
     "scripts/live/livetest/ownership.py",
     _PROVENANCE_REL,
+    _DOWNLOAD_DEPS_REL,
+    "scripts/live/services/striim/deps.sha256",
     "scripts/integration/inttest/__init__.py",
     "scripts/integration/inttest/plugin.py",
     "scripts/integration/inttest/paths.py",
@@ -815,6 +824,7 @@ def _build_payload_data(
         files[rel] = (data, executable)
 
     files[_PROVENANCE_REL] = (_render_provenance(version, commit), False)
+    files[_DOWNLOAD_DEPS_REL] = (_DOWNLOAD_DEPS_STUB, True)
 
     _check_name_collisions(sorted(files), "payload")
 
@@ -906,13 +916,14 @@ def _expected_export_payload_specs(
 ) -> dict[str, tuple[str, bool]]:
     """Independently compute ``{rel: (sha256, executable)}`` from the clean export tree."""
     specs: dict[str, tuple[str, bool]] = {
-        _PROVENANCE_REL: (hashlib.sha256(_render_provenance(version, commit)).hexdigest(), False)
+        _PROVENANCE_REL: (hashlib.sha256(_render_provenance(version, commit)).hexdigest(), False),
+        _DOWNLOAD_DEPS_REL: (hashlib.sha256(_DOWNLOAD_DEPS_STUB).hexdigest(), True),
     }
     for p in sorted(export_dir.rglob("*")):
         if not p.is_file() or p.is_symlink():
             continue
         rel = _validate_rel_path(p.relative_to(export_dir).as_posix())
-        if _is_payload_allowed(rel):
+        if _is_payload_allowed(rel) and rel != _DOWNLOAD_DEPS_REL:
             specs[rel] = (
                 hashlib.sha256(p.read_bytes()).hexdigest(),
                 bool(p.stat().st_mode & 0o111),
@@ -1250,6 +1261,10 @@ def validate_wheel(
         expected_version=version,
         expected_commit=commit,
     )
+    if seen_payload.get(_DOWNLOAD_DEPS_REL) != _DOWNLOAD_DEPS_STUB:
+        raise Refused(f"{_DOWNLOAD_DEPS_REL} in nested payload must be the release exit-2 stub")
+    if not inv_map[_DOWNLOAD_DEPS_REL]["executable"]:
+        raise Refused(f"{_DOWNLOAD_DEPS_REL} in nested payload must be executable")
     return rel_doc
 
 

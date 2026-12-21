@@ -14,54 +14,6 @@
 # records each one's digest the first time it sees it and checks it on every later build.
 set -euo pipefail
 
-sha256_of() {
-  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1
-  else shasum -a 256 "$1" | cut -d' ' -f1; fi
-}
-
-# Refuse direct runs inside a verified release working copy, resolving physical paths
-# through file and directory symlinks. Uses the same evidence as Python:
-# <tree>/scripts/live/livetest/_provenance.py verified against <tree>/../../{release.json,inventory.json}.
-# A git clone (even with a stray or copied _provenance.py) lacks those verified release files.
-_SELF="$0"
-while [ -L "$_SELF" ]; do
-  _LINK_DIR="$(cd "$(dirname "$_SELF")" && pwd -P)"
-  _TARGET="$(readlink "$_SELF")"
-  case "$_TARGET" in
-    /*) _SELF="$_TARGET" ;;
-    *)  _SELF="${_LINK_DIR}/${_TARGET}" ;;
-  esac
-done
-_SCRIPT_DIR="$(cd "$(dirname "$_SELF")" && pwd -P)"
-_TREE_ROOT="$(cd "${_SCRIPT_DIR}/../../../.." 2>/dev/null && pwd -P || true)"
-if [ -n "$_TREE_ROOT" ] && [ "$(basename "$(dirname "$_TREE_ROOT")")" = "work" ]; then
-  _REL_DIR="$(dirname "$(dirname "$_TREE_ROOT")")"
-  _PROV_FILE="${_TREE_ROOT}/scripts/live/livetest/_provenance.py"
-  _REL_JSON="${_REL_DIR}/release.json"
-  _INV_JSON="${_REL_DIR}/inventory.json"
-  if [ ! -L "$_PROV_FILE" ] && [ -f "$_PROV_FILE" ] \
-     && [ ! -L "$_REL_JSON" ] && [ -f "$_REL_JSON" ] \
-     && [ ! -L "$_INV_JSON" ] && [ -f "$_INV_JSON" ] \
-     && grep -Eq '^[[:space:]]*BUILT_FROM[[:space:]]*=[[:space:]]*"release"[[:space:]]*$' "$_PROV_FILE" \
-     && grep -Eq '^[[:space:]]*DIRTY[[:space:]]*=[[:space:]]*False[[:space:]]*$' "$_PROV_FILE" \
-     && grep -Eq '"builtFrom"[[:space:]]*:[[:space:]]*"release"' "$_REL_JSON"; then
-    _WANT_INV_SHA="$(awk -F'"' '/"inventorySha256"/ { print tolower($4); exit }' "$_REL_JSON")"
-    _GOT_INV_SHA="$(sha256_of "$_INV_JSON" | tr '[:upper:]' '[:lower:]')"
-    _WANT_PROV_SHA="$(awk -F'"' '
-      /"path"[[:space:]]*:[[:space:]]*"scripts\/live\/livetest\/_provenance\.py"/ { found=1; next }
-      found && /"sha256"/ { print tolower($4); exit }
-      found && /\}/ { found=0 }
-    ' "$_INV_JSON")"
-    _GOT_PROV_SHA="$(sha256_of "$_PROV_FILE" | tr '[:upper:]' '[:lower:]')"
-    if [ -n "$_WANT_INV_SHA" ] && [ "$_GOT_INV_SHA" = "$_WANT_INV_SHA" ] \
-       && [ -n "$_WANT_PROV_SHA" ] && [ "$_GOT_PROV_SHA" = "$_WANT_PROV_SHA" ]; then
-      echo "ERROR: download-dependencies.sh is disabled in a released working copy." >&2
-      echo "  Provide Striim via STRIIM_URL (native mode), or export a manifest or package URL for striim-test (Docker mode)." >&2
-      exit 2
-    fi
-  fi
-fi
-
 # Load defaults from the .env docker compose reads, but let an already-set environment
 # variable WIN (so `STRIIM_VERSION=5.4.0.6C ./download-dependencies.sh`, and the live
 # harness passing a release version, are honored). `set -a; . .env` would clobber the
@@ -86,6 +38,11 @@ INSTANTCLIENT_ZIPFILE="${INSTANTCLIENT_ZIPFILE:-instantclient-basic-linux.x64-21
 DEPS_DIR="$(cd "$(dirname "$0")" && pwd)/images/striim/deps"
 SUMS_FILE="$(cd "$(dirname "$0")" && pwd)/deps.sha256"
 mkdir -p "$DEPS_DIR"
+
+sha256_of() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1
+  else shasum -a 256 "$1" | cut -d' ' -f1; fi
+}
 
 # The shipped SHA-256 for a file name, or nothing when the list does not name it.
 shipped_sha256() {

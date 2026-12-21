@@ -468,10 +468,6 @@ def _replacement_restart_pending(marker) -> bool:
 
 def provision(test_ids, env=None, *, recovery_context=None) -> int:
     env = os.environ if env is None else env
-    _src_err = _sp.ensure_release_striim_source(env)
-    if _src_err:
-        _log(f"ERROR: {_src_err}")
-        return 2
     manifests = manifests_for(test_ids)
     if not manifests:
         _log("no known tests selected — nothing to provision")
@@ -796,10 +792,6 @@ def provision_cluster(publish_gcs_host: bool = False) -> int:
     out `docker exec … getent host.docker.internal` on every `start striim`, mutate the
     process-wide view_host for a service nobody asked for, and warn on plain Docker Engine
     (where that name does not resolve) about a value nothing will read."""
-    _src_err = _sp.ensure_release_striim_source()
-    if _src_err:
-        _log(f"ERROR: {_src_err}")
-        return 2
     _slt_decl = _slt_infra.declare_or_log(os.environ, _log)
     if _slt_decl is None:
         return 2
@@ -948,10 +940,6 @@ def teardown_services(names, env=None, force: bool = False) -> int:
 def restart_app_nodes(env=None) -> int:
     """Restart the shared app nodes once (poison recovery, spec §D.5). The console serialises this
     across the drained pool, then re-queues the poisoned test."""
-    _src_err = _sp.ensure_release_striim_source()
-    if _src_err:
-        _log(f"ERROR: {_src_err}")
-        return 2
     _slt_decl = _slt_infra.declare_or_log(os.environ, _log)
     if _slt_decl is None:
         return 2
