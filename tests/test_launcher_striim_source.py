@@ -1006,6 +1006,130 @@ def test_harness_extra_jars_checks_deps_sha256_in_release_tree_only(tmp_path, mo
     assert str(vertica) in got_clone and str(tera) in got_clone
 
 
+def test_harness_clone_layout_preserves_5737620_text_record_and_staleness_rules(tmp_path, monkeypatch):
+    """In a clone layout (no release stamp), harness._is_stale() and _build_harness_jar()
+    behave identically to 5737620: plain-text source list record, mtime/name rules only,
+    and no jar-name, digest, or symlink checks."""
+    from inttest import harness
+    from livetest import dockercmd
+
+    clone_root = tmp_path / "clone"
+    java_dir = clone_root / "scripts" / "integration" / "java"
+    src_a = java_dir / "src" / "main" / "java" / "A.java"
+    src_b = java_dir / "src" / "main" / "java" / "B.java"
+    pom = java_dir / "pom.xml"
+    src_a.parent.mkdir(parents=True)
+    pom.write_bytes((REPO / "scripts/integration/java/pom.xml").read_bytes())
+    src_a.write_text("class A {}\n", encoding="utf-8")
+    src_b.write_text("class B {}\n", encoding="utf-8")
+    for p in (pom, src_a, src_b):
+        os.utime(p, (1000, 1000))
+
+    monkeypatch.setattr(harness, "_JAVA_DIR", java_dir)
+    monkeypatch.setattr(harness, "_JAVA_SRC", java_dir / "src")
+    monkeypatch.setattr(harness, "_JAVA_POM", pom)
+
+    # 1. Existing 5737620 text record -> fresh=False (no digest/jar-name check in clone mode).
+    tdir = java_dir / "target"
+    tdir.mkdir(parents=True)
+    jar = tdir / "inttest-harness.jar"
+    jar.write_bytes(b"pre-existing-clone-jar")
+    os.utime(jar, (2000, 2000))
+    expected_text = "\n".join(harness._source_names(harness._sources())) + "\n"
+    harness._source_record(jar).write_text(expected_text, encoding="utf-8")
+    assert harness._is_stale(jar) is False
+
+    # Same 5737620 rules: editing content behind an older mtime does NOT trigger digest staleness
+    # in a clone, while a newer source mtime DOES.
+    src_a.write_text("class A { int x; }\n", encoding="utf-8")
+    os.utime(src_a, (1000, 1000))
+    assert harness._is_stale(jar) is False
+    os.utime(src_a, (3000, 3000))
+    assert harness._is_stale(jar) is True
+    os.utime(src_a, (1000, 1000))
+    assert harness._is_stale(jar) is False
+
+    # Deleted source -> stale (True).
+    src_b.unlink()
+    assert harness._is_stale(jar) is True
+
+    # 2. _build_harness_jar() in a clone writes the exact 5737620 plain-text format (not JSON).
+    def fake_mvn(argv, **kwargs):
+        if tdir.exists():
+            shutil.rmtree(tdir)
+        tdir.mkdir(parents=True)
+        (tdir / "inttest-harness.jar").write_bytes(b"rebuilt-clone-jar")
+        os.utime(tdir / "inttest-harness.jar", (2000, 2000))
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(dockercmd, "run", fake_mvn)
+    built = harness._build_harness_jar()
+    assert built == jar
+    raw_record = harness._source_record(built).read_text(encoding="utf-8")
+    assert raw_record == "\n".join(harness._source_names(harness._sources())) + "\n"
+    assert not raw_record.lstrip().startswith("{")
+    assert harness._is_stale(built) is False
+
+
+def test_harness_release_stamped_layout_writes_json_record_and_checks_digests(tmp_path, monkeypatch):
+    """Matching release-stamped layout test: plain-text 5737620 record is stale, _build_harness_jar()
+    writes the schemaVersion=1 JSON record with jarSha256 and sourcesSha256, and both jar tampering
+    and old-mtime source edits are detected as stale."""
+    from inttest import harness
+    from livetest import dockercmd
+
+    wc_root = tmp_path / "work"
+    prov = wc_root / PROVENANCE_REL
+    prov.parent.mkdir(parents=True)
+    prov.write_bytes(_release_provenance_bytes())
+    java_dir = wc_root / "scripts" / "integration" / "java"
+    src_a = java_dir / "src" / "main" / "java" / "A.java"
+    pom = java_dir / "pom.xml"
+    src_a.parent.mkdir(parents=True)
+    pom.write_bytes((REPO / "scripts/integration/java/pom.xml").read_bytes())
+    src_a.write_text("class A {}\n", encoding="utf-8")
+    for p in (pom, src_a):
+        os.utime(p, (1000, 1000))
+
+    monkeypatch.setattr(harness, "_JAVA_DIR", java_dir)
+    monkeypatch.setattr(harness, "_JAVA_SRC", java_dir / "src")
+    monkeypatch.setattr(harness, "_JAVA_POM", pom)
+
+    # Legacy 5737620 plain-text record is treated as stale in a release-stamped working copy.
+    tdir = java_dir / "target"
+    tdir.mkdir(parents=True)
+    jar = tdir / "inttest-harness.jar"
+    jar.write_bytes(b"legacy-jar")
+    os.utime(jar, (2000, 2000))
+    harness._source_record(jar).write_text(
+        "\n".join(harness._source_names(harness._sources())) + "\n", encoding="utf-8"
+    )
+    assert harness._is_stale(jar) is True
+
+    # _build_harness_jar() writes the JSON record bound to jarSha256 and sourcesSha256.
+    def fake_mvn(argv, **kwargs):
+        if tdir.exists():
+            shutil.rmtree(tdir)
+        tdir.mkdir(parents=True)
+        (tdir / "inttest-harness.jar").write_bytes(b"release-built-jar")
+        os.utime(tdir / "inttest-harness.jar", (2000, 2000))
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(dockercmd, "run", fake_mvn)
+    built = harness._build_harness_jar()
+    rec = json.loads(harness._source_record(built).read_text(encoding="utf-8"))
+    assert rec["schemaVersion"] == 1
+    assert rec["jarName"] == "inttest-harness.jar"
+    assert rec["jarSha256"] == _sha256(b"release-built-jar")
+    assert rec["sourcesSha256"] == harness._source_digest(harness._sources())
+    assert harness._is_stale(built) is False
+
+    # Old-mtime source content edit is detected as stale via sourcesSha256.
+    src_a.write_text("class A { int changed; }\n", encoding="utf-8")
+    os.utime(src_a, (1000, 1000))
+    assert harness._is_stale(built) is True
+
+
 def test_missing_source_on_live_test_id_service_start_and_dual_suite_case_selection(tmp_path):
     """service live start <live-test-id> and dual-suite `run --case <live-id>` require Striim
     (exit 2 when missing), while `run --case <int-id>` and `service live start postgres` work."""

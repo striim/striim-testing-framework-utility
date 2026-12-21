@@ -177,7 +177,26 @@ def _expected_jar_name() -> str | None:
     return None
 
 
+def _in_release_tree() -> bool:
+    """True when the active harness tree carries a release-stamped ``_provenance.py``."""
+    java_root = _JAVA_DIR.resolve()
+    if len(java_root.parts) >= 3 and java_root.parts[-3:] == ("scripts", "integration", "java"):
+        return _release_stamped_tree(java_root.parents[2])
+    return _release_stamped_tree(Path(__file__).resolve().parents[3])
+
+
 def _is_stale(jar: Path) -> bool:
+    if not _in_release_tree():
+        jar_mtime = jar.stat().st_mtime
+        sources = _sources()
+        try:
+            recorded = _source_record(jar).read_text().splitlines()
+        except OSError:
+            return True
+        if recorded != _source_names(sources):
+            return True
+        return any(p.stat().st_mtime > jar_mtime for p in sources)
+
     if jar.is_symlink() or not jar.is_file():
         return True
     expected_name = _expected_jar_name()
@@ -233,11 +252,12 @@ def ensure_harness_jar() -> Path:
 
 def _build_harness_jar() -> Path:
     # `clean`: a deleted source's class stays in target/classes and would be shaded back in.
-    # Capture source names and content digest BEFORE running Maven so mid-build edits cannot be
-    # vouched for by the resulting record.
+    # In a release-stamped working copy, capture source names and content digest BEFORE running
+    # Maven so mid-build edits cannot be vouched for by the resulting record.
+    release_mode = _in_release_tree()
     sources = _sources()
     src_names = _source_names(sources)
-    src_digest = _source_digest(sources)
+    src_digest = _source_digest(sources) if release_mode else None
     from livetest import dockercmd
     r = dockercmd.run(["mvn", "-q", "-f", str(_JAVA_POM), "clean", "package"],
                       timeout=dockercmd.BUILD_TIMEOUT_S, cwd=str(_JAVA_DIR))
@@ -250,14 +270,17 @@ def _build_harness_jar() -> Path:
         raise HarnessError(
             f"harness build succeeded but no unambiguous inttest-harness-*.jar found in "
             f"{_JAVA_DIR / 'target'} (found: {[p.name for p in built]})")
-    record = {
-        "jarName": built[0].name,
-        "jarSha256": _sha256_file(built[0]),
-        "schemaVersion": 1,
-        "sources": src_names,
-        "sourcesSha256": src_digest,
-    }
-    _source_record(built[0]).write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    if release_mode:
+        record = {
+            "jarName": built[0].name,
+            "jarSha256": _sha256_file(built[0]),
+            "schemaVersion": 1,
+            "sources": src_names,
+            "sourcesSha256": src_digest,
+        }
+        _source_record(built[0]).write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    else:
+        _source_record(built[0]).write_text("\n".join(src_names) + "\n")
     return built[0]
 
 
