@@ -423,6 +423,10 @@ def load_perf_manifest(path) -> PerfManifest:
             f"{path}: top-level 'timeout' is not read in a perf case -- a measured iteration is "
             f"bounded by 'performance.timeout' (default {DEFAULT_TIMEOUT} s); move it there")
     _reject_unknown_keys(raw, {"performance"} | _TEST_MANIFEST_KEYS, "top level", path)
+    if raw.get("spanner_emulator", "shared") != "shared":
+        raise PerfManifestError(
+            f"{path}: 'spanner_emulator' other than 'shared' has no meaning in a perf case: perf "
+            f"runs serially, on the stack's emulator")
     if "app" in raw:
         raise PerfManifestError(
             f"{path}: perf mode does not drive an Open Processor's App ('app:'); it measures the "

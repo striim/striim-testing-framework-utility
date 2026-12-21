@@ -147,7 +147,11 @@ name no services root defines is refused at load; a service's `depends_on` is ad
 `target:` (drive it as a Striim Target — see below), `app:` (drive an Open Processor's App rather
 than its core — see below),
 `timeout:` (seconds, default 120), `disabled:` (truthy => skip, use a
-string reason). `assert.smoke: true` substitutes for `assert.data` when the case only proves the
+string reason), `spanner_emulator:` (`shared`, the default, or `per_worker`: in a parallel run the
+case gets its xdist worker's own Spanner emulator; it needs `requires: [spanner]` and an operator
+that reaches Spanner only through `${SPANNER_GSQL_URL}`/`${SPANNER_PG_URL}`, and adds the
+`spanner_per_worker` marker; see
+[INTEGRATION-ENGINE.md](internals/INTEGRATION-ENGINE.md#per-worker-spanner-emulators-spanner_emulator-per_worker)). `assert.smoke: true` substitutes for `assert.data` when the case only proves the
 operator constructs and runs. `matrix:` and `variants:` are described below.
 
 **Any other top-level key is refused at load** as an unknown top-level key, naming it and listing

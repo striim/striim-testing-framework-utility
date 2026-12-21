@@ -56,7 +56,7 @@ DEFAULT_TIMEOUT = 120
 _TEST_MANIFEST_KEYS = frozenset({
     "name", "op", "udf", "properties", "password_properties", "purpose", "requires", "ddl",
     "seed", "timeout", "disabled", "types", "source", "target", "variants", "matrix", "setup",
-    "app",
+    "app", "spanner_emulator",
 })
 
 #: `seed:` runs before the reader is driven (the default) or after its source has started.
@@ -479,6 +479,7 @@ class TestManifest:
     matrix: dict = field(default_factory=dict)  # property name -> the values to cross-product
     variants: list = field(default_factory=list) # list[Variant]; the CONNECTION axis
     bigtable_setup: list = field(default_factory=list)  # list[BigtableSetup]; `setup: bigtable:`
+    spanner_emulator: str = "shared"            # "per_worker" => its xdist worker's own emulator (inttest.spanner_worker)
 
     def runs(self) -> list:
         """Every (variant, permutation) this case executes -- the two axes composed.
@@ -541,6 +542,33 @@ def _normalize_op(raw, path) -> OpRef | None:
     if unknown:
         raise ManifestError(f"{path}: 'op' has unknown key(s) {unknown} (allowed: ['jar'])")
     return OpRef(jar=_normalize_module_ref(raw.get("jar"), "op", path))
+
+
+# A Spanner reader or writer on Google's client. The engine cannot tell whether such an operator dials
+# the emulator its properties name or the JVM-wide SPANNER_EMULATOR_HOST; a JDBC URL names its own.
+_GOOGLE_CLIENT_MODULE = re.compile(r"\bSpanner\w*?(?:Writer|Reader)\w*", re.IGNORECASE)
+
+
+def _spanner_emulator(value, requires, op, udf, path) -> str:
+    """`spanner_emulator:` -- `shared` (the default) or `per_worker` (inttest.spanner_worker).
+    `per_worker` needs `requires: [spanner]` and an operator that reaches Spanner only through
+    the JDBC URL tokens: a module named as a Spanner reader or writer is refused."""
+    from livetest.spanner_worker import MODES
+    if value not in MODES:
+        raise ManifestError(f"{path}: 'spanner_emulator' must be one of {list(MODES)}, got {value!r}")
+    if value == "shared":
+        return value
+    if "spanner" not in requires:
+        raise ManifestError(f"{path}: 'spanner_emulator: per_worker' needs 'spanner' in 'requires'")
+    for ref in (getattr(op, "jar", None), getattr(udf, "jar", None)):
+        found = _GOOGLE_CLIENT_MODULE.search(ref or "")
+        if found:
+            raise ManifestError(
+                f"{path}: 'spanner_emulator: per_worker' cannot serve {found.group(0)}: an operator on "
+                f"Google's Spanner client may reach the JVM-wide SPANNER_EMULATOR_HOST rather than a "
+                f"worker's emulator; only JDBC URLs (${{SPANNER_GSQL_URL}}, ${{SPANNER_PG_URL}}) are "
+                f"known to reach it")
+    return value
 
 
 def _require_exactly_one_of_op_udf(op, udf, path) -> None:
@@ -2351,6 +2379,7 @@ def load_manifest(path) -> TestManifest:
     matrix = _normalize_matrix(raw.get("matrix"), properties, path)
     variants = _normalize_variants(raw.get("variants"), test_dir, path)
     requires = _normalize_requires(raw.get("requires"), path)
+    spanner_emulator = _spanner_emulator(raw.get("spanner_emulator", "shared"), requires, op, udf, path)
     app = _normalize_app(raw.get("app"), test_dir, path)
     if app is not None and (source is not None or target is not None or udf is not None):
         raise ManifestError(
@@ -2599,4 +2628,5 @@ def load_manifest(path) -> TestManifest:
         app=app,
         matrix=matrix,
         variants=variants,
+        spanner_emulator=spanner_emulator,
     )

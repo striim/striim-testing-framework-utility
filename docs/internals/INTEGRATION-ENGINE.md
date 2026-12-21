@@ -207,6 +207,40 @@ stacks, give the second its own `INT_STACK_PREFIX` so it owns separate container
 files. `INT_ALLOW_CONCURRENT_SESSIONS=1` bypasses the check for anyone who has read this and
 means it.
 
+### Per-worker Spanner emulators (`spanner_emulator: per_worker`)
+
+The emulator runs one read-write transaction at a time, so `requires: [spanner]` cases run in a
+serial pass. A case whose operator reaches Spanner only through `${SPANNER_GSQL_URL}`/
+`${SPANNER_PG_URL}` (DatabaseJdbcWriter, ExternalCacheOp) can opt in with
+`spanner_emulator: per_worker`. It then carries the `spanner_per_worker` marker beside `spanner`,
+and the split becomes `-m "integration and (not spanner or spanner_per_worker)"` in parallel, then
+`-m "integration and spanner and not spanner_per_worker"` serially.
+
+- **When.** Only in xdist worker `gw<N>` under `SLT_PARALLEL=1` (`inttest/spanner_worker.py`, on
+  the live engine's `livetest/spanner_worker.py`). Serial runs, console subprocesses without xdist
+  and perf runs use the stack's emulator. With `INT_SPANNER_HOST` or `INT_SPANNER_CREDENTIALS` set,
+  the case fails, naming the serial pass.
+- **What.** `services/spanner/compose.yaml` brought up as project and container
+  `<INT_STACK_PREFIX->int-spanner-gw<N>`, gRPC on `INT_SPANNER_WORKER_GRPC_BASE_PORT` + N (19310)
+  and REST on `INT_SPANNER_WORKER_REST_BASE_PORT` + N (19410), with its own instance and
+  `gsql`/`pgdb` databases. The `${SPANNER_*}` tokens and the admin clients follow those ports;
+  the stack's `int-spanner` is not provisioned for the case.
+- **Refused at load.** Without `requires: [spanner]`, in a perf case, and for an `op:`/`udf:` module
+  named as a Spanner reader or writer (`SpannerCdcReader`, ...): an operator on Google's client may
+  read the JVM-wide `SPANNER_EMULATOR_HOST` instead of the emulator its properties name.
+- **Ownership.** Run-owned and throwaway, under `SLT_INFRA_OWNERSHIP=shared` too. It is not in
+  `.int-services-up.json` and the controller's teardown never sees it. A machine-wide lock on its
+  gRPC port (`.slt-spanner-worker-port-<port>.lock`, the live engine's, held until the worker's
+  session ends) keeps any other run off it; a second run on the machine needs its own base ports,
+  or its cases fail naming the lock.
+- **Teardown.** The worker removes its emulator (`docker compose down -v` of that project only) when
+  its session finishes, whatever `INT_KEEP_SERVICES` says; a failed removal fails the session. A
+  worker that dies leaves it; the next bring-up on that port removes it first, under the lock.
+
+The engine never sets `SPANNER_EMULATOR_HOST` for the process: the admin clients and the
+`spanner_client` fixture set it only while Google's client is built, then restore it. The harness
+JVM therefore inherits only what the shell sets.
+
 ### ⚠ A tier REBUILDS the operator module — do not build it yourself while one runs
 
 **The integration and perf tiers run `mvn` in the module under test**, because a tier that drove a

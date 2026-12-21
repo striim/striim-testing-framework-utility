@@ -28,6 +28,7 @@ markers = [
     "postgres: requires Postgres",
     "oracle: requires Oracle",
     "spanner: requires Spanner",
+    "spanner_per_worker: gets its own Spanner emulator per xdist worker (spanner_emulator: per_worker)",
     "gcs: requires the GCS emulator",
     "docker: brings up Docker services (a daemon and the service images); deselect with -m 'not docker'",
 ]

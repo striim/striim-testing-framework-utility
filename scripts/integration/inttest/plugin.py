@@ -59,6 +59,7 @@ from . import waevent as waevent_mod
 from . import redact as redact_mod
 from . import tokens as tokens_mod
 from .tokens import build_tokens as _build_tokens
+from . import spanner_worker as _spanner_worker
 
 # PERF_SPEC.md's own YAML tree/pytest wiring (section 12 below). Same module-alias
 # convention as above.
@@ -708,6 +709,7 @@ def pytest_sessionfinish(session, exitstatus):
             and paths_mod.flag("INT_EMPTY_SELECTION_OK")
             and session.config.getoption("markexpr", "")):
         session.exitstatus = pytest.ExitCode.OK
+    _teardown_worker_spanner(session)
     if os.environ.get("PYTEST_XDIST_WORKER"):
         return  # a worker, not the controller -- see live's plugin.py for the same guard
     stash = getattr(session.config, "stash", None)
@@ -860,23 +862,18 @@ def spanner_client(spanner_config, compose_lock):
     INT_SPANNER=1 (or INT_EMULATORS=1) is set -- Spanner's emulator
     redirect is JVM-global on the cluster and affects non-Spanner tests too.
 
-    `SPANNER_EMULATOR_HOST` is process-global and first-writer-wins (`setdefault`):
-    this fixture's `spanner_config` (`SPANNER_HOST`/`SPANNER_GRPC_PORT`) and the YAML
-    pipeline's `${SPANNER_*}` tokens (`INT_SPANNER_HOST`/`INT_SPANNER_PORT` overrides)
-    are two independently-resolved sources for the same value -- whichever code path
-    runs first in this process pins the endpoint for the rest of it. Harmless as long
-    as both resolve to the same emulator (the common case), but an env override that
-    only one path honors won't take effect if the other path wins the race."""
+    `SPANNER_EMULATOR_HOST` is set only while the Client is built (Google's client reads it
+    once, in its constructor), then restored: this process's environment keeps no emulator,
+    so a later Client (a worker's own emulator, `inttest.spanner_worker`) dials its own."""
     _require_service_opt_in("spanner")
     _refuse_real_spanner()
     _ensure_up("spanner", compose_lock)
-    os.environ.setdefault(
-        "SPANNER_EMULATOR_HOST",
-        f"{spanner_config['SPANNER_HOST']}:{spanner_config['SPANNER_GRPC_PORT']}",
-    )
     from google.cloud import spanner
+    from livetest.spanneradmin import _with_emulator_env
 
-    client = spanner.Client(project=spanner_config["SPANNER_PROJECT"])
+    client = _with_emulator_env(
+        f"{spanner_config['SPANNER_HOST']}:{spanner_config['SPANNER_GRPC_PORT']}",
+        lambda: spanner.Client(project=spanner_config["SPANNER_PROJECT"]))
     yield client
 
 
@@ -916,7 +913,7 @@ def bigtable_admin(compose_lock, tmp_path):
 
 def _refuse_real_spanner() -> None:
     """The fixture path drives the emulator only: its tokens never carry real Spanner's
-    settings, and `spanner_client` sets SPANNER_EMULATOR_HOST for the whole process."""
+    settings, and `spanner_client` builds its Client with SPANNER_EMULATOR_HOST set."""
     if (os.environ.get("INT_SPANNER_CREDENTIALS") or "").strip():
         pytest.fail("the spanner_client/spanner_admins fixtures use the emulator only; unset "
                     "INT_SPANNER_CREDENTIALS, or run the case through test.yaml `requires: [spanner]`",
@@ -1544,6 +1541,8 @@ def pytest_configure(config):
     config.addinivalue_line("markers", "postgres: requires the Postgres integration service")
     config.addinivalue_line("markers", "oracle: requires the Oracle integration service")
     config.addinivalue_line("markers", "spanner: requires the Spanner integration service")
+    config.addinivalue_line("markers", f"{_spanner_worker.MARKER}: gets its own Spanner emulator per "
+                                       f"xdist worker (spanner_emulator: per_worker)")
     config.addinivalue_line("markers", "gcs: requires the GCS integration service")
     if _docker_mod is not None:
         for svc in sorted(_docker_mod.SUPPORTED_SERVICES - {"postgres", "oracle", "spanner", "gcs"}):
@@ -1669,6 +1668,38 @@ def _install_case_records(config) -> None:
 #   8. cleanup -- the existing cleanup_postgres/cleanup_oracle autouse fixtures
 #      (section 9 above), unchanged.
 # ============================================================================
+
+
+def _ensure_worker_spanner(name: str):
+    """This xdist worker's own Spanner emulator (``spanner_emulator: per_worker``), brought up once per
+    worker; returns its plan. A failure fails the case: running it on the shared emulator instead
+    would contend with its siblings in the parallel pass. An existing or real Spanner is refused."""
+    _require_service_opt_in("spanner")
+    gate = _load_service_yaml("spanner").get("live_override_env") or "INT_SPANNER_HOST"
+    for setting in (gate, "INT_SPANNER_CREDENTIALS"):
+        if (os.environ.get(setting) or "").strip():
+            pytest.fail(f"{name}: spanner_emulator: per_worker needs the Docker emulator, and {setting} "
+                        f"names another Spanner; run this case in the serial pass "
+                        f"(-m \"integration and spanner and not {_spanner_worker.MARKER}\") or unset "
+                        f"{setting}", pytrace=False)
+    why = _docker_mod.unavailable("spanner")
+    if why:
+        if _docker_mod._service_spec("spanner").get("unavailable_policy") == "fail":
+            pytest.fail(f"{name}: service 'spanner' unavailable: {why}", pytrace=False)
+        _env_skip("env", f"{name}: service 'spanner' unavailable: {why}")
+    try:
+        return _spanner_worker.ensure(os.environ)
+    except _spanner_worker.WorkerEmulatorError as e:
+        pytest.fail(f"{name}: service spanner (per-worker emulator): {e}", pytrace=False)
+
+
+def _teardown_worker_spanner(session) -> None:
+    """Remove the per-worker Spanner emulators this process started, whatever else is kept: they
+    are run-owned (inttest.spanner_worker). A failed removal fails the session."""
+    for container, error in _spanner_worker.teardown():
+        print(f"[integration] ERROR: failed to remove per-worker Spanner emulator {container!r}: {error}")
+        if session.exitstatus == 0:
+            session.exitstatus = 1
 
 
 def _provision_requires(name: str, requires: list, lock: FileLock) -> None:
@@ -2024,6 +2055,10 @@ class IntYamlItem(pytest.Item):
         # that reach SQL Server and `-m spanner` exactly the Spanner ones.
         for svc in self.requires:
             self.add_marker(getattr(pytest.mark, svc))
+        if "spanner" in self.requires and test_manifest.spanner_emulator == "per_worker":
+            # Beside `spanner`, which it keeps: a runner's parallel pass selects it with
+            # -m "integration and (not spanner or spanner_per_worker)" (INTEGRATION-ENGINE.md).
+            self.add_marker(getattr(pytest.mark, _spanner_worker.MARKER))
 
     def repr_failure(self, excinfo):
         return _redacted_failure(self, excinfo)
@@ -2046,7 +2081,12 @@ class IntYamlItem(pytest.Item):
         # call is what SPEC §5 step 2 itself asks for and is a harmless idempotent
         # no-op if that already happened.
         lock = _compose_filelock()
-        _provision_requires(m.name, self.requires, lock)
+        worker_spanner = None
+        if "spanner" in self.requires and _spanner_worker.active(m.spanner_emulator, os.environ):
+            _provision_requires(m.name, [s for s in self.requires if s != "spanner"], lock)
+            worker_spanner = _ensure_worker_spanner(m.name)
+        else:
+            _provision_requires(m.name, self.requires, lock)
 
         # --- 3. Build/reuse the operator jar for the detected Striim release. ---
         # Stashed on the item for Phase 3 (IntegrationProcessor invocation needs the
@@ -2061,7 +2101,11 @@ class IntYamlItem(pytest.Item):
         # provides: map (SPEC §6). ${OP_JAR}/${OP_NAME} are assembled for parity/Phase 3
         # convenience even though no test.yaml key references them (SPEC §6 note). ---
         parallel = _parallel(os.environ)
-        tok = _build_tokens(m.dir, m.requires)
+        if worker_spanner is None:
+            tok = _build_tokens(m.dir, m.requires)
+        else:   # ${SPANNER_*} and the admin clients dial the worker's own emulator
+            tok = _build_tokens(m.dir, m.requires, rebase={
+                "spanner": lambda base: _spanner_worker.base_for(base, worker_spanner)})
         tok.setdefault("OP_JAR", str(artifact.path))
         tok.setdefault("OP_NAME", artifact.op_name)
         self.tokens = tok
