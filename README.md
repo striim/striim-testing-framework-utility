@@ -122,6 +122,7 @@ also covers running against your own Striim server.
 - `scripts/cli`: the `striim-test` command (`run`, `list`, `doctor`, `fetch`).
 - `scripts/live`: the live test engine (`livetest`), its services and its own regression tests.
 - `scripts/integration`: the integration test engine (`inttest`).
+- `launcher/`: the pip-installed CLI launcher package.
 - `tools/python/striim_api.py`: the Striim REST client both engines use.
 - `docs/`: these docs.
 - `examples/`: a worked example of a consumer repo (Acme Retail).
