@@ -72,6 +72,7 @@ class ReleaseBundle:
     release_digest: str
     payload_path: Path
     inventory_path: Path
+    release_path: Path
     entries: dict[str, InventoryEntry]
     expected_dirs: frozenset[str]
 
@@ -254,6 +255,7 @@ def load_bundle(data_dir: Path) -> ReleaseBundle:
         release_digest=rel_digest,
         payload_path=payload_path,
         inventory_path=inventory_path,
+        release_path=release_path,
         entries=entries,
         expected_dirs=expected_dirs,
     )
@@ -321,6 +323,61 @@ def _ensure_real_dir(path: Path) -> None:
         raise LauncherError(f"working-copy root is not a real directory: {path}")
 
 
+def _sync_release_metadata(bundle: ReleaseBundle, work_dir: Path) -> None:
+    """Publish verified ``release.json`` and ``inventory.json`` beside ``work/`` so every
+    framework surface inside a working copy can verify the release tree against the inventory."""
+    if work_dir.parent.name != "work":
+        return
+    rel_dir = work_dir.parent.parent
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    for src_path, dest_name, want_sha in (
+        (bundle.inventory_path, "inventory.json", bundle.inventory_sha256),
+        (bundle.release_path, "release.json", sha256_file(bundle.release_path)),
+    ):
+        dest = rel_dir / dest_name
+        if dest.is_symlink():
+            raise LauncherError(
+                f"release metadata {dest} is a symlink; run `striim-test repair`"
+            )
+        if dest.is_file() and sha256_file(dest) == want_sha:
+            continue
+        data = src_path.read_bytes()
+        if hashlib.sha256(data).hexdigest() != want_sha:
+            raise LauncherError(f"installed release metadata digest mismatch for {src_path}")
+        tmp = rel_dir / f".{dest_name}.tmp-{os.getpid()}-{secrets.token_hex(6)}"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, 0o644)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, dest)
+        except BaseException:
+            try:
+                if tmp.is_symlink() or tmp.exists():
+                    tmp.unlink()
+            except OSError:
+                pass
+            raise
+
+
+def _verify_release_metadata(bundle: ReleaseBundle, work_dir: Path) -> None:
+    """Ensure ``<release_dir>/{release.json,inventory.json}`` exist and match ``bundle``."""
+    if work_dir.parent.name != "work":
+        return
+    rel_dir = work_dir.parent.parent
+    for src_path, dest_name, want_sha in (
+        (bundle.inventory_path, "inventory.json", bundle.inventory_sha256),
+        (bundle.release_path, "release.json", sha256_file(bundle.release_path)),
+    ):
+        dest = rel_dir / dest_name
+        if dest.is_symlink() or not dest.is_file() or sha256_file(dest) != want_sha:
+            raise LauncherError(
+                f"working copy release metadata mismatch at {dest}. "
+                f"Run `striim-test repair` to rebuild a clean working copy"
+            )
+
+
 def extract_working_copy(bundle: ReleaseBundle, work_dir: Path) -> Path:
     """Safely unpack ``bundle`` into a private sibling directory, verify it, and rename atomically.
 
@@ -338,6 +395,7 @@ def extract_working_copy(bundle: ReleaseBundle, work_dir: Path) -> Path:
         verify_working_copy(work_dir, bundle)
         return work_dir
 
+    _sync_release_metadata(bundle, work_dir)
     staging = parent / f".staging-{work_dir.name}-{os.getpid()}-{secrets.token_hex(6)}"
     os.mkdir(staging, 0o700)
     nofollow = getattr(os, "O_NOFOLLOW", 0)
@@ -533,6 +591,7 @@ def verify_working_copy(
 
     if _PROVENANCE_REL in bundle.entries:
         _verify_release_provenance_file(work_dir / _PROVENANCE_REL, bundle)
+        _verify_release_metadata(bundle, work_dir)
 
 
 def _verify_release_provenance_file(prov_path: Path, bundle: ReleaseBundle) -> None:
@@ -657,17 +716,24 @@ def _harness_target_valid(java_dir: Path, target_dir: Path) -> bool:
     return True
 
 
-def revalidate_generated_outputs(work_dir: Path, bundle: ReleaseBundle) -> list[str]:
+def revalidate_generated_outputs(
+    work_dir: Path,
+    bundle: ReleaseBundle,
+    *,
+    teradata_opt_in: str = "0",
+) -> list[str]:
     """Revalidate generated outputs before reuse, removing any invalid ones so they are rebuilt.
 
     1. Staged third-party drivers under ``images/striim/deps/`` are checked against the verified
-       ``deps.sha256``; any mismatching driver is removed along with stale image identity files.
+       ``deps.sha256``; any mismatching driver (or a leftover Teradata jar when opt-in is disabled)
+       is removed along with stale image identity files.
     2. The integration shim jar selected by ``inttest.harness._candidate_jars()`` under
        ``scripts/integration/java/target/`` is checked against its recorded ``jarSha256`` bound to
        ``sourcesSha256`` and expected ``pom.xml`` finalName; any invalid/stale ``target/`` is
        removed so the harness rebuilds cleanly.
     """
     invalidated: list[str] = []
+    teradata_enabled = (teradata_opt_in or "").strip() == "1"
 
     deps_sha_path = work_dir / _DEPS_SHA256_REL
     deps_dir = work_dir / _STRIIM_DEPS_DIR
@@ -677,6 +743,11 @@ def revalidate_generated_outputs(work_dir: Path, bundle: ReleaseBundle) -> list[
         for name, expected_sha in sorted(shipped.items()):
             staged = deps_dir / name
             if not staged.exists():
+                continue
+            if name == "terajdbc-20.00.00.46.jar" and not teradata_enabled:
+                staged.unlink()
+                invalidated.append(f"staged Teradata driver {name} removed (opt-in disabled)")
+                removed_driver = True
                 continue
             if staged.is_symlink() or not staged.is_file() or sha256_file(staged) != expected_sha:
                 staged.unlink()

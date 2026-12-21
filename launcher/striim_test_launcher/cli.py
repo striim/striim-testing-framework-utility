@@ -15,6 +15,7 @@ from striim_test_launcher.inventory import (
     extract_working_copy,
     load_bundle,
     revalidate_generated_outputs,
+    sha256_file,
     verify_working_copy,
 )
 from striim_test_launcher.platform_paths import (
@@ -42,18 +43,24 @@ from striim_test_launcher.striim_source import (
     DEFAULT_MAX_DEB_BYTES,
     DEFAULT_MAX_DRIVER_BYTES,
     DEPS_MANIFEST_ENV,
+    INTERNAL_BOUND_MANIFEST_PATH_ENV,
+    INTERNAL_BOUND_MANIFEST_SHA256_ENV,
+    INTERNAL_BOUND_MODE_ENV,
+    INTERNAL_BOUND_STRIIM_URL_ENV,
     INTERNAL_MISSING_SOURCE_HINT_ENV,
-    INTERNAL_PACKAGES_URL_ENV,
+    INTERNAL_PACKAGES_CONFIGURED_ENV,
+    INTERNAL_SOURCE_BINDING_ENV,
     MISSING_SOURCE_MESSAGE,
     NATIVE_ONLY_ENV,
     PACKAGES_URL_ENV,
     check_shell_only_source_keys,
-    command_requires_striim,
+    effective_native_only,
     effective_striim_url,
-    ensure_packages_manifest,
     existing_packages_manifest,
+    resolve_striim_home,
     resolve_striim_version,
     validate_packages_url,
+    write_source_binding,
 )
 
 _ALL_COMMANDS = ("list", "run", "doctor", "fetch", "service", "ledger", "preflight")
@@ -233,14 +240,17 @@ def _resolve_plan(
     bundle_dir: Path,
     platform: str | None,
     *,
-    allow_download: bool = False,
     driver_urls: dict[str, str] | None = None,
     download_timeout_s: float = DEFAULT_DOWNLOAD_TIMEOUT_S,
     download_total_timeout_s: float = DEFAULT_DOWNLOAD_TOTAL_TIMEOUT_S,
     max_deb_bytes: int = DEFAULT_MAX_DEB_BYTES,
     max_driver_bytes: int = DEFAULT_MAX_DRIVER_BYTES,
 ):
-    """Resolve manifest, Striim source, working-copy key, target module/argv, and validate inputs."""
+    """Resolve manifest, Striim source, working-copy key, target module/argv, and validate inputs.
+
+    No parallel selection logic: whether a command needs Striim is decided at the clone's own
+    live dispatch/provisioning boundaries; packages URLs are materialized lazily there.
+    """
     if command in ("list", "run", "doctor"):
         raw_targets, _ = _extract_option(rest, "targets", remove=False)
         bound: BoundProject | None = bind_project(raw_targets, base_env, caller_cwd)
@@ -266,43 +276,24 @@ def _resolve_plan(
         base_env, bound.root if bound is not None else None, caller_cwd
     )
 
-    # Parse maintenance / CLI target module early so Striim-requirement check knows exact target.
-    if command in ("service", "ledger", "preflight"):
-        # Protected root check for ledger runs again below once work_dir is known.
-        if command == "service":
-            if not forwarded or forwarded[0] not in ("live", "integration"):
-                raise LauncherError(
-                    "service requires a tier: `striim-test service live ...` or "
-                    "`striim-test service integration ...`"
-                )
-            tier = forwarded[0]
-            if not forwarded[1:]:
-                raise LauncherError(
-                    f"service {tier} requires an action (for example: `start ...` or `stop ...`)"
-                )
-            target_module = "livetest.cli" if tier == "live" else "inttest.cli"
-            module_argv = forwarded[1:]
-        elif command == "ledger":
-            target_module = "livetest.ownership"
-            module_argv = list(forwarded)
-        else:
-            target_module = "livetest.preflight"
-            module_argv = list(forwarded)
-    else:
-        target_module = "striim_test"
-        module_argv = [command, *forwarded]
+    # Resolve relative STRIIM_HOME once against caller_cwd before any directory change.
+    resolved_striim_home = resolve_striim_home(base_env, caller_cwd)
+    effective_home_env = dict(base_env)
+    if resolved_striim_home is not None:
+        effective_home_env["STRIIM_HOME"] = resolved_striim_home
 
     # Resolve Striim source: native (STRIIM_URL) vs Docker (manifest or packages URL) vs none.
     striim_url = effective_striim_url(
         base_env, bound.root if bound is not None else None, caller_cwd
     )
+    native_only_eff = effective_native_only(
+        base_env, bound.root if bound is not None else None, caller_cwd
+    )
     manifest_raw = (base_env.get(DEPS_MANIFEST_ENV) or "").strip()
     packages_url_raw = (base_env.get(PACKAGES_URL_ENV) or "").strip()
-    needs_striim = command_requires_striim(
-        command, target_module, module_argv, bound, caller_cwd, env=base_env
-    )
 
     resolved_manifest: Path | None = None
+    bound_manifest_sha: str | None = None
     normalized_packages_url: str | None = None
     striim_version: str | None = None
     source_mode = "none"
@@ -316,42 +307,38 @@ def _resolve_plan(
             f"set either {DEPS_MANIFEST_ENV} or {PACKAGES_URL_ENV}, not both"
         )
     elif manifest_raw:
+        if native_only_eff == "1":
+            raise LauncherError(
+                f"contradictory Striim settings: {NATIVE_ONLY_ENV}=1 requires STRIIM_URL, "
+                f"but Docker mode was selected via {DEPS_MANIFEST_ENV}; unset {NATIVE_ONLY_ENV} "
+                f"or set STRIIM_URL"
+            )
         source_mode = "manifest"
         resolved_manifest = resolve_against(manifest_raw, caller_cwd)
-        if needs_striim and not resolved_manifest.is_file():
-            raise LauncherError(
-                f"{DEPS_MANIFEST_ENV}={manifest_raw!r} does not exist: {resolved_manifest}"
-            )
+        if resolved_manifest.is_file() and not resolved_manifest.is_symlink():
+            bound_manifest_sha = sha256_file(resolved_manifest)
     elif packages_url_raw:
+        if native_only_eff == "1":
+            raise LauncherError(
+                f"contradictory Striim settings: {NATIVE_ONLY_ENV}=1 requires STRIIM_URL, "
+                f"but Docker mode was selected via {PACKAGES_URL_ENV}; unset {NATIVE_ONLY_ENV} "
+                f"or set STRIIM_URL"
+            )
         source_mode = "packages_url"
         normalized_packages_url = validate_packages_url(packages_url_raw)
-        striim_version = resolve_striim_version(base_env)
-        if allow_download and needs_striim:
-            resolved_manifest = ensure_packages_manifest(
-                normalized_packages_url,
-                striim_version,
-                base_env,
-                bundle,
-                teradata_opt_in=teradata_opt_in,
-                platform=platform,
-                driver_urls=driver_urls,
-                timeout_s=download_timeout_s,
-                total_timeout_s=download_total_timeout_s,
-                max_deb_bytes=max_deb_bytes,
-                max_driver_bytes=max_driver_bytes,
-            )
-        else:
-            # list, run --dry-run, doctor, and non-Striim commands NEVER download.
-            resolved_manifest = existing_packages_manifest(
-                normalized_packages_url,
-                striim_version,
-                base_env,
-                platform=platform,
-            )
+        striim_version = resolve_striim_version(effective_home_env)
+        # Never download here; reuse an already-published immutable manifest if present.
+        resolved_manifest = existing_packages_manifest(
+            normalized_packages_url,
+            striim_version,
+            base_env,
+            teradata_opt_in=teradata_opt_in,
+            platform=platform,
+        )
+        if resolved_manifest is not None:
+            bound_manifest_sha = sha256_file(resolved_manifest)
     else:
         source_mode = "none"
-        if needs_striim:
-            raise LauncherError(MISSING_SOURCE_MESSAGE)
 
     if command == "fetch":
         installer_digest = effective_installer_digest({}, caller_cwd, None)
@@ -361,7 +348,8 @@ def _resolve_plan(
             caller_cwd,
             bound.root if bound is not None else None,
             teradata_opt_in=teradata_opt_in,
-            resolved_manifest=resolved_manifest,
+            resolved_manifest=resolved_manifest if source_mode != "packages_url" else None,
+            packages_url_normalized=normalized_packages_url,
             striim_version=striim_version,
         )
 
@@ -402,20 +390,66 @@ def _resolve_plan(
     )
 
     child_env = dict(base_env)
-    # Never forward SLT_STRIIM_PACKAGES_URL to the child (only the resolved absolute manifest).
-    child_env.pop(PACKAGES_URL_ENV, None)
-    child_env.pop(INTERNAL_PACKAGES_URL_ENV, None)
-    child_env.pop(INTERNAL_MISSING_SOURCE_HINT_ENV, None)
+    # Strip public packages URL and any inherited private launcher keys before setting ours.
+    for private_key in (
+        PACKAGES_URL_ENV,
+        INTERNAL_PACKAGES_CONFIGURED_ENV,
+        INTERNAL_MISSING_SOURCE_HINT_ENV,
+        INTERNAL_SOURCE_BINDING_ENV,
+        INTERNAL_BOUND_MANIFEST_PATH_ENV,
+        INTERNAL_BOUND_MANIFEST_SHA256_ENV,
+        INTERNAL_BOUND_MODE_ENV,
+        INTERNAL_BOUND_STRIIM_URL_ENV,
+    ):
+        child_env.pop(private_key, None)
+
+    if resolved_striim_home is not None:
+        child_env["STRIIM_HOME"] = resolved_striim_home
 
     if source_mode == "native":
         child_env[NATIVE_ONLY_ENV] = "1"
+        child_env[INTERNAL_BOUND_MODE_ENV] = "native"
+        child_env[INTERNAL_BOUND_STRIIM_URL_ENV] = striim_url
         if resolved_manifest is not None:
             child_env[DEPS_MANIFEST_ENV] = str(resolved_manifest)
-    elif resolved_manifest is not None:
-        child_env[DEPS_MANIFEST_ENV] = str(resolved_manifest)
-    elif source_mode == "packages_url" and command == "doctor" and normalized_packages_url is not None:
-        child_env[INTERNAL_PACKAGES_URL_ENV] = normalized_packages_url
-    elif source_mode == "none" and command == "doctor":
+    elif source_mode == "manifest":
+        child_env[NATIVE_ONLY_ENV] = "0"
+        child_env[INTERNAL_BOUND_MODE_ENV] = "docker"
+        if resolved_manifest is not None:
+            child_env[DEPS_MANIFEST_ENV] = str(resolved_manifest)
+            child_env[INTERNAL_BOUND_MANIFEST_PATH_ENV] = str(resolved_manifest)
+        if bound_manifest_sha is not None:
+            child_env[INTERNAL_BOUND_MANIFEST_SHA256_ENV] = bound_manifest_sha
+    elif source_mode == "packages_url":
+        child_env[NATIVE_ONLY_ENV] = "0"
+        child_env[INTERNAL_BOUND_MODE_ENV] = "docker"
+        if resolved_manifest is not None:
+            child_env[DEPS_MANIFEST_ENV] = str(resolved_manifest)
+            child_env[INTERNAL_BOUND_MANIFEST_PATH_ENV] = str(resolved_manifest)
+            if bound_manifest_sha is not None:
+                child_env[INTERNAL_BOUND_MANIFEST_SHA256_ENV] = bound_manifest_sha
+        if command == "doctor":
+            if resolved_manifest is None:
+                child_env[INTERNAL_PACKAGES_CONFIGURED_ENV] = "1"
+        elif command in ("run", "service", "preflight") and normalized_packages_url is not None and striim_version is not None:
+            # Always bind the lazy materializer (even if a cached manifest exists, re-verification
+            # of files + pins runs at the real live boundary; never during list/dry-run/doctor).
+            binding_path = write_source_binding(
+                normalized_packages_url,
+                striim_version,
+                base_env,
+                bundle_dir,
+                teradata_opt_in=teradata_opt_in,
+                platform=platform,
+                driver_urls=driver_urls,
+                timeout_s=download_timeout_s,
+                total_timeout_s=download_total_timeout_s,
+                max_deb_bytes=max_deb_bytes,
+                max_driver_bytes=max_driver_bytes,
+            )
+            child_env[INTERNAL_SOURCE_BINDING_ENV] = str(binding_path)
+    else:
+        child_env[INTERNAL_BOUND_MODE_ENV] = "none"
         child_env[INTERNAL_MISSING_SOURCE_HINT_ENV] = MISSING_SOURCE_MESSAGE
 
     child_env["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -440,10 +474,10 @@ def _resolve_plan(
     bootstrap_spec = {
         "command": command,
         "cwd": str(caller_cwd),
+        "expectedStriimUrl": striim_url,
         "manifest": str(bound.manifest) if bound is not None else None,
         "module": target_module,
         "nativeMode": source_mode == "native",
-        "needsStriim": needs_striim,
         "protectedRoots": [str(p.resolve()) for p in protected_roots],
         "sourceMode": source_mode,
         "teradataOptIn": teradata_opt_in,
@@ -457,9 +491,9 @@ def _resolve_plan(
         "key": key,
         "lease_file": lease_file,
         "module_argv": module_argv,
-        "needs_striim": needs_striim,
         "source_mode": source_mode,
         "target_module": target_module,
+        "teradata_opt_in": teradata_opt_in,
         "work_dir": work_dir,
     }
 
@@ -522,24 +556,10 @@ def launch(
         "max_driver_bytes": max_driver_bytes,
     }
 
-    # Fast early validation before downloading or potentially waiting on a busy lease.
+    # Fast early validation before potentially waiting on a busy lease.
     plan = _resolve_plan(
-        command, rest, base_env, caller_cwd, bundle, bundle_dir, platform, allow_download=False
+        command, rest, base_env, caller_cwd, bundle, bundle_dir, platform, **dl_kwargs
     )
-    # If packages URL needs downloading, do so after fast config checks succeed so the
-    # resolved manifest's SHA-256 participates in the working-copy key before lease acquisition.
-    if plan["source_mode"] == "packages_url" and plan["needs_striim"]:
-        plan = _resolve_plan(
-            command,
-            rest,
-            base_env,
-            caller_cwd,
-            bundle,
-            bundle_dir,
-            platform,
-            allow_download=True,
-            **dl_kwargs,
-        )
     deadline = time.monotonic() + lease_timeout(base_env)
 
     lease_obj = None
@@ -553,7 +573,6 @@ def launch(
         )
         try:
             # Recheck ALL bound inputs under the lease before verification or dispatch.
-            # allow_download=True only downloads when source_mode == "packages_url" and needs_striim.
             fresh = _resolve_plan(
                 command,
                 rest,
@@ -562,7 +581,6 @@ def launch(
                 bundle,
                 bundle_dir,
                 platform,
-                allow_download=True,
                 **dl_kwargs,
             )
             if fresh["key"] != plan["key"]:
@@ -592,7 +610,9 @@ def launch(
             extract_working_copy(bundle, work_dir)
         else:
             verify_working_copy(work_dir, bundle, allow_generated=True)
-            revalidate_generated_outputs(work_dir, bundle)
+            revalidate_generated_outputs(
+                work_dir, bundle, teradata_opt_in=plan["teradata_opt_in"]
+            )
 
         if exec_fn is not None:
             # Test seam: expose the direct clone module argv and prepared environment.

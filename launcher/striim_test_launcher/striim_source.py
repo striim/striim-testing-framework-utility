@@ -2,26 +2,24 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
 import re
 import secrets
+import ssl
 import tarfile
 import time
-import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
 
-import yaml
-
 from striim_test_launcher.errors import LauncherError
 from striim_test_launcher.platform_paths import user_data_root
 from striim_test_launcher.project_binding import (
-    BoundProject,
+    _lane_key,
     _machine_env_path,
     read_dotenv,
-    resolve_against,
     resolve_framework_dotenv,
 )
 
@@ -31,9 +29,14 @@ NATIVE_ONLY_ENV = "SLT_STRIIM_NATIVE_ONLY"
 TERADATA_JDBC_ENV = "SLT_TERADATA_JDBC"
 TERADATA_JDBC_JAR = "terajdbc-20.00.00.46.jar"
 
-# Private non-SLT_* hints handed from launcher to doctor (never added to doctor.known_keys).
-INTERNAL_PACKAGES_URL_ENV = "_STRIIM_TEST_PACKAGES_URL"
+# Private non-SLT_* hints handed from launcher to child/doctor (never added to doctor.known_keys).
+INTERNAL_PACKAGES_CONFIGURED_ENV = "_STRIIM_TEST_PACKAGES_CONFIGURED"
 INTERNAL_MISSING_SOURCE_HINT_ENV = "_STRIIM_TEST_MISSING_SOURCE_HINT"
+INTERNAL_SOURCE_BINDING_ENV = "_STRIIM_TEST_SOURCE_BINDING"
+INTERNAL_BOUND_MANIFEST_PATH_ENV = "_STRIIM_TEST_BOUND_MANIFEST_PATH"
+INTERNAL_BOUND_MANIFEST_SHA256_ENV = "_STRIIM_TEST_BOUND_MANIFEST_SHA256"
+INTERNAL_BOUND_MODE_ENV = "_STRIIM_TEST_BOUND_MODE"
+INTERNAL_BOUND_STRIIM_URL_ENV = "_STRIIM_TEST_BOUND_STRIIM_URL"
 
 DEFAULT_STRIIM_VERSION = "5.4.2"
 DEPS_SHA256_REL = "scripts/live/services/striim/deps.sha256"
@@ -108,12 +111,24 @@ def is_teradata_enabled(teradata_opt_in: str | None) -> bool:
     return (teradata_opt_in or "").strip() == "1"
 
 
+def resolve_striim_home(env: dict[str, str], caller_cwd: Path) -> str | None:
+    """Resolve relative ``STRIIM_HOME`` against ``caller_cwd`` without tilde expansion
+    (matching ``livetest.releases.detect_release``) so tier cwd changes never break it."""
+    raw = (env.get("STRIIM_HOME") or "").strip()
+    if not raw:
+        return None
+    p = Path(raw)
+    if not p.is_absolute():
+        p = caller_cwd / p
+    return str(p.resolve())
+
+
 def resolve_striim_version(env: dict[str, str]) -> str:
     """Mirror ``livetest.releases.resolve_release(env)['STRIIM_VERSION']``."""
     home = (env.get("STRIIM_HOME") or "").strip()
     if not home:
         return DEFAULT_STRIIM_VERSION
-    lib = Path(home).expanduser() / "lib"
+    lib = Path(home) / "lib"
     if not lib.is_dir():
         raise LauncherError(
             f"STRIIM_HOME={home!r}: no Platform-*.jar under {lib} — set STRIIM_HOME to a Striim install root"
@@ -159,6 +174,32 @@ def effective_striim_url(
     return ""
 
 
+def effective_native_only(
+    env: dict[str, str],
+    project_root: Path | None,
+    cwd: Path | None = None,
+) -> str:
+    """Resolve effective ``SLT_STRIIM_NATIVE_ONLY`` across shell > project ``.env`` >
+    ``SLT_FRAMEWORK_DOTENV`` > ``machine.env``."""
+    shell_val = (env.get(NATIVE_ONLY_ENV) or "").strip()
+    if shell_val:
+        return shell_val
+    if project_root is not None:
+        proj_val = (read_dotenv(project_root / ".env").get(NATIVE_ONLY_ENV) or "").strip()
+        if proj_val:
+            return proj_val
+    clone_dotenv = resolve_framework_dotenv(env, cwd)
+    if clone_dotenv is not None:
+        clone_val = (read_dotenv(clone_dotenv).get(NATIVE_ONLY_ENV) or "").strip()
+        if clone_val:
+            return clone_val
+    if not _lane_key(NATIVE_ONLY_ENV):
+        mach_val = (read_dotenv(_machine_env_path(env)).get(NATIVE_ONLY_ENV) or "").strip()
+        if mach_val:
+            return mach_val
+    return ""
+
+
 def check_shell_only_source_keys(
     env: dict[str, str],
     project_root: Path | None,
@@ -185,37 +226,65 @@ def check_shell_only_source_keys(
                 )
 
 
+def _sanitize_url_for_error(raw: str) -> str:
+    """Never echo credentials or userinfo in diagnostics."""
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+        if parsed.username is not None or parsed.password is not None:
+            return "<redacted URL>"
+        if parsed.scheme in ("http", "https") and parsed.hostname:
+            port = f":{parsed.port}" if parsed.port else ""
+            return f"{parsed.scheme}://{parsed.hostname}{port}{parsed.path}"
+        if parsed.scheme == "file":
+            return raw
+    except ValueError:
+        pass
+    return "<malformed URL>"
+
+
 def validate_packages_url(raw: str) -> str:
-    """Validate and normalize ``SLT_STRIIM_PACKAGES_URL`` (``http://``, ``https://``, or ``file://``)."""
+    """Validate and normalize ``SLT_STRIIM_PACKAGES_URL`` (``http://``, ``https://``, or ``file://``).
+
+    Rejects embedded credentials (userinfo), malformed URLs (e.g. unmatched brackets), query
+    strings, fragments, and control/whitespace characters with sanitized exit-2 diagnostics.
+    """
     val = (raw or "").strip()
     if not val:
         raise LauncherError(f"{PACKAGES_URL_ENV} must not be empty")
-    parsed = urllib.parse.urlsplit(val)
+    if any(ch.isspace() or ord(ch) < 32 for ch in val):
+        raise LauncherError(f"{PACKAGES_URL_ENV} contains invalid whitespace or control characters")
+    try:
+        parsed = urllib.parse.urlsplit(val)
+    except ValueError as exc:
+        raise LauncherError(f"{PACKAGES_URL_ENV} is not a valid URL: {exc}") from exc
+
     scheme = parsed.scheme.lower()
     if scheme not in ("http", "https", "file"):
         raise LauncherError(
-            f"{PACKAGES_URL_ENV}={raw!r} must use http://, https://, or file:// (got {scheme!r})"
+            f"{PACKAGES_URL_ENV} must use http://, https://, or file:// (got scheme {scheme!r})"
+        )
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise LauncherError(
+            f"{PACKAGES_URL_ENV} must not include embedded credentials (userinfo)"
         )
     if parsed.query or parsed.fragment:
         raise LauncherError(
-            f"{PACKAGES_URL_ENV}={raw!r} must be a base URL with no query string or fragment"
+            f"{PACKAGES_URL_ENV} must be a base URL with no query string or fragment"
         )
     if scheme in ("http", "https"):
         try:
             _ = parsed.port
         except ValueError as exc:
-            raise LauncherError(f"{PACKAGES_URL_ENV}={raw!r} is not a valid URL: {exc}") from exc
+            raise LauncherError(f"{PACKAGES_URL_ENV} has an invalid port: {exc}") from exc
         if not parsed.hostname:
-            raise LauncherError(f"{PACKAGES_URL_ENV}={raw!r} has no host")
+            raise LauncherError(f"{PACKAGES_URL_ENV} has no host")
         return val.rstrip("/")
     # file://
     if parsed.netloc not in ("", "localhost"):
-        raise LauncherError(
-            f"{PACKAGES_URL_ENV}={raw!r} with file:// must target the local filesystem"
-        )
+        raise LauncherError(f"{PACKAGES_URL_ENV} with file:// must target the local filesystem")
     local_dir = Path(urllib.request.url2pathname(parsed.path))
     if not local_dir.is_absolute():
-        raise LauncherError(f"{PACKAGES_URL_ENV}={raw!r} with file:// must use an absolute path")
+        raise LauncherError(f"{PACKAGES_URL_ENV} with file:// must use an absolute path")
     return val.rstrip("/")
 
 
@@ -231,17 +300,38 @@ def packages_store_dir(
     return user_data_root(env, platform=platform) / "installers" / digest
 
 
+def _variant_ref_name(*, teradata: bool) -> str:
+    return "manifest-teradata.ref" if teradata else "manifest-base.ref"
+
+
+def _variant_prefix(*, teradata: bool) -> str:
+    return "manifest-teradata-" if teradata else "manifest-base-"
+
+
 def existing_packages_manifest(
     normalized_url: str,
     version: str,
     env: dict[str, str],
     *,
+    teradata_opt_in: str = "0",
     platform: str | None = None,
 ) -> Path | None:
-    """Return the already-written manifest path for ``(normalized_url, version)`` without downloading."""
+    """Return the immutable manifest path already published for ``(normalized_url, version, teradata)``
+    without downloading anything."""
     store = packages_store_dir(normalized_url, version, env, platform=platform)
-    manifest = store / "manifest.json"
-    if store.is_symlink() or manifest.is_symlink() or not manifest.is_file():
+    if store.is_symlink() or not store.is_dir():
+        return None
+    ref_path = store / _variant_ref_name(teradata=is_teradata_enabled(teradata_opt_in))
+    if ref_path.is_symlink() or not ref_path.is_file():
+        return None
+    try:
+        name = ref_path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if not name or "/" in name or "\\" in name or name in (".", ".."):
+        return None
+    manifest = store / name
+    if manifest.is_symlink() or not manifest.is_file():
         return None
     return manifest.resolve()
 
@@ -296,13 +386,12 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def _write_json_atomic(path: Path, payload: dict) -> None:
+def _write_bytes_atomic(path: Path, data: bytes, mode: int = 0o644) -> None:
     if path.is_symlink():
         raise LauncherError(f"refusing to write through symlink: {path}")
-    data = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
     tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}-{secrets.token_hex(6)}")
     nofollow = getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, 0o644)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, mode)
     try:
         with os.fdopen(fd, "wb") as fh:
             fh.write(data)
@@ -318,36 +407,118 @@ def _write_json_atomic(path: Path, payload: dict) -> None:
         raise
 
 
-class _SafeHttpRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Allow HTTP/HTTPS redirects only (never to file:// or ftp://) and bound redirect hops."""
+def _write_json_atomic(path: Path, payload: dict, mode: int = 0o644) -> bytes:
+    data = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    _write_bytes_atomic(path, data, mode=mode)
+    return data
 
-    def __init__(self, max_redirects: int = _MAX_REDIRECTS):
-        self._max_redirects = max_redirects
 
-    def http_error_302(self, req, fp, code, msg, headers):
-        loc = headers.get("location") or headers.get("uri")
-        if loc:
-            resolved = urllib.parse.urljoin(req.full_url, loc)
-            scheme = urllib.parse.urlsplit(resolved).scheme.lower()
-            if scheme not in ("http", "https"):
-                raise LauncherError(
-                    f"refused redirect to unsupported URL scheme {scheme!r} while downloading {req.full_url}"
-                )
-        count = getattr(req, "_striim_redirect_count", 0) + 1
-        if count > self._max_redirects:
+def _open_http_following_redirects(
+    url: str,
+    *,
+    timeout_s: float,
+    deadline: float,
+    label: str,
+) -> tuple[http.client.HTTPConnection, http.client.HTTPResponse, str]:
+    """Open an HTTP/HTTPS GET connection following up to ``_MAX_REDIRECTS`` hops.
+
+    Enforces ``deadline`` across connect, headers, and redirects, and closes intermediate
+    redirect connections immediately WITHOUT draining redirect response bodies.
+    """
+    current_url = url
+    for hop in range(_MAX_REDIRECTS + 1):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
             raise LauncherError(
-                f"too many redirects (>{self._max_redirects}) while downloading {req.full_url}"
+                f"download timed out for {label} ({_sanitize_url_for_error(current_url)})"
             )
-        req._striim_redirect_count = count
-        return super().http_error_302(req, fp, code, msg, headers)
+        try:
+            parsed = urllib.parse.urlsplit(current_url)
+        except ValueError as exc:
+            raise LauncherError(f"malformed URL for {label}: {exc}") from exc
+        scheme = parsed.scheme.lower()
+        if scheme not in ("http", "https"):
+            raise LauncherError(
+                f"refused redirect to unsupported URL scheme {scheme!r} while downloading {label}"
+            )
+        if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+            raise LauncherError(f"refused URL with embedded credentials while downloading {label}")
+        host = parsed.hostname
+        if not host:
+            raise LauncherError(f"download URL for {label} has no host")
+        try:
+            port = parsed.port
+        except ValueError as exc:
+            raise LauncherError(f"invalid port in download URL for {label}: {exc}") from exc
+        target = parsed.path or "/"
+        if parsed.query:
+            target = f"{target}?{parsed.query}"
 
-    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+        step_timeout = max(0.001, min(timeout_s, remaining))
+        if scheme == "https":
+            ctx = ssl.create_default_context()
+            conn: http.client.HTTPConnection = http.client.HTTPSConnection(
+                host, port, timeout=step_timeout, context=ctx
+            )
+        else:
+            conn = http.client.HTTPConnection(host, port, timeout=step_timeout)
 
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
-        if new_req is not None:
-            new_req._striim_redirect_count = getattr(req, "_striim_redirect_count", 0)
-        return new_req
+        try:
+            conn.connect()
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError("total download deadline exceeded")
+            if conn.sock is not None:
+                conn.sock.settimeout(max(0.001, min(timeout_s, rem)))
+            conn.request(
+                "GET",
+                target,
+                headers={
+                    "User-Agent": "striim-test-launcher",
+                    "Accept-Encoding": "identity",
+                    "Connection": "close",
+                },
+            )
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError("total download deadline exceeded")
+            if conn.sock is not None:
+                conn.sock.settimeout(max(0.001, min(timeout_s, rem)))
+            resp = conn.getresponse()
+        except (TimeoutError, OSError, http.client.HTTPException) as exc:
+            try:
+                conn.close()
+            except OSError:
+                pass
+            if isinstance(exc, TimeoutError) or "timed out" in str(exc).lower():
+                raise LauncherError(
+                    f"download timed out for {label} ({_sanitize_url_for_error(current_url)})"
+                ) from exc
+            raise LauncherError(
+                f"failed to download {label} ({_sanitize_url_for_error(current_url)}): {exc}"
+            ) from exc
+
+        if resp.status in (301, 302, 303, 307, 308):
+            loc = resp.getheader("Location")
+            # Close IMMEDIATELY without draining the redirect response body.
+            try:
+                conn.close()
+            except OSError:
+                pass
+            if not loc:
+                raise LauncherError(
+                    f"redirect HTTP {resp.status} without Location header while downloading {label}"
+                )
+            if hop >= _MAX_REDIRECTS:
+                raise LauncherError(
+                    f"too many redirects (>{_MAX_REDIRECTS}) while downloading {label}"
+                )
+            current_url = urllib.parse.urljoin(current_url, loc.strip())
+            continue
+
+        return conn, resp, current_url
+
+    raise LauncherError(f"too many redirects (>{_MAX_REDIRECTS}) while downloading {label}")
 
 
 def _download_file(
@@ -360,12 +531,16 @@ def _download_file(
     expected_sha256: str | None = None,
     label: str,
 ) -> str:
-    """Download ``url`` into a unique temp file beside ``dest``, validate completeness/size/digest,
-    and atomically rename into ``dest``. Partial files are always deleted on failure."""
-    parsed = urllib.parse.urlsplit(url)
+    """Download ``url`` into a unique temp file beside ``dest``, require a complete HTTP 200
+    response (or readable local file), enforce timeouts/deadlines/size/digest, and atomically
+    rename into ``dest``. Partial files are always deleted on failure."""
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError as exc:
+        raise LauncherError(f"malformed download URL for {label}: {exc}") from exc
     scheme = parsed.scheme.lower()
     if scheme not in ("http", "https", "file"):
-        raise LauncherError(f"unsupported download URL scheme for {label}: {url!r}")
+        raise LauncherError(f"unsupported download URL scheme {scheme!r} for {label}")
     if dest.is_symlink():
         raise LauncherError(f"refusing to overwrite symlink in installer store: {dest}")
 
@@ -382,11 +557,11 @@ def _download_file(
             if scheme == "file":
                 src_path = Path(urllib.request.url2pathname(parsed.path))
                 if not src_path.is_file():
-                    raise LauncherError(f"installer file not found at {url!r} ({label})")
+                    raise LauncherError(f"installer file not found for {label}: {src_path}")
                 try:
                     st = src_path.stat()
                 except OSError as exc:
-                    raise LauncherError(f"cannot stat {url!r} ({label}): {exc}") from exc
+                    raise LauncherError(f"cannot stat installer file for {label}: {exc}") from exc
                 if st.st_size > max_bytes:
                     raise LauncherError(
                         f"{label} exceeds size limit ({st.st_size} > {max_bytes} bytes)"
@@ -409,55 +584,79 @@ def _download_file(
                         hasher.update(chunk)
                         out_fh.write(chunk)
             else:
-                opener = urllib.request.build_opener(_SafeHttpRedirectHandler())
-                req = urllib.request.Request(url, headers={"User-Agent": "striim-test-launcher"})
+                conn, resp, final_url = _open_http_following_redirects(
+                    url, timeout_s=timeout_s, deadline=deadline, label=label
+                )
                 try:
-                    resp = opener.open(req, timeout=timeout_s)
-                except LauncherError:
-                    raise
-                except urllib.error.HTTPError as exc:
-                    raise LauncherError(
-                        f"failed to download {label} from {url}: HTTP {exc.code}"
-                    ) from exc
-                except (urllib.error.URLError, TimeoutError, OSError) as exc:
-                    reason = getattr(exc, "reason", exc)
-                    if isinstance(reason, TimeoutError) or "timed out" in str(reason).lower():
+                    if resp.status != 200:
+                        if resp.status == 206:
+                            raise LauncherError(
+                                f"refused HTTP 206 partial content for {label} "
+                                f"({_sanitize_url_for_error(final_url)})"
+                            )
                         raise LauncherError(
-                            f"download timed out for {label} from {url} (timeout {timeout_s:g}s)"
-                        ) from exc
-                    raise LauncherError(f"failed to download {label} from {url}: {reason}") from exc
+                            f"failed to download {label} ({_sanitize_url_for_error(final_url)}): "
+                            f"HTTP {resp.status}"
+                        )
+                    if resp.getheader("Content-Range") is not None:
+                        raise LauncherError(
+                            f"refused unsolicited Content-Range header for {label} "
+                            f"({_sanitize_url_for_error(final_url)})"
+                        )
 
-                with resp:
-                    cl_header = resp.headers.get("Content-Length") if resp.headers else None
-                    if cl_header is not None and cl_header.strip():
+                    cl_headers = resp.headers.get_all("Content-Length") or []
+                    if len(cl_headers) > 1 and len({h.strip() for h in cl_headers}) > 1:
+                        raise LauncherError(f"conflicting Content-Length headers for {label}")
+                    if cl_headers and cl_headers[0].strip():
                         try:
-                            expected_length = int(cl_header.strip())
+                            expected_length = int(cl_headers[0].strip())
                         except ValueError as exc:
                             raise LauncherError(
-                                f"invalid Content-Length header {cl_header!r} for {label}"
+                                f"invalid Content-Length header {cl_headers[0]!r} for {label}"
                             ) from exc
                         if expected_length < 0:
                             raise LauncherError(
-                                f"invalid Content-Length header {cl_header!r} for {label}"
+                                f"invalid Content-Length header {cl_headers[0]!r} for {label}"
                             )
                         if expected_length > max_bytes:
                             raise LauncherError(
                                 f"{label} exceeds size limit ({expected_length} > {max_bytes} bytes)"
                             )
+
+                    # Require reliable framing (Content-Length or chunked TE) so a silently
+                    # truncated unframed close-delimited 200 can never become a permanent pin.
+                    if not resp.chunked and expected_length is None:
+                        raise LauncherError(
+                            f"refused unframed HTTP 200 response (missing Content-Length and "
+                            f"chunked transfer encoding) for {label} ({_sanitize_url_for_error(final_url)})"
+                        )
+
                     while True:
-                        if time.monotonic() > deadline:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
                             raise LauncherError(
-                                f"download timed out for {label} from {url} after {total_timeout_s:g}s"
+                                f"download timed out for {label} after {total_timeout_s:g}s"
                             )
+                        if conn.sock is not None:
+                            conn.sock.settimeout(max(0.001, min(timeout_s, remaining)))
                         try:
-                            chunk = resp.read(_CHUNK_SIZE)
-                        except (TimeoutError, OSError) as exc:
+                            # read1 performs a single underlying recv so trickle servers cannot
+                            # starve the total deadline while buffering up to 1 MiB.
+                            chunk = resp.read1(_CHUNK_SIZE)
+                        except http.client.IncompleteRead as exc:
+                            raise LauncherError(
+                                f"partial/incomplete HTTP transfer refused for {label} "
+                                f"({_sanitize_url_for_error(final_url)}): {exc}"
+                            ) from exc
+                        except (TimeoutError, OSError, http.client.HTTPException) as exc:
                             if isinstance(exc, TimeoutError) or "timed out" in str(exc).lower():
                                 raise LauncherError(
-                                    f"download timed out for {label} from {url} (timeout {timeout_s:g}s)"
+                                    f"download timed out for {label} "
+                                    f"({_sanitize_url_for_error(final_url)})"
                                 ) from exc
                             raise LauncherError(
-                                f"download interrupted (partial transfer) for {label} from {url}: {exc}"
+                                f"download interrupted (partial transfer) for {label} "
+                                f"({_sanitize_url_for_error(final_url)}): {exc}"
                             ) from exc
                         if not chunk:
                             break
@@ -468,19 +667,26 @@ def _download_file(
                             )
                         hasher.update(chunk)
                         out_fh.write(chunk)
+                finally:
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
 
             if total_read == 0:
-                raise LauncherError(f"partial/empty download refused for {label} from {url}")
+                raise LauncherError(
+                    f"partial/empty download refused for {label} ({_sanitize_url_for_error(url)})"
+                )
             if expected_length is not None and total_read != expected_length:
                 raise LauncherError(
-                    f"partial/truncated download refused for {label} from {url}: "
+                    f"partial/truncated download refused for {label} ({_sanitize_url_for_error(url)}): "
                     f"received {total_read} of {expected_length} bytes"
                 )
             got_sha = hasher.hexdigest()
             if expected_sha256 is not None and got_sha != expected_sha256:
                 raise LauncherError(
-                    f"digest mismatch for {label} from {url}: downloaded file changed from "
-                    f"expected SHA-256 (refusing to re-pin)"
+                    f"digest mismatch for {label} ({_sanitize_url_for_error(url)}): downloaded "
+                    f"file changed from expected SHA-256 (refusing to re-pin)"
                 )
             out_fh.flush()
             os.fsync(out_fh.fileno())
@@ -496,11 +702,11 @@ def _download_file(
         raise
 
 
-def _read_existing_pins(pins_path: Path, manifest_path: Path) -> dict[str, str]:
-    """Load recorded write-once digests from ``pins.json`` and ``manifest.json`` and verify consistency."""
+def _read_existing_pins(store_dir: Path, pins_path: Path) -> dict[str, str]:
+    """Load recorded write-once digests from ``pins.json`` and any published immutable manifests."""
     pins: dict[str, str] = {}
 
-    def _load(path: Path, *, required_schema: int) -> dict[str, str]:
+    def _load(path: Path) -> dict[str, str]:
         if path.is_symlink():
             raise LauncherError(f"refusing symlink in installer store: {path}")
         if not path.exists():
@@ -509,7 +715,7 @@ def _read_existing_pins(pins_path: Path, manifest_path: Path) -> dict[str, str]:
             doc = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
             raise LauncherError(f"cannot read installer store record {path}: {exc}") from exc
-        if not isinstance(doc, dict) or doc.get("schemaVersion") != required_schema:
+        if not isinstance(doc, dict) or doc.get("schemaVersion") != 1:
             raise LauncherError(f"invalid schema in installer store record {path}")
         raw_sha = doc.get("sha256")
         if not isinstance(raw_sha, dict):
@@ -523,16 +729,24 @@ def _read_existing_pins(pins_path: Path, manifest_path: Path) -> dict[str, str]:
             parsed[k] = v.lower()
         return parsed
 
-    from_pins = _load(pins_path, required_schema=1)
-    from_manifest = _load(manifest_path, required_schema=1)
-    for k, v in from_pins.items():
-        if k in from_manifest and from_manifest[k] != v:
-            raise LauncherError(
-                f"installer store pin conflict for {k!r} between {pins_path} and {manifest_path}"
-            )
-        pins[k] = v
-    for k, v in from_manifest.items():
-        pins.setdefault(k, v)
+    records = [pins_path]
+    for ref_name in (_variant_ref_name(teradata=False), _variant_ref_name(teradata=True)):
+        ref_path = store_dir / ref_name
+        if ref_path.is_symlink():
+            raise LauncherError(f"refusing symlink in installer store: {ref_path}")
+        if ref_path.is_file():
+            mname = ref_path.read_text(encoding="utf-8").strip()
+            if mname and "/" not in mname and "\\" not in mname:
+                records.append(store_dir / mname)
+
+    for rec_path in records:
+        loaded = _load(rec_path)
+        for k, v in loaded.items():
+            if k in pins and pins[k] != v:
+                raise LauncherError(
+                    f"installer store pin conflict for {k!r} in {rec_path}"
+                )
+            pins[k] = v
     return pins
 
 
@@ -583,13 +797,15 @@ def ensure_packages_manifest(
     lock_timeout_s: float = DEFAULT_STORE_LOCK_TIMEOUT_S,
 ) -> Path:
     """Download/verify Striim ``.deb``s from ``packages_url`` and third-party drivers from their
-    published URLs into the user data dir, record write-once installer pins in ``manifest.json``,
-    and verify every file against its recorded/shipped digest on every run.
+    published URLs into the user data dir, record write-once installer pins in ``pins.json``,
+    and publish an IMMUTABLE per-effective-set manifest file beside ``files/``.
 
     A changed file at the same URL (or on disk) is refused with exit 2 and never silently re-pinned.
-    Returns the resolved absolute path to the store's ``manifest.json``.
+    Enabling Teradata publishes a separate immutable manifest without touching the base manifest.
+    Returns the resolved absolute path to the immutable manifest for this effective set.
     """
     normalized_url = validate_packages_url(packages_url)
+    url_sha = hashlib.sha256(normalized_url.encode("utf-8")).hexdigest()
     shipped_drivers = read_bundle_deps_sha256(bundle)
     teradata = is_teradata_enabled(teradata_opt_in)
     deb_names = required_deb_names(version)
@@ -611,7 +827,6 @@ def ensure_packages_manifest(
 
         source_path = store_dir / "source.json"
         pins_path = store_dir / "pins.json"
-        manifest_path = store_dir / "manifest.json"
 
         if source_path.is_symlink():
             raise LauncherError(f"installer store source record {source_path} is a symlink")
@@ -623,17 +838,16 @@ def ensure_packages_manifest(
             if (
                 not isinstance(src_doc, dict)
                 or src_doc.get("schemaVersion") != 1
-                or src_doc.get("url") != normalized_url
+                or src_doc.get("urlSha256") != url_sha
                 or src_doc.get("version") != version
             ):
                 raise LauncherError(
-                    f"installer store {store_dir} source record does not match "
-                    f"({normalized_url}, {version})"
+                    f"installer store {store_dir} source record does not match expected source/version"
                 )
 
-        recorded = _read_existing_pins(pins_path, manifest_path)
-        manifest_sha = dict(recorded)
+        recorded = _read_existing_pins(store_dir, pins_path)
         deb_pins = {k: v for k, v in recorded.items() if k not in shipped_drivers}
+        effective_sha: dict[str, str] = {}
 
         # 1. Striim .deb installers from customer-supplied SLT_STRIIM_PACKAGES_URL.
         for name in deb_names:
@@ -655,7 +869,7 @@ def ensure_packages_manifest(
                         f"digest mismatch for cached installer {name} in {files_dir}: "
                         f"differs from recorded SHA-256 (refusing to re-pin)"
                     )
-                manifest_sha[name] = pinned
+                effective_sha[name] = pinned
             else:
                 got = _download_file(
                     f"{normalized_url}/{name}",
@@ -669,7 +883,7 @@ def ensure_packages_manifest(
                 if pinned is None:
                     deb_pins[name] = got
                     _write_json_atomic(pins_path, {"schemaVersion": 1, "sha256": deb_pins})
-                manifest_sha[name] = got
+                effective_sha[name] = got
 
         # 2. Third-party drivers from published URLs, ALWAYS verified against deps.sha256.
         for name in driver_names:
@@ -693,7 +907,7 @@ def ensure_packages_manifest(
                         f"digest mismatch for cached third-party driver {name} in {files_dir} "
                         f"against shipped {DEPS_SHA256_REL}"
                     )
-                manifest_sha[name] = expected_sha
+                effective_sha[name] = expected_sha
             else:
                 url = url_map.get(name)
                 if not url:
@@ -707,17 +921,48 @@ def ensure_packages_manifest(
                     expected_sha256=expected_sha,
                     label=name,
                 )
-                manifest_sha[name] = expected_sha
+                effective_sha[name] = expected_sha
 
         if not source_path.exists():
             _write_json_atomic(
                 source_path,
-                {"schemaVersion": 1, "url": normalized_url, "version": version},
+                {"schemaVersion": 1, "urlSha256": url_sha, "version": version},
             )
-        _write_json_atomic(
-            manifest_path,
-            {"directory": "files", "schemaVersion": 1, "sha256": manifest_sha},
-        )
+
+        # Publish an IMMUTABLE manifest for this exact effective set (never rewriting another set's).
+        manifest_payload = {
+            "directory": "files",
+            "schemaVersion": 1,
+            "sha256": dict(sorted(effective_sha.items())),
+        }
+        manifest_bytes = (json.dumps(manifest_payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
+        manifest_name = f"{_variant_prefix(teradata=teradata)}{manifest_sha[:16]}.json"
+        manifest_path = store_dir / manifest_name
+        ref_path = store_dir / _variant_ref_name(teradata=teradata)
+
+        if manifest_path.is_symlink():
+            raise LauncherError(f"refusing symlink in installer store: {manifest_path}")
+        if manifest_path.exists():
+            if manifest_path.read_bytes() != manifest_bytes:
+                raise LauncherError(
+                    f"immutable manifest {manifest_path} content mismatch; refusing to overwrite"
+                )
+        else:
+            _write_bytes_atomic(manifest_path, manifest_bytes)
+
+        if ref_path.is_symlink():
+            raise LauncherError(f"refusing symlink in installer store: {ref_path}")
+        if ref_path.exists():
+            existing_ref = ref_path.read_text(encoding="utf-8").strip()
+            if existing_ref != manifest_name:
+                raise LauncherError(
+                    f"installer store ref {ref_path} already points to {existing_ref!r}, "
+                    f"cannot switch to {manifest_name!r}"
+                )
+        else:
+            _write_bytes_atomic(ref_path, (manifest_name + "\n").encode("utf-8"))
+
         return manifest_path.resolve()
     finally:
         try:
@@ -726,215 +971,80 @@ def ensure_packages_manifest(
             pass
 
 
-# --- Command / selection analysis for Striim requirement ------------------------------------
-
-def _load_manifest_doc(bound: BoundProject) -> dict:
-    try:
-        doc = yaml.safe_load(bound.manifest.read_text(encoding="utf-8"))
-        return doc if isinstance(doc, dict) else {}
-    except (OSError, UnicodeDecodeError, yaml.YAMLError):
-        return {}
-
-
-def _suite_roots(bound: BoundProject, doc: dict, tier: str) -> list[Path]:
-    suites = doc.get("suites")
-    if not isinstance(suites, dict) or tier not in suites:
-        return []
-    raw = suites[tier]
-    items = [raw] if isinstance(raw, str) else (list(raw) if isinstance(raw, list) else [])
-    roots: list[Path] = []
-    for item in items:
-        if isinstance(item, str) and item.strip():
-            roots.append(resolve_against(item.strip(), bound.root))
-    return roots
-
-
-def _case_ids_under(roots: list[Path], project_root: Path) -> set[str]:
-    ids: set[str] = set()
-    for root in roots:
-        if not root.is_dir():
-            continue
-        for test_yaml in root.rglob("test.yaml"):
-            case_dir = test_yaml.parent.resolve()
-            ids.add(case_dir.name)
-            try:
-                ids.add(case_dir.relative_to(project_root).as_posix())
-            except ValueError:
-                pass
-            try:
-                mdoc = yaml.safe_load(test_yaml.read_text(encoding="utf-8"))
-                if isinstance(mdoc, dict) and isinstance(mdoc.get("name"), str) and mdoc["name"].strip():
-                    ids.add(mdoc["name"].strip())
-            except (OSError, UnicodeDecodeError, yaml.YAMLError):
-                pass
-    return ids
-
-
-def _parse_run_args(module_argv: list[str]) -> tuple[bool, str | None, str | None, str | None, list[str]]:
-    """Lightweight parser for ``run`` arguments: returns ``(dry_run, tier, suite, path, cases)``."""
-    args = list(module_argv[1:]) if module_argv and module_argv[0] == "run" else list(module_argv)
-    dry_run = False
-    tier: str | None = None
-    suite: str | None = None
-    pos_path: str | None = None
-    cases: list[str] = []
-    i = 0
-    while i < len(args):
-        tok = args[i]
-        if tok == "--":
-            if i + 1 < len(args) and pos_path is None:
-                pos_path = args[i + 1]
-            break
-        if tok == "--dry-run":
-            dry_run = True
-            i += 1
-        elif tok in ("--parallel", "--keep-resources"):
-            i += 1
-        elif tok == "--tier" and i + 1 < len(args):
-            tier = args[i + 1]
-            i += 2
-        elif tok.startswith("--tier="):
-            tier = tok.split("=", 1)[1]
-            i += 1
-        elif tok == "--suite" and i + 1 < len(args):
-            suite = args[i + 1]
-            i += 2
-        elif tok.startswith("--suite="):
-            suite = tok.split("=", 1)[1]
-            i += 1
-        elif tok == "--targets" and i + 1 < len(args):
-            i += 2
-        elif tok.startswith("--targets="):
-            i += 1
-        elif tok == "--case":
-            i += 1
-            while i < len(args) and not args[i].startswith("-"):
-                cases.append(args[i])
-                i += 1
-        elif tok.startswith("--case="):
-            cases.append(tok.split("=", 1)[1])
-            i += 1
-        elif tok.startswith("-"):
-            i += 1
-        else:
-            if pos_path is None:
-                pos_path = tok
-            i += 1
-    return dry_run, tier, suite, pos_path, cases
-
-
-def _path_under_any(path: Path, roots: list[Path]) -> bool:
-    rp = path.resolve()
-    return any(rp == r or r in rp.parents for r in roots)
-
-
-def command_requires_striim(
-    command: str,
-    target_module: str,
-    module_argv: list[str],
-    bound: BoundProject | None,
-    caller_cwd: Path,
+def write_source_binding(
+    normalized_url: str,
+    version: str,
+    env: dict[str, str],
+    bundle_dir: Path,
     *,
-    env: dict[str, str] | None = None,
-) -> bool:
-    """True when this invocation will provision or execute against Striim (and therefore requires
-    a Striim source and may download from ``SLT_STRIIM_PACKAGES_URL``).
+    teradata_opt_in: str = "0",
+    platform: str | None = None,
+    driver_urls: dict[str, str] | None = None,
+    timeout_s: float = DEFAULT_DOWNLOAD_TIMEOUT_S,
+    total_timeout_s: float = DEFAULT_DOWNLOAD_TOTAL_TIMEOUT_S,
+    max_deb_bytes: int = DEFAULT_MAX_DEB_BYTES,
+    max_driver_bytes: int = DEFAULT_MAX_DRIVER_BYTES,
+) -> Path:
+    """Write a private ``0o600`` lazy-materialization binding file inside the user data dir so
+    the child process never carries the literal packages URL in its environment."""
+    store_dir = packages_store_dir(normalized_url, version, env, platform=platform)
+    if store_dir.is_symlink():
+        raise LauncherError(f"installer store path {store_dir} is a symlink")
+    store_dir.mkdir(parents=True, exist_ok=True)
+    record = {
+        "bundleDir": str(bundle_dir.resolve()),
+        "driverUrls": dict(driver_urls) if driver_urls else None,
+        "home": env.get("HOME"),
+        "maxDebBytes": max_deb_bytes,
+        "maxDriverBytes": max_driver_bytes,
+        "platform": platform,
+        "schemaVersion": 1,
+        "teradataOptIn": teradata_opt_in,
+        "timeoutS": timeout_s,
+        "totalTimeoutS": total_timeout_s,
+        "url": normalized_url,
+        "version": version,
+        "xdgDataHome": env.get("XDG_DATA_HOME"),
+    }
+    digest = hashlib.sha256(
+        json.dumps(record, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()[:16]
+    binding_path = store_dir / f".binding-{digest}.json"
+    _write_json_atomic(binding_path, record, mode=0o600)
+    return binding_path.resolve()
 
-    ``list``, ``run --dry-run``, ``doctor``, ``fetch``, ``ledger``, teardown/stop commands,
-    pure DB ``service live start <db>``, and integration-only runs all return False.
-    """
-    if command in ("list", "doctor", "fetch", "ledger"):
-        return False
 
-    if command == "preflight":
-        # `--teardown` tears down containers; provision and `--restart-app-nodes` need Striim.
-        for tok in module_argv:
-            if tok == "--":
-                break
-            if tok == "--teardown":
-                return False
-        return True
+def materialize_from_binding(binding_path: Path | str) -> tuple[Path, str]:
+    """Lazy materialization invoked only when a real clone live boundary needs installers."""
+    from striim_test_launcher.inventory import load_bundle
 
-    if command == "service":
-        if target_module != "livetest.cli":
-            return False
-        if not module_argv or module_argv[0] != "start":
-            return False
-        targets = [t for t in module_argv[1:] if not t.startswith("-")]
-        if any(t in ("striim", "all") for t in targets):
-            return True
-        if bound is not None and targets:
-            doc = _load_manifest_doc(bound)
-            live_roots = _suite_roots(bound, doc, "live")
-            # Also honor SLT_LIVE_CASES when no manifest live suite is declared.
-            if not live_roots and env is not None:
-                raw_lc = (env.get("SLT_LIVE_CASES") or "").strip()
-                if not raw_lc:
-                    raw_lc = (read_dotenv(bound.root / ".env").get("SLT_LIVE_CASES") or "").strip()
-                if raw_lc:
-                    for part in raw_lc.split(os.pathsep):
-                        if part.strip():
-                            live_roots.append(resolve_against(part.strip(), bound.root))
-            if live_roots:
-                live_ids = _case_ids_under(live_roots, bound.root)
-                if any(t in live_ids for t in targets):
-                    return True
-        return False
+    path = Path(binding_path)
+    if path.is_symlink() or not path.is_file():
+        raise LauncherError(f"Striim source binding file is missing or invalid: {path}")
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise LauncherError(f"cannot read Striim source binding {path}: {exc}") from exc
+    if not isinstance(doc, dict) or doc.get("schemaVersion") != 1:
+        raise LauncherError(f"invalid Striim source binding schema in {path}")
 
-    if command == "run":
-        dry_run, tier, suite, pos_path, cases = _parse_run_args(module_argv)
-        if dry_run:
-            return False
-        if bound is None:
-            return False
-        doc = _load_manifest_doc(bound)
-        live_roots = _suite_roots(bound, doc, "live")
-        int_roots = _suite_roots(bound, doc, "integration") + _suite_roots(bound, doc, "perf")
-        runners = doc.get("runners") if isinstance(doc.get("runners"), list) else []
-        runner_tiers = {
-            r.get("name"): r.get("tier")
-            for r in runners
-            if isinstance(r, dict) and isinstance(r.get("name"), str)
-        }
-
-        if tier is not None:
-            return tier == "live"
-        if not live_roots:
-            return False
-        if pos_path is not None:
-            resolved = resolve_against(pos_path, caller_cwd)
-            in_live = _path_under_any(resolved, live_roots)
-            in_int = _path_under_any(resolved, int_roots)
-            if in_int and not in_live:
-                return False
-            return True
-        if suite is not None:
-            if suite in runner_tiers:
-                return runner_tiers[suite] == "live"
-            resolved = resolve_against(suite, bound.root)
-            in_live = _path_under_any(resolved, live_roots)
-            in_int = _path_under_any(resolved, int_roots)
-            if in_int and not in_live:
-                return False
-            return True
-        if cases and int_roots:
-            live_ids = _case_ids_under(live_roots, bound.root)
-            int_ids = _case_ids_under(int_roots, bound.root)
-            matched_live = False
-            all_int_only = True
-            for cid in cases:
-                if cid.startswith("live:"):
-                    matched_live = True
-                    all_int_only = False
-                elif cid.startswith(("integration:", "perf:")):
-                    continue
-                elif cid in live_ids:
-                    matched_live = True
-                    all_int_only = False
-                elif cid not in int_ids:
-                    all_int_only = False
-            if all_int_only and not matched_live:
-                return False
-        return True
-
-    return False
+    env: dict[str, str] = {}
+    if doc.get("xdgDataHome"):
+        env["XDG_DATA_HOME"] = str(doc["xdgDataHome"])
+    if doc.get("home"):
+        env["HOME"] = str(doc["home"])
+    bundle = load_bundle(Path(doc["bundleDir"]))
+    manifest_path = ensure_packages_manifest(
+        doc["url"],
+        doc["version"],
+        env,
+        bundle,
+        teradata_opt_in=str(doc.get("teradataOptIn") or "0"),
+        platform=doc.get("platform"),
+        driver_urls=doc.get("driverUrls"),
+        timeout_s=float(doc.get("timeoutS", DEFAULT_DOWNLOAD_TIMEOUT_S)),
+        total_timeout_s=float(doc.get("totalTimeoutS", DEFAULT_DOWNLOAD_TOTAL_TIMEOUT_S)),
+        max_deb_bytes=int(doc.get("maxDebBytes", DEFAULT_MAX_DEB_BYTES)),
+        max_driver_bytes=int(doc.get("maxDriverBytes", DEFAULT_MAX_DRIVER_BYTES)),
+    )
+    return manifest_path, _sha256_file(manifest_path)

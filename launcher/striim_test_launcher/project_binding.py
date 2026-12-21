@@ -187,11 +187,16 @@ def effective_installer_digest(
     *,
     teradata_opt_in: str | None = None,
     resolved_manifest: Path | None = None,
+    packages_url_normalized: str | None = None,
     striim_version: str | None = None,
 ) -> str:
     """Digest of the effective Striim installer inputs that participate in the working-copy key."""
     manifest_raw = (env.get("SLT_STRIIM_DEPS_MANIFEST") or "").strip()
-    url_raw = (env.get("SLT_STRIIM_PACKAGES_URL") or "").strip()
+    url_raw = (
+        packages_url_normalized
+        if packages_url_normalized is not None
+        else (env.get("SLT_STRIIM_PACKAGES_URL") or "").strip()
+    )
     teradata_raw = (
         effective_teradata_opt_in(env, project_root, cwd)
         if teradata_opt_in is None
@@ -204,7 +209,10 @@ def effective_installer_digest(
     )
 
     parts: list[str] = []
-    if resolved_manifest is not None:
+    if url_raw:
+        url_sha = hashlib.sha256(url_raw.encode("utf-8")).hexdigest()
+        parts.append(f"packages-url:{url_sha}:{version_raw}")
+    elif resolved_manifest is not None:
         mpath = resolved_manifest.resolve()
         try:
             if mpath.is_file():
@@ -224,8 +232,6 @@ def effective_installer_digest(
                 parts.append(f"manifest-missing:{mpath}")
         except OSError:
             parts.append(f"manifest-unreadable:{mpath}")
-    elif url_raw:
-        parts.append(f"packages-url:{url_raw}:{version_raw}")
     else:
         parts.append("none")
 

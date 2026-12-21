@@ -80,6 +80,8 @@ def main() -> int:
     manifest_raw = spec.get("manifest")
     expected_teradata = spec.get("teradataOptIn")
     expected_native = spec.get("nativeMode")
+    expected_striim_url = spec.get("expectedStriimUrl")
+    source_mode = spec.get("sourceMode")
 
     # Never allow SLT_STRIIM_PACKAGES_URL to reach any child module.
     os.environ.pop(PACKAGES_URL_ENV, None)
@@ -133,17 +135,26 @@ def main() -> int:
                 )
             os.environ["SLT_TERADATA_JDBC"] = norm_clone_td
 
-            # Verify effective STRIIM_URL mode agrees with launcher and pin SLT_STRIIM_NATIVE_ONLY=1.
+            # Verify exact effective STRIIM_URL agrees with launcher (catches both mode flips
+            # and nonempty-to-nonempty URL switches) and pin the bound endpoint and native flag.
             try:
                 clone_url = (live_paths._lookup("STRIIM_URL", os.environ)[0] or "").strip()
             except (live_paths.PathConfigError, live_project.ProjectError, live_project.LayoutError) as exc:
                 raise LauncherError(str(exc)) from exc
+            if expected_striim_url is not None and clone_url != expected_striim_url:
+                raise LauncherError(
+                    "STRIIM_URL changed between launcher and clone handoff; retry"
+                )
             if expected_native is not None and bool(clone_url) != bool(expected_native):
                 raise LauncherError(
                     "STRIIM_URL mode changed between launcher and clone handoff; retry"
                 )
             if clone_url:
                 os.environ[NATIVE_ONLY_ENV] = "1"
+                if command != "doctor":
+                    os.environ["STRIIM_URL"] = clone_url
+            elif source_mode in ("manifest", "packages_url"):
+                os.environ[NATIVE_ONLY_ENV] = "0"
 
             # Maintenance commands import livetest.plugin / preflight which freeze SLT_LIVE_CASES
             # at import time. Export the manifest's case roots (including extra live roots) BEFORE
