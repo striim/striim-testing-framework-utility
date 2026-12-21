@@ -1023,15 +1023,18 @@ def test_no_reap_grace_expiry_for_separate_session_descendant(tmp_path, monkeypa
     lock_path = tmp_path / "leases" / "long.lock"
     work_dir = tmp_path / "work" / "proj"
     started = tmp_path / "grandchild-started"
+    release_marker = tmp_path / "release-grandchild"
     finished = tmp_path / "grandchild-finished"
 
-    # Simulate a CLI process holding the lease fd via _STRIIM_TEST_LEASE_FD, spawning a
-    # separate-session child with runner.execute, and dying immediately while the child runs 1.5s.
+    # Hold a separate-session child at a release marker while the parent exits via release();
+    # verify both an early and a late busy check while the child is still held, then release.
     child_script = tmp_path / "child_runner.py"
     child_script.write_text(
         "import time\nfrom pathlib import Path\n"
         f"Path({str(started)!r}).write_text('1')\n"
-        "time.sleep(1.5)\n"
+        f"deadline = time.monotonic() + 15.0\n"
+        f"while not Path({str(release_marker)!r}).is_file() and time.monotonic() < deadline:\n"
+        "    time.sleep(0.03)\n"
         f"Path({str(finished)!r}).write_text('1')\n",
         encoding="utf-8",
     )
@@ -1048,20 +1051,30 @@ os.environ["_STRIIM_TEST_LEASE_FD"] = str(fd)
 lease_fds = dispatch._lease_pass_fds()
 assert lease_fds == (fd,), lease_fds
 subprocess.Popen([sys.executable, {str(child_script)!r}], start_new_session=True, pass_fds=lease_fds)
+l.release()
 os._exit(5)
 """
     p = subprocess.Popen([sys.executable, "-c", cli_sim])
     assert p.wait(timeout=10) == 5
 
-    deadline = time.monotonic() + 5.0
-    while not started.is_file() and time.monotonic() < deadline:
-        time.sleep(0.03)
-    assert started.is_file()
+    try:
+        deadline = time.monotonic() + 5.0
+        while not started.is_file() and time.monotonic() < deadline:
+            time.sleep(0.03)
+        assert started.is_file()
 
-    # While the separate-session child is still alive after parent exit, lease MUST stay busy.
-    with pytest.raises(errors.LauncherError, match="busy"):
-        lease.WorkingCopyLease.acquire(lock_path, work_dir, timeout=0.2)
-    assert not finished.is_file()
+        # Early busy check while child is held.
+        with pytest.raises(errors.LauncherError, match="busy"):
+            lease.WorkingCopyLease.acquire(lock_path, work_dir, timeout=0.2)
+        assert not finished.is_file()
+
+        # Late busy check after waiting in the held interval (catches premature unlock).
+        time.sleep(0.8)
+        with pytest.raises(errors.LauncherError, match="busy"):
+            lease.WorkingCopyLease.acquire(lock_path, work_dir, timeout=0.2)
+        assert not finished.is_file()
+    finally:
+        release_marker.write_text("go", encoding="utf-8")
 
     wait_done = time.monotonic() + 6.0
     while not finished.is_file() and time.monotonic() < wait_done:
@@ -1081,7 +1094,7 @@ def test_lease_record_write_failure_never_unlocks_running_child(tmp_path, monkey
     lock_path = tmp_path / "leases" / "enospc.lock"
     work_dir = tmp_path / "work" / "proj"
 
-    # A write error during acquire aborts cleanly before any child exists and leaves lease unlocked.
+    # 1. Pre-exec ENOSPC control: write error during acquire aborts cleanly before any child exists.
     def boom(self):
         raise OSError(28, "No space left on device")
 
@@ -1090,7 +1103,39 @@ def test_lease_record_write_failure_never_unlocks_running_child(tmp_path, monkey
         lease.WorkingCopyLease.acquire(lock_path, work_dir, timeout=1.0, command=["list"])
     monkeypatch.undo()
 
-    # Subsequent acquisition succeeds immediately.
+    # 2. Post-spawn release control: calling parent lease.release() while a child shares the OFD
+    # MUST NOT unlock the kernel flock (catches restoring explicit LOCK_UN in release()).
+    started = tmp_path / "holder-started"
+    release_marker = tmp_path / "holder-go"
+    finished = tmp_path / "holder-done"
+    holder = lease.WorkingCopyLease.acquire(lock_path, work_dir, timeout=1.0, command=["list"])
+    fd = holder.prepare_for_exec()
+    child = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import time; from pathlib import Path; "
+            f"Path({str(started)!r}).write_text('1'); "
+            "d = time.monotonic() + 15.0\n"
+            f"while not Path({str(release_marker)!r}).is_file() and time.monotonic() < d: time.sleep(0.03)\n"
+            f"Path({str(finished)!r}).write_text('1')",
+        ],
+        pass_fds=(fd,),
+    )
+    try:
+        deadline = time.monotonic() + 5.0
+        while not started.is_file() and time.monotonic() < deadline:
+            time.sleep(0.03)
+        assert started.is_file()
+        holder.release()
+        with pytest.raises(errors.LauncherError, match="busy"):
+            lease.WorkingCopyLease.acquire(lock_path, work_dir, timeout=0.2)
+        assert not finished.is_file()
+    finally:
+        release_marker.write_text("go", encoding="utf-8")
+        child.wait(timeout=10)
+
+    # Subsequent acquisition succeeds immediately once child exits.
     with lease.WorkingCopyLease.acquire(lock_path, work_dir, timeout=1.0, command=["list"]):
         pass
 
@@ -1438,14 +1483,70 @@ def test_release_validation_rejects_modified_launcher_bytes_and_bad_inventory_sc
         tmp_path / "empty-bootstrap.whl",
         lambda members, _di: members.__setitem__("striim_test_launcher/_child_bootstrap.py", b""),
     )
-    with pytest.raises(release.Refused, match="_child_bootstrap.py"):
+    # 3. Loader-specific rejection: bytecode entry in inventory.json (with valid digests & RECORD)
+    # must trigger launcher load_bundle rejection specifically (proving load_bundle ran).
+    def add_pyc_inventory_entry(members, _di):
+        inv = json.loads(members["striim_test_launcher/_data/inventory.json"].decode("utf-8"))
+        inv["entries"].append(
+            {
+                "executable": False,
+                "path": "scripts/live/livetest/bad.pyc",
+                "sha256": hashlib.sha256(b"pyc").hexdigest(),
+                "type": "file",
+            }
+        )
+        inv_bytes = (json.dumps(inv, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        members["striim_test_launcher/_data/inventory.json"] = inv_bytes
+        rel = json.loads(members["striim_test_launcher/_data/release.json"].decode("utf-8"))
+        inv_sha = hashlib.sha256(inv_bytes).hexdigest()
+        rel["inventorySha256"] = inv_sha
+        rel["releaseDigest"] = hashlib.sha256(
+            f"{rel['version']}\n{rel['gitSha']}\n{rel['payloadSha256']}\n{inv_sha}\n".encode("utf-8")
+        ).hexdigest()
+        members["striim_test_launcher/_data/release.json"] = (
+            json.dumps(rel, indent=2, sort_keys=True) + "\n"
+        ).encode("utf-8")
+
+    bad_loader_whl = _rewrite_wheel_with_record(
+        reg_wheel, tmp_path / "bad-loader-pyc.whl", add_pyc_inventory_entry
+    )
+    with pytest.raises(release.Refused, match="load_bundle"):
         release.validate_wheel(
-            bad_mod_whl,
+            bad_loader_whl,
+            expected_version=root_proj["version"],
+            expected_commit=commit,
+            root_project=root_proj,
+        )
+
+    # 4. Modified launcher module ZIP executable bit (0100775 vs non-executable export) with valid
+    # RECORD -> Refused when validated against the clean export directory.
+    bad_mode_whl = tmp_path / "bad-launcher-mode.whl"
+    with zipfile.ZipFile(reg_wheel, "r") as src, zipfile.ZipFile(bad_mode_whl, "w") as dst:
+        for info in src.infolist():
+            data = src.read(info.filename)
+            new_info = zipfile.ZipInfo(info.filename, date_time=info.date_time)
+            new_info.compress_type = info.compress_type
+            new_info.external_attr = info.external_attr
+            if info.filename == "striim_test_launcher/_child_bootstrap.py":
+                new_info.external_attr = (0o100775 << 16)
+            dst.writestr(new_info, data)
+    with pytest.raises(release.Refused, match="executable bit"):
+        release.validate_wheel(
+            bad_mode_whl,
             expected_version=root_proj["version"],
             expected_commit=commit,
             root_project=root_proj,
             export_dir=REPO,
         )
+
+    # Positive control: unmodified wheel passes validate_wheel with export_dir.
+    release.validate_wheel(
+        reg_wheel,
+        expected_version=root_proj["version"],
+        expected_commit=commit,
+        root_project=root_proj,
+        export_dir=REPO,
+    )
 
 
 # --- missing external SLT_SERVICES_DIR preserves clone exit 2 and diagnostic ----------------
@@ -1666,11 +1767,35 @@ def test_lease_pass_fds_inert_when_unset_and_refuses_invalid(tmp_path):
     assert dispatch._lease_pass_fds({}) == ()
     assert dispatch._lease_pass_fds({"_STRIIM_TEST_LEASE_FD": ""}) == ()
 
-    # Refuses invalid, stdio, closed, or directory descriptors with CONFIG (exit 2).
-    for bad in ("not-a-number", "0", "2", "99999"):
+    # Refuses invalid, stdio, closed, oversized, or directory descriptors with CONFIG (exit 2).
+    for bad in ("not-a-number", "0", "2", "99999", "4294967296", str(1 << 80)):
         with pytest.raises(CliError) as exc:
             dispatch._lease_pass_fds({"_STRIIM_TEST_LEASE_FD": bad})
         assert exc.value.code == CONFIG
+
+    # End-to-end clone check: oversized decimal exits 2 before creating any run directory.
+    proj = tmp_path / "proj-overflow"
+    shutil.copytree(REPO / "templates" / "consumer-repo", proj)
+    pypath = os.pathsep.join(
+        str(REPO / p) for p in ("scripts/cli", "scripts/live", "scripts/integration")
+    )
+    r_ov = subprocess.run(
+        [sys.executable, "-m", "striim_test", "list", "--targets", "gold-targets.yaml"],
+        cwd=proj,
+        env=_clean_sub_env(
+            {
+                "PYTHONPATH": pypath,
+                "SLT_LOCK_DIR": str(tmp_path / "locks"),
+                "_STRIIM_TEST_LEASE_FD": "4294967296",
+            }
+        ),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert r_ov.returncode == 2, f"stdout={r_ov.stdout}\nstderr={r_ov.stderr}"
+    assert "_STRIIM_TEST_LEASE_FD" in r_ov.stderr
+    assert not (proj / ".state" / "runs").exists()
 
     dir_fd = os.open(tmp_path, os.O_RDONLY)
     try:
@@ -1687,3 +1812,613 @@ def test_lease_pass_fds_inert_when_unset_and_refuses_invalid(tmp_path):
         assert dispatch._lease_pass_fds({"_STRIIM_TEST_LEASE_FD": str(reg_fd)}) == (reg_fd,)
     finally:
         os.close(reg_fd)
+
+
+# --- cmd prerequisite retains kernel lease after single CLI kill ----------------------------
+
+@pytest.mark.git_checkout
+def test_cmd_prerequisite_holds_lease_after_cli_killed_and_is_inert_when_unset(
+    reg_cli, tmp_path, monkeypatch
+):
+    proj = tmp_path / "proj"
+    shutil.copytree(REPO / "templates" / "consumer-repo", proj)
+    started = tmp_path / "prereq-started"
+    finished = tmp_path / "prereq-finished"
+    prereq_script = proj / "runners" / "slow_prereq.py"
+    prereq_script.parent.mkdir(parents=True, exist_ok=True)
+    prereq_script.write_text(
+        "import time\nfrom pathlib import Path\n"
+        f"Path({str(started)!r}).write_text('started')\n"
+        "time.sleep(2.5)\n"
+        f"Path({str(finished)!r}).write_text('finished')\n",
+        encoding="utf-8",
+    )
+    junit_xml = proj / "runner-junit.xml"
+    (proj / "runners" / "with_prereq.yaml").write_text(
+        "schemaVersion: 1\n"
+        "name: prereq-unit\n"
+        "tier: unit\n"
+        f"argv: [{json.dumps(sys.executable)}, '-c', 'pass']\n"
+        "cwd: .\n"
+        "prereq:\n"
+        "  - kind: cmd\n"
+        f"    argv: [{json.dumps(sys.executable)}, {json.dumps(str(prereq_script))}]\n"
+        "    expectExit: 0\n"
+        "timeout:\n"
+        "  total: 30\n"
+        "result:\n"
+        "  adapter: junit-xml\n"
+        "  policy:\n"
+        "    zeroTests: fail\n"
+        "    requiredSkip: fail\n"
+        "artifacts:\n"
+        "  reports:\n"
+        "    - kind: junit-xml\n"
+        "      path: runner-junit.xml\n",
+        encoding="utf-8",
+    )
+    (proj / "gold-targets.yaml").write_text(
+        "schemaVersion: 1\n"
+        "targets: []\n"
+        "suites:\n"
+        "  live: tests/live\n"
+        "runners:\n"
+        "  - runners/with_prereq.yaml\n"
+        "stateDir: .state\n",
+        encoding="utf-8",
+    )
+    xdg = tmp_path / "xdg"
+    locks = tmp_path / "locks"
+    env1 = _clean_sub_env({"XDG_DATA_HOME": str(xdg), "SLT_LOCK_DIR": str(locks)})
+    env2 = _clean_sub_env(
+        {"XDG_DATA_HOME": str(xdg), "SLT_LOCK_DIR": str(locks), "STRIIM_TEST_LEASE_TIMEOUT": "0.18"}
+    )
+
+    p1 = subprocess.Popen(
+        [str(reg_cli), "run", "--tier", "unit", "--targets", "gold-targets.yaml"],
+        cwd=proj,
+        env=env1,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        deadline = time.monotonic() + 15.0
+        while not started.is_file() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert started.is_file(), "cmd prerequisite never started"
+        runs_before = sorted((proj / ".state" / "runs").iterdir())
+        assert len(runs_before) == 1
+
+        # Kill ONLY the CLI while the cmd prerequisite is running.
+        p1.kill()
+        p1.wait(timeout=10)
+
+        r2 = subprocess.run(
+            [str(reg_cli), "list", "--tier", "missing", "--targets", "gold-targets.yaml"],
+            cwd=proj,
+            env=env2,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert r2.returncode == 2
+        assert "busy" in r2.stderr.lower() and "lease" in r2.stderr.lower(), r2.stderr
+        assert "unknown tier" not in r2.stderr.lower(), r2.stderr
+        assert sorted((proj / ".state" / "runs").iterdir()) == runs_before
+        assert not finished.is_file(), "prerequisite finished before contender checked lease"
+
+        wait_done = time.monotonic() + 10.0
+        while not finished.is_file() and time.monotonic() < wait_done:
+            time.sleep(0.05)
+        assert finished.is_file()
+    finally:
+        if p1.poll() is None:
+            p1.kill()
+            p1.wait(timeout=10)
+
+    r3 = subprocess.run(
+        [str(reg_cli), "list", "--targets", "gold-targets.yaml"],
+        cwd=proj,
+        env=_clean_sub_env(
+            {"XDG_DATA_HOME": str(xdg), "SLT_LOCK_DIR": str(locks), "STRIIM_TEST_LEASE_TIMEOUT": "5"}
+        ),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert r3.returncode == 0, r3.stderr
+
+    # Control: when lease_fds is empty (clone mode), _check_prereq passes NO pass_fds kwarg.
+    sys.path.insert(0, str(REPO / "scripts" / "cli"))
+    from striim_test import runner as runner_mod
+
+    seen_kw = []
+
+    def fake_run(argv, **kw):
+        seen_kw.append(kw)
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(runner_mod.subprocess, "run", fake_run)
+    ok, _ = runner_mod._check_prereq({"kind": "cmd", "argv": ["true"], "expectExit": 0}, tmp_path, {})
+    assert ok is True
+    assert "pass_fds" not in seen_kw[0]
+    assert seen_kw[0]["timeout"] == runner_mod.PREREQ_CMD_TIMEOUT
+
+
+# --- unreadable state scan root and external lifecycle->ledgers->work redirect refused ------
+
+@pytest.mark.git_checkout
+def test_unreadable_state_dir_and_indirect_lifecycle_ledgers_link_refused(reg_cli, tmp_path):
+    proj = tmp_path / "proj"
+    shutil.copytree(REPO / "templates" / "consumer-repo", proj)
+    xdg = tmp_path / "xdg"
+    locks = tmp_path / "locks"
+    env = _clean_sub_env(
+        {"XDG_DATA_HOME": str(xdg), "SLT_LOCK_DIR": str(locks), "INT_STACK_PREFIX": "foo"}
+    )
+
+    r0 = subprocess.run(
+        [str(reg_cli), "list", "--targets", "gold-targets.yaml"],
+        cwd=proj,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert r0.returncode == 0, r0.stderr
+    work_dir = next((xdg / "striim-test").glob("*/work/*"))
+
+    # 1. Unreadable (mode 0300) .state hiding a link into work_dir -> refused exit 2 naming .state.
+    hidden_link = proj / ".state" / ".foo-int-services-up.json"
+    hidden_link.symlink_to(work_dir / "svc.json")
+    (proj / ".state").chmod(0o300)
+    try:
+        r_unreadable = subprocess.run(
+            [str(reg_cli), "list", "--targets", "gold-targets.yaml"],
+            cwd=proj,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert r_unreadable.returncode == 2, f"stdout={r_unreadable.stdout}\nstderr={r_unreadable.stderr}"
+        assert ".state" in r_unreadable.stderr
+        assert not (work_dir / "svc.json").exists()
+    finally:
+        (proj / ".state").chmod(0o700)
+        hidden_link.unlink(missing_ok=True)
+
+    # 2. .state/lifecycle -> external dir whose ledgers link points back into work_dir -> refused exit 2.
+    ext_lc = tmp_path / "ext-lifecycle"
+    ext_lc.mkdir()
+    (ext_lc / "ledgers").symlink_to(work_dir)
+    (proj / ".state" / "lifecycle").symlink_to(ext_lc)
+    try:
+        r_lc = subprocess.run(
+            [str(reg_cli), "list", "--targets", "gold-targets.yaml"],
+            cwd=proj,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert r_lc.returncode == 2, f"stdout={r_lc.stdout}\nstderr={r_lc.stderr}"
+        assert "ledgers" in r_lc.stderr
+    finally:
+        (ext_lc / "ledgers").unlink()
+
+    # Positive control: .state/lifecycle -> external dir whose ledgers link points to external dir works.
+    ext_ledgers = tmp_path / "ext-ledgers"
+    ext_ledgers.mkdir()
+    (ext_lc / "ledgers").symlink_to(ext_ledgers)
+    r_ok = subprocess.run(
+        [str(reg_cli), "list", "--targets", "gold-targets.yaml"],
+        cwd=proj,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert r_ok.returncode == 0, r_ok.stderr
+
+
+# --- single Teradata resolution per plan and pinned child env across timed flips ------------
+
+@pytest.mark.git_checkout
+def test_teradata_setting_resolved_once_and_pinned_across_timed_flips(
+    reg_cli, tmp_path, monkeypatch
+):
+    from striim_test_launcher import cli as launcher_cli
+    from striim_test_launcher import project_binding
+
+    proj = tmp_path / "proj"
+    shutil.copytree(REPO / "templates" / "consumer-repo", proj)
+    xdg = tmp_path / "xdg"
+    locks = tmp_path / "locks"
+    clone_dotenv = tmp_path / "clone-td.env"
+    probe_out = proj / "td-probe.json"
+    (proj / "tests" / "live" / "conftest.py").write_text(
+        "import json, os\nfrom pathlib import Path\n"
+        "from livetest import striim_provision\n"
+        "def pytest_configure(config):\n"
+        f"    Path({str(probe_out)!r}).write_text(json.dumps({{\n"
+        "        'opted_in': striim_provision.teradata_jdbc_opted_in(),\n"
+        "        'env': os.environ.get('SLT_TERADATA_JDBC'),\n"
+        "    }))\n",
+        encoding="utf-8",
+    )
+
+    # 1. Flip clone dotenv 0 -> 1 immediately after effective_installer_digest returns during
+    # _resolve_plan: digest and bootstrap_spec must both use the single resolved value ("0"),
+    # never diverging between key computation and bootstrap expectation.
+    clone_dotenv.write_text("SLT_TERADATA_JDBC=0\n", encoding="utf-8")
+    data_dir = _make_bundle(tmp_path / "data", _minimal_framework_files())
+    bundle = inventory.load_bundle(data_dir)
+    real_digest = project_binding.effective_installer_digest
+
+    def flipping_digest(*args, **kwargs):
+        res = real_digest(*args, **kwargs)
+        clone_dotenv.write_text("SLT_TERADATA_JDBC=1\n", encoding="utf-8")
+        return res
+
+    monkeypatch.setattr(launcher_cli, "effective_installer_digest", flipping_digest)
+    plan = launcher_cli._resolve_plan(
+        "list",
+        ["--targets", str(proj / "gold-targets.yaml")],
+        {"XDG_DATA_HOME": str(xdg), "SLT_FRAMEWORK_DOTENV": str(clone_dotenv)},
+        proj,
+        bundle,
+        data_dir,
+        None,
+    )
+    monkeypatch.undo()
+    spec = json.loads(plan["child_env"]["_STRIIM_TEST_LAUNCHER_BOOTSTRAP"])
+    assert spec["teradataOptIn"] == "0", f"bootstrap expectation diverged from digest: {spec}"
+
+    # 2. Control: stable 0 vs 1 through real installed CLI use distinct homes and pin the value
+    # (disabled pinned as "0", enabled pinned as "1").
+    def _run_installed(td_val: str):
+        clone_dotenv.write_text(f"SLT_TERADATA_JDBC={td_val}\n", encoding="utf-8")
+        r = subprocess.run(
+            [str(reg_cli), "list", "--targets", "gold-targets.yaml"],
+            cwd=proj,
+            env=_clean_sub_env(
+                {
+                    "XDG_DATA_HOME": str(xdg),
+                    "SLT_LOCK_DIR": str(locks),
+                    "SLT_FRAMEWORK_DOTENV": str(clone_dotenv),
+                }
+            ),
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert r.returncode == 0, r.stderr
+        run_dir = sorted((proj / ".state" / "runs").iterdir())[-1]
+        home = json.loads((run_dir / "identity.json").read_text())["frameworkHome"]
+        probe = json.loads(probe_out.read_text())
+        return home, probe
+
+    home_0, probe_0 = _run_installed("0")
+    home_1, probe_1 = _run_installed("1")
+    assert home_0 != home_1
+    assert probe_0["opted_in"] is False and probe_0["env"] == "0"
+    assert probe_1["opted_in"] is True and probe_1["env"] == "1"
+
+    # 3. Flip clone dotenv 0 -> 1 immediately AFTER bootstrap validation and BEFORE runpy hands off:
+    # because _child_bootstrap pins SLT_TERADATA_JDBC=0 in os.environ, the worker STILL sees False
+    # inside the disabled working copy (cannot cross keys after handoff).
+    clone_dotenv.write_text("SLT_TERADATA_JDBC=0\n", encoding="utf-8")
+    work_0 = Path(home_0)
+    pypath = os.pathsep.join(
+        [
+            str(LAUNCHER_DIR),
+            str(work_0 / "scripts" / "cli"),
+            str(work_0 / "scripts" / "live"),
+            str(work_0 / "scripts" / "integration"),
+        ]
+    )
+    boot_spec = {
+        "command": "list",
+        "cwd": str(proj),
+        "manifest": str((proj / "gold-targets.yaml").resolve()),
+        "module": "striim_test",
+        "protectedRoots": [str(work_0.resolve())],
+        "teradataOptIn": "0",
+    }
+    driver = (
+        "import runpy, sys\n"
+        "from pathlib import Path\n"
+        "from striim_test_launcher import _child_bootstrap\n"
+        "real_run_module = runpy.run_module\n"
+        "def _flip_before_handoff(*a, **kw):\n"
+        f"    Path({str(clone_dotenv)!r}).write_text('SLT_TERADATA_JDBC=1\\n', encoding='utf-8')\n"
+        "    return real_run_module(*a, **kw)\n"
+        "runpy.run_module = _flip_before_handoff\n"
+        f"sys.argv = ['_child_bootstrap', '--', 'list', '--targets', {str((proj / 'gold-targets.yaml').resolve())!r}]\n"
+        "raise SystemExit(_child_bootstrap.main())\n"
+    )
+    r_flip = subprocess.run(
+        [sys.executable, "-P", "-c", driver],
+        cwd=proj,
+        env=_clean_sub_env(
+            {
+                "PYTHONPATH": pypath,
+                "SLT_FRAMEWORK_HOME": str(work_0),
+                "SLT_FRAMEWORK_DOTENV": str(clone_dotenv),
+                "SLT_LOCK_DIR": str(locks),
+                "_STRIIM_TEST_LAUNCHER_BOOTSTRAP": json.dumps(boot_spec),
+            }
+        ),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert r_flip.returncode == 0, f"stdout={r_flip.stdout}\nstderr={r_flip.stderr}"
+    probe_flip = json.loads(probe_out.read_text())
+    assert probe_flip["opted_in"] is False and probe_flip["env"] == "0"
+
+
+# --- integration-only project preserves explicit .env case roots ----------------------------
+
+@pytest.mark.git_checkout
+def test_project_without_live_suite_preserves_dotenv_live_case_root(reg_cli, tmp_path):
+    proj = tmp_path / "int-only-dotenv"
+    shutil.copytree(REPO / "templates" / "consumer-repo", proj)
+    (proj / "tests" / "integration").mkdir(parents=True, exist_ok=True)
+    # Manifest declares only integration suite; .env sets SLT_LIVE_CASES=tests/live.
+    (proj / "gold-targets.yaml").write_text(
+        "schemaVersion: 1\n"
+        "targets: []\n"
+        "suites:\n"
+        "  integration: tests/integration\n"
+        "stateDir: .state\n",
+        encoding="utf-8",
+    )
+    (proj / ".env").write_text("SLT_LIVE_CASES=tests/live\n", encoding="utf-8")
+    xdg = tmp_path / "xdg"
+    locks = tmp_path / "locks"
+    env = _clean_sub_env({"XDG_DATA_HOME": str(xdg), "SLT_LOCK_DIR": str(locks)})
+
+    r_svc = subprocess.run(
+        [
+            str(reg_cli),
+            "service",
+            "live",
+            "start",
+            "orders-cdc",
+            "bogus-ctrl",
+            "--targets",
+            "gold-targets.yaml",
+        ],
+        cwd=proj,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    out = r_svc.stdout + r_svc.stderr
+    assert r_svc.returncode != 0
+    assert "unknown target(s) ['bogus-ctrl']" in out, out
+
+    # Control: when manifest declares suites.live pointing elsewhere, manifest takes precedence over .env.
+    other_live = proj / "other-live"
+    other_live.mkdir()
+    (proj / "gold-targets.yaml").write_text(
+        "schemaVersion: 1\n"
+        "targets: []\n"
+        "suites:\n"
+        "  live: other-live\n"
+        "  integration: tests/integration\n"
+        "stateDir: .state\n",
+        encoding="utf-8",
+    )
+    r_man = subprocess.run(
+        [
+            str(reg_cli),
+            "service",
+            "live",
+            "start",
+            "orders-cdc",
+            "bogus-ctrl",
+            "--targets",
+            "gold-targets.yaml",
+        ],
+        cwd=proj,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    man_out = r_man.stdout + r_man.stderr
+    assert "orders-cdc" in man_out and "bogus-ctrl" in man_out, man_out
+
+
+# --- fallback empty case directory refuses non-empty, file, symlink, or unreadable ----------
+
+@pytest.mark.git_checkout
+def test_empty_fallback_case_dir_refuses_stale_contents_file_symlink_and_unreadable(
+    reg_cli, tmp_path
+):
+    proj = tmp_path / "int-only-fallback"
+    (proj / "tests" / "integration").mkdir(parents=True)
+    (proj / "gold-targets.yaml").write_text(
+        "schemaVersion: 1\n"
+        "targets: []\n"
+        "suites:\n"
+        "  integration: tests/integration\n"
+        "stateDir: .state\n",
+        encoding="utf-8",
+    )
+    xdg = tmp_path / "xdg"
+    locks = tmp_path / "locks"
+    env = _clean_sub_env({"XDG_DATA_HOME": str(xdg), "SLT_LOCK_DIR": str(locks)})
+
+    # Control: clean .empty-live-cases lets service-only postgres succeed past target lookup.
+    r_ok = subprocess.run(
+        [
+            str(reg_cli),
+            "service",
+            "live",
+            "start",
+            "postgres",
+            "bogus-ctrl",
+            "--targets",
+            "gold-targets.yaml",
+        ],
+        cwd=proj,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert "unknown target(s) ['bogus-ctrl']" in (r_ok.stdout + r_ok.stderr)
+    empty_dir = proj / ".state" / ".empty-live-cases"
+    assert empty_dir.is_dir()
+
+    # 1. Non-empty fallback dir (copied orders-cdc into it) -> exit 2 naming path, contents intact.
+    stale_case = empty_dir / "orders-cdc"
+    shutil.copytree(REPO / "templates" / "consumer-repo" / "tests" / "live" / "orders-cdc", stale_case)
+    r_nonempty = subprocess.run(
+        [str(reg_cli), "preflight", "--targets", "gold-targets.yaml", "--tests", "orders-cdc"],
+        cwd=proj,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert r_nonempty.returncode == 2, f"stdout={r_nonempty.stdout}\nstderr={r_nonempty.stderr}"
+    assert ".empty-live-cases" in r_nonempty.stderr
+    assert "SLT_INFRA_OWNERSHIP" not in (r_nonempty.stdout + r_nonempty.stderr)
+    assert stale_case.is_dir(), "must never delete existing contents"
+    shutil.rmtree(stale_case)
+
+    # 2. Regular file at .empty-live-cases -> exit 2 naming path, no FileExistsError traceback.
+    empty_dir.rmdir()
+    empty_dir.write_text("not a dir", encoding="utf-8")
+    r_file = subprocess.run(
+        [
+            str(reg_cli),
+            "service",
+            "live",
+            "start",
+            "postgres",
+            "bogus-ctrl",
+            "--targets",
+            "gold-targets.yaml",
+        ],
+        cwd=proj,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert r_file.returncode == 2, f"stdout={r_file.stdout}\nstderr={r_file.stderr}"
+    assert "Traceback" not in (r_file.stdout + r_file.stderr)
+    assert ".empty-live-cases" in r_file.stderr
+    assert empty_dir.read_text(encoding="utf-8") == "not a dir"
+    empty_dir.unlink()
+
+    # 3. Symlink at .empty-live-cases -> exit 2 naming path.
+    ext_empty = tmp_path / "ext-empty"
+    ext_empty.mkdir()
+    empty_dir.symlink_to(ext_empty)
+    r_sym = subprocess.run(
+        [str(reg_cli), "preflight", "--targets", "gold-targets.yaml", "--tests", "orders-cdc"],
+        cwd=proj,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert r_sym.returncode == 2, f"stdout={r_sym.stdout}\nstderr={r_sym.stderr}"
+    assert ".empty-live-cases" in r_sym.stderr
+    empty_dir.unlink()
+
+    # 4. Unreadable directory at .empty-live-cases -> exit 2 naming path.
+    empty_dir.mkdir(mode=0o000)
+    try:
+        r_perm = subprocess.run(
+            [str(reg_cli), "preflight", "--targets", "gold-targets.yaml", "--tests", "orders-cdc"],
+            cwd=proj,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert r_perm.returncode == 2, f"stdout={r_perm.stdout}\nstderr={r_perm.stderr}"
+        assert ".empty-live-cases" in r_perm.stderr
+    finally:
+        empty_dir.chmod(0o700)
+
+
+# --- closing stdin (fd 0) duplicates lease fd >= 3 and preserves busy contention ------------
+
+@pytest.mark.git_checkout
+def test_closed_stdin_duplicates_lease_fd_above_stdio_and_holds_lease(reg_cli, tmp_path):
+    proj = tmp_path / "proj"
+    shutil.copytree(REPO / "templates" / "consumer-repo", proj)
+    xdg = tmp_path / "xdg"
+    locks = tmp_path / "locks"
+    env = _clean_sub_env({"XDG_DATA_HOME": str(xdg), "SLT_LOCK_DIR": str(locks)})
+
+    # 1. List with fd 0 closed succeeds (exit 0), never rejecting its own lease as fd 0.
+    r0 = subprocess.run(
+        [str(reg_cli), "list", "--targets", "gold-targets.yaml"],
+        cwd=proj,
+        env=env,
+        preexec_fn=lambda: os.close(0),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert r0.returncode == 0, f"stdout={r0.stdout}\nstderr={r0.stderr}"
+    assert "orders-cdc" in r0.stdout
+
+    # 2. During a slow child run launched with stdin closed, a contender receives busy (exit 2).
+    started = tmp_path / "closed-stdin-started"
+    release_marker = tmp_path / "closed-stdin-go"
+    (proj / "tests" / "live" / "conftest.py").write_text(
+        "import time\nfrom pathlib import Path\n"
+        "def pytest_configure(config):\n"
+        f"    Path({str(started)!r}).write_text('1')\n"
+        "    d = time.monotonic() + 15.0\n"
+        f"    while not Path({str(release_marker)!r}).is_file() and time.monotonic() < d:\n"
+        "        time.sleep(0.03)\n",
+        encoding="utf-8",
+    )
+    p1 = subprocess.Popen(
+        [str(reg_cli), "list", "--targets", "gold-targets.yaml"],
+        cwd=proj,
+        env=env,
+        preexec_fn=lambda: os.close(0),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        deadline = time.monotonic() + 15.0
+        while not started.is_file() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert started.is_file(), "closed-stdin child never reached pytest"
+        r2 = subprocess.run(
+            [str(reg_cli), "list", "--targets", "gold-targets.yaml"],
+            cwd=proj,
+            env=_clean_sub_env(
+                {
+                    "XDG_DATA_HOME": str(xdg),
+                    "SLT_LOCK_DIR": str(locks),
+                    "STRIIM_TEST_LEASE_TIMEOUT": "0.2",
+                }
+            ),
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert r2.returncode == 2
+        assert "busy" in r2.stderr.lower() and "lease" in r2.stderr.lower(), r2.stderr
+    finally:
+        release_marker.write_text("go", encoding="utf-8")
+        out1, err1 = p1.communicate(timeout=20)
+    assert p1.returncode == 0, err1
