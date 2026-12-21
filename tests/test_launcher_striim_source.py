@@ -1,24 +1,21 @@
-"""Hermetic tests for Phase 2: Striim source binding, packages URL downloader,
-release-stamp checkout guard, exit-2 missing-source surfaces, and generated-output revalidation.
+"""Hermetic tests for plain-clone Striim source binding, release downloader stub,
+and launcher-only generated-output checks.
 
-No real network downloads, no Docker, no Striim, no Maven. Local fake installers and drivers are
-served from an in-process 127.0.0.1 http.server or file:// in a temp dir.
+No real network downloads, no Docker, no Striim, no Maven.
 """
 from __future__ import annotations
 
-import functools
 import hashlib
-import http.server
 import json
 import os
 import shutil
 import socket
-import socketserver
 import subprocess
 import sys
-import threading
+import tarfile
 import time
 import types
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -30,7 +27,7 @@ if str(LAUNCHER_DIR) not in sys.path:
 if str(REPO / "tests") not in sys.path:
     sys.path.insert(0, str(REPO / "tests"))
 
-from striim_test_launcher import cli, errors, inventory  # noqa: E402
+from striim_test_launcher import cli, errors, inventory, striim_source  # noqa: E402
 from test_launcher_core import _make_bundle, _make_project, _minimal_framework_files  # noqa: E402
 from test_launcher_release_and_acceptance import (  # noqa: E402
     _clean_sub_env,
@@ -41,6 +38,7 @@ from test_launcher_release_and_acceptance import (  # noqa: E402
 VERSION = "5.4.2"
 DEPS_SHA256_REL = "scripts/live/services/striim/deps.sha256"
 PROVENANCE_REL = "scripts/live/livetest/_provenance.py"
+DOWNLOAD_DEPS_REL = "scripts/live/services/striim/download-dependencies.sh"
 TERADATA_JAR = "terajdbc-20.00.00.46.jar"
 REQUIRED_THIRD_PARTY = (
     "sqljdbc_6.0.8112.200_enu.tar.gz",
@@ -61,6 +59,17 @@ def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _shipped_deps_digests() -> dict[str, str]:
+    digests: dict[str, str] = {}
+    for line in (REPO / DEPS_SHA256_REL).read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        sha, name = line.split()
+        digests[name] = sha.lower()
+    return digests
+
+
 def _release_provenance_bytes(version: str = "0.3.2", commit: str = "a" * 40) -> bytes:
     return (
         '"""Generated release build provenance; do not edit."""\n'
@@ -71,15 +80,16 @@ def _release_provenance_bytes(version: str = "0.3.2", commit: str = "a" * 40) ->
     ).encode("utf-8")
 
 
-def _phase2_framework_files(
+def _source_bundle_files(
     *,
     third_party_bytes: dict[str, bytes] | None = None,
     version: str = "0.3.2",
     commit: str = "a" * 40,
 ) -> tuple[dict[str, tuple[bytes, bool]], dict[str, bytes]]:
-    """Minimal bundle carrying release-stamped _provenance.py, deps.sha256, and real pom.xml."""
+    """Minimal bundle carrying release provenance, deps.sha256, and release downloader stub."""
     files = dict(_minimal_framework_files())
     files[PROVENANCE_REL] = (_release_provenance_bytes(version, commit), False)
+    files[DOWNLOAD_DEPS_REL] = (release._DOWNLOAD_DEPS_STUB, True)
     if third_party_bytes is None:
         third_party_bytes = {
             name: f"driver-payload:{name}".encode("utf-8")
@@ -87,23 +97,33 @@ def _phase2_framework_files(
         }
     deps_lines = [f"{_sha256(raw)}  {name}" for name, raw in sorted(third_party_bytes.items())]
     files[DEPS_SHA256_REL] = (("\n".join(deps_lines) + "\n").encode("utf-8"), False)
-    files["scripts/integration/java/pom.xml"] = (
-        (REPO / "scripts/integration/java/pom.xml").read_bytes(),
-        False,
-    )
-    files["scripts/integration/java/src/main/java/A.java"] = (b"class A {}\n", False)
-    files["scripts/integration/java/src/main/resources/log4j2.xml"] = (b"<Configuration/>\n", False)
     return files, third_party_bytes
 
 
-def _make_manifest_inputs(root: Path, *, version: str = VERSION, salt: bytes = b"v1") -> Path:
+def _make_manifest(
+    root: Path,
+    *,
+    driver_digests: dict[str, str] | None = None,
+    include_teradata: bool = False,
+    salt: bytes = b"v1",
+    create_files: bool = True,
+) -> Path:
+    """Create a deps-manifest.json whose third-party driver digests match ``driver_digests``
+    (defaulting to the repo's real shipped deps.sha256 digests)."""
     ddir = root / "files"
     ddir.mkdir(parents=True, exist_ok=True)
-    digests = {}
-    for name in (*REQUIRED_DEBS, *REQUIRED_THIRD_PARTY):
+    shipped = _shipped_deps_digests() if driver_digests is None else dict(driver_digests)
+    digests: dict[str, str] = {}
+    for name in REQUIRED_DEBS:
         payload = salt + b":" + name.encode("utf-8")
-        (ddir / name).write_bytes(payload)
+        if create_files:
+            (ddir / name).write_bytes(payload)
         digests[name] = _sha256(payload)
+    driver_names = list(REQUIRED_THIRD_PARTY) + ([TERADATA_JAR] if include_teradata else [])
+    for name in driver_names:
+        if create_files:
+            (ddir / name).write_bytes(b"placeholder-for-doctor-existence-check")
+        digests[name] = shipped[name]
     manifest = root / "deps-manifest.json"
     manifest.write_text(
         json.dumps({"schemaVersion": 1, "directory": "files", "sha256": digests}, indent=2) + "\n",
@@ -112,111 +132,15 @@ def _make_manifest_inputs(root: Path, *, version: str = VERSION, salt: bytes = b
     return manifest
 
 
-class _LocalAssetServer:
-    """Controllable 127.0.0.1 HTTP server for hermetic installer/driver download tests."""
-
-    def __init__(self, assets: dict[str, bytes]):
-        self.assets = dict(assets)
-        self.requests: list[str] = []
-        self.truncate_paths: dict[str, int] = {}
-        self.hang_paths: dict[str, float] = {}
-        self.trickle_paths: dict[str, tuple[int, float]] = {}
-        self.redirect_paths: dict[str, str] = {}
-        self.omit_length_paths: set[str] = set()
-        self.chunked_paths: set[str] = set()
-        server_ref = self
-
-        class Handler(http.server.BaseHTTPRequestHandler):
-            protocol_version = "HTTP/1.1"
-
-            def log_message(self, fmt, *args):
-                return
-
-            def do_GET(self):
-                name = self.path.lstrip("/")
-                server_ref.requests.append(name)
-                if name in server_ref.redirect_paths:
-                    self.send_response(302)
-                    self.send_header("Location", server_ref.redirect_paths[name])
-                    self.send_header("Connection", "close")
-                    self.end_headers()
-                    return
-                if name in server_ref.hang_paths:
-                    delay = server_ref.hang_paths[name]
-                    self.send_response(200)
-                    self.send_header("Content-Length", "1024")
-                    self.send_header("Connection", "close")
-                    self.end_headers()
-                    time.sleep(delay)
-                    return
-                if name in server_ref.trickle_paths:
-                    total, interval = server_ref.trickle_paths[name]
-                    self.send_response(200)
-                    self.send_header("Content-Length", str(total))
-                    self.send_header("Connection", "close")
-                    self.end_headers()
-                    for _ in range(total):
-                        try:
-                            self.wfile.write(b"x")
-                            self.wfile.flush()
-                        except OSError:
-                            return
-                        time.sleep(interval)
-                    return
-                if name not in server_ref.assets:
-                    self.send_response(404)
-                    self.send_header("Connection", "close")
-                    self.end_headers()
-                    return
-                data = server_ref.assets[name]
-                self.send_response(200)
-                self.send_header("Connection", "close")
-                if name in server_ref.chunked_paths:
-                    self.send_header("Transfer-Encoding", "chunked")
-                    self.end_headers()
-                    pos = 0
-                    while pos < len(data):
-                        piece = data[pos : pos + 256]
-                        pos += len(piece)
-                        try:
-                            self.wfile.write(f"{len(piece):x}\r\n".encode("ascii") + piece + b"\r\n")
-                            self.wfile.flush()
-                        except OSError:
-                            return
-                    try:
-                        self.wfile.write(b"0\r\n\r\n")
-                        self.wfile.flush()
-                    except OSError:
-                        return
-                    return
-                if name not in server_ref.omit_length_paths:
-                    self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                if name in server_ref.truncate_paths:
-                    cut = server_ref.truncate_paths[name]
-                    self.wfile.write(data[:cut])
-                    self.wfile.flush()
-                    return
-                self.wfile.write(data)
-                self.wfile.flush()
-
-        class _ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
-            daemon_threads = True
-            allow_reuse_address = True
-
-        self._httpd = _ThreadedHTTPServer(("127.0.0.1", 0), Handler)
-        self.port = self._httpd.server_address[1]
-        self.base_url = f"http://127.0.0.1:{self.port}"
-        self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
-
-    def __enter__(self) -> "_LocalAssetServer":
-        self._thread.start()
-        return self
-
-    def __exit__(self, exc_type, exc, tb) -> None:
-        self._httpd.shutdown()
-        self._httpd.server_close()
-        self._thread.join(timeout=5)
+def _make_curl_trap(tmp_path: Path) -> tuple[Path, Path]:
+    """Create a PATH-front curl trap writing to a durable marker file."""
+    bindir = tmp_path / "trap-bin"
+    bindir.mkdir(parents=True, exist_ok=True)
+    marker = tmp_path / "curl-called.txt"
+    curl = bindir / "curl"
+    curl.write_text(f'#!/usr/bin/env bash\necho "$@" >> "{marker}"\nexit 22\n', encoding="utf-8")
+    curl.chmod(0o755)
+    return bindir, marker
 
 
 def _unused_local_port() -> int:
@@ -226,7 +150,7 @@ def _unused_local_port() -> int:
 
 
 @pytest.fixture(scope="module")
-def p2_wheel(tmp_path_factory):
+def wheel_path(tmp_path_factory):
     check = subprocess.run(
         ["git", "-C", str(REPO), "rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
         capture_output=True,
@@ -235,119 +159,52 @@ def p2_wheel(tmp_path_factory):
     )
     if check.returncode != 0:
         pytest.skip("needs a git checkout with HEAD")
-    out_dir = tmp_path_factory.mktemp("p2-wheel")
+    out_dir = tmp_path_factory.mktemp("src-wheel")
     return release.build_wheel(REPO, ref="HEAD", out_dir=out_dir, python=sys.executable)
 
 
 @pytest.fixture(scope="module")
-def p2_cli(p2_wheel, tmp_path_factory):
-    venv_dir = tmp_path_factory.mktemp("p2-venv") / "venv"
-    return _install_wheel_offline_venv(p2_wheel, venv_dir)
+def installed_cli(wheel_path, tmp_path_factory):
+    venv_dir = tmp_path_factory.mktemp("src-venv") / "venv"
+    return _install_wheel_offline_venv(wheel_path, venv_dir)
 
 
-# --- 1. Verified release stamp ends checkout behaviour -------------------------------------
+# --- 1. Plain-clone invariant: scripts/ diff is strictly the lease-fd helper ----------------
 
-def test_release_stamp_ends_checkout_mode_in_working_copy_while_clone_stays_checkout(tmp_path, monkeypatch):
-    from livetest import striim_provision as sp
+def test_scripts_diff_against_baseline_is_only_lease_fd_helper_and_known_keys_match(tmp_path):
+    """Under scripts/, only dispatch.py and runner.py (the lease-fd helper) may differ from
+    5737620, and doctor.known_keys(REPO) must stay identical to 5737620."""
+    for ref in ("5737620", "921c18f"):
+        check = subprocess.run(
+            ["git", "-C", str(REPO), "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if check.returncode != 0:
+            pytest.skip(f"commit {ref} not present in this checkout")
 
-    # Clone itself has no _provenance.py -> _in_checkout() is True and candidate_mode() is False.
-    monkeypatch.delenv(sp.DEPS_MANIFEST_ENV, raising=False)
-    assert sp._in_checkout() is True
-    assert sp.candidate_mode() is False
-
-    # Verified release working copy extracted under rel/work/proj carries release.json,
-    # inventory.json, and matching release-stamped _provenance.py.
-    files, _ = _phase2_framework_files()
-    data_dir = _make_bundle(tmp_path / "data", files)
-    bundle = inventory.load_bundle(data_dir)
-    work_dir = tmp_path / "rel" / "work" / "proj"
-    inventory.extract_working_copy(bundle, work_dir)
-    wc_live = work_dir / "scripts" / "live" / "livetest"
-    fake_sp = wc_live / "striim_provision.py"
-    fake_sp.write_text("# copy\n", encoding="utf-8")
-
-    monkeypatch.setattr(sp, "__file__", str(fake_sp))
-    assert sp._in_checkout() is False
-    assert sp.candidate_mode() is True
-
-    # Ensure staging, builds, and warm reuse all demand a verified manifest (never call downloader).
-    ctx = tmp_path / "ctx"
-    with pytest.raises(sp.StriimDepsError, match=sp.DEPS_MANIFEST_ENV):
-        sp.ensure_deps(ctx, {"STRIIM_VERSION": VERSION}, run=lambda *a, **k: pytest.fail("downloaded"))
-    with pytest.raises(sp.StriimDepsError, match=sp.DEPS_MANIFEST_ENV):
-        sp.ensure_image(ctx, {"STRIIM_VERSION": VERSION}, run=lambda *a, **k: pytest.fail("built"))
-    with pytest.raises(sp.StriimDepsError, match=sp.DEPS_MANIFEST_ENV):
-        sp.verify_current_inputs(ctx, {"STRIIM_VERSION": VERSION})
-
-    # Tampered/non-release _provenance.py OR a bare _provenance.py without verified release metadata
-    # does NOT falsely trigger release mode in a clone.
-    (wc_live / "_provenance.py").write_text('BUILT_FROM = "checkout"\n', encoding="utf-8")
-    assert sp._in_checkout() is True
-    assert sp.candidate_mode() is False
-
-    bare_live = tmp_path / "bare-clone" / "scripts" / "live" / "livetest"
-    bare_live.mkdir(parents=True)
-    bare_sp = bare_live / "striim_provision.py"
-    bare_sp.write_text("# copy\n", encoding="utf-8")
-    (bare_live / "_provenance.py").write_bytes(_release_provenance_bytes())
-    monkeypatch.setattr(sp, "__file__", str(bare_sp))
-    assert sp._in_checkout() is True
-    assert sp.candidate_mode() is False
-
-
-def test_download_dependencies_sh_refuses_beside_release_stamp_and_works_without_it(tmp_path):
-    # Verified release working copy: extract a real bundle into rel/work/proj so
-    # release.json + inventory.json + _provenance.py verify identically to a real install.
-    files, _ = _phase2_framework_files()
-    files["scripts/live/services/striim/download-dependencies.sh"] = (
-        (REPO / "scripts/live/services/striim/download-dependencies.sh").read_bytes(),
-        True,
-    )
-    data_dir = _make_bundle(tmp_path / "data", files)
-    bundle = inventory.load_bundle(data_dir)
-    work_dir = tmp_path / "rel" / "work" / "proj"
-    inventory.extract_working_copy(bundle, work_dir)
-    sh = work_dir / "scripts" / "live" / "services" / "striim" / "download-dependencies.sh"
-
-    # Durable marker trap curl (since the S3 probe discards stderr).
-    bindir = tmp_path / "bin"
-    bindir.mkdir()
-    trap_marker = tmp_path / "curl-called.txt"
-    trap_curl = bindir / "curl"
-    trap_curl.write_text(
-        f'#!/usr/bin/env bash\necho "$@" >> "{trap_marker}"\nexit 22\n', encoding="utf-8"
-    )
-    trap_curl.chmod(0o755)
-    env = _clean_sub_env({"PATH": f"{bindir}{os.pathsep}{os.environ.get('PATH', '')}"})
-
-    # 1. Verified release working copy -> exit 2, curl trap marker absent, no deps/ created.
-    r = subprocess.run(["bash", str(sh)], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30)
-    assert r.returncode == 2, f"stdout={r.stdout}\nstderr={r.stderr}"
-    assert not trap_marker.exists(), "released download-dependencies.sh must never call curl"
-    assert "disabled" in r.stderr.lower() or "released" in r.stderr.lower()
-
-    # 2. Unstamped clone positive control -> reaches curl trap (proves script is not unconditionally disabled).
-    clone_striim = tmp_path / "clone" / "scripts" / "live" / "services" / "striim"
-    clone_striim.mkdir(parents=True)
-    clone_sh = clone_striim / "download-dependencies.sh"
-    shutil.copy2(REPO / "scripts/live/services/striim/download-dependencies.sh", clone_sh)
-    r_clone = subprocess.run(
-        ["bash", str(clone_sh)], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30
-    )
-    assert r_clone.returncode == 1
-    assert trap_marker.is_file(), "unstamped clone download-dependencies.sh must reach curl"
-
-
-def test_no_new_slt_literal_added_under_scripts_compared_to_baseline(tmp_path):
-    """doctor.known_keys on HEAD must stay identical to 5737620 (no new SLT_* literal under scripts/)."""
-    check = subprocess.run(
-        ["git", "-C", str(REPO), "rev-parse", "--verify", "--quiet", "5737620^{commit}"],
+    diff_from_phase1 = subprocess.run(
+        ["git", "-C", str(REPO), "diff", "921c18f", "--", "scripts"],
         capture_output=True,
         text=True,
         timeout=30,
     )
-    if check.returncode != 0:
-        pytest.skip("baseline commit 5737620 not present")
+    assert diff_from_phase1.returncode == 0
+    assert diff_from_phase1.stdout == "", f"unexpected scripts/ diff from 921c18f:\n{diff_from_phase1.stdout[:2000]}"
+
+    changed_from_base = subprocess.run(
+        ["git", "-C", str(REPO), "diff", "--name-only", "5737620", "--", "scripts"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert changed_from_base.returncode == 0
+    assert sorted(changed_from_base.stdout.splitlines()) == [
+        "scripts/cli/striim_test/dispatch.py",
+        "scripts/cli/striim_test/runner.py",
+    ]
+
     from striim_test import doctor
     from test_launcher_release_and_acceptance import _export_commit_to_dir
 
@@ -359,298 +216,123 @@ def test_no_new_slt_literal_added_under_scripts_compared_to_baseline(tmp_path):
     assert [p.pattern for p in curr_pats] == [p.pattern for p in base_pats]
 
 
-# --- 2. Native mode: STRIIM_URL sets SLT_STRIIM_NATIVE_ONLY=1 and never provisions ----------
+# --- 2. Release wheel replaces download-dependencies.sh with an exit-2 stub -----------------
 
-def test_native_mode_sets_native_only_from_shell_or_dotenv_and_never_downloads(tmp_path):
-    files, _ = _phase2_framework_files()
+@pytest.mark.git_checkout
+def test_release_wheel_replaces_download_dependencies_sh_with_stub_while_git_stays_real(
+    wheel_path, installed_cli, tmp_path
+):
+    """In the wheel payload, download-dependencies.sh is replaced by an executable exit-2 stub:
+    - direct execution, outside file symlink, path with spaces, and path with a literal backslash
+      all exit 2 with ZERO curl calls;
+    - git's real download-dependencies.sh stays untouched (positive control reaches durable curl trap);
+    - validate_wheel rejects a wheel whose payload carries the non-stub downloader."""
+    bindir, trap_marker = _make_curl_trap(tmp_path)
+    trap_env = _clean_sub_env({"PATH": f"{bindir}{os.pathsep}{os.environ.get('PATH', '')}"})
+
+    # Extract working copy under an XDG_DATA_HOME containing BOTH a space and a literal backslash.
+    xdg = tmp_path / "linux\\path with spaces"
+    proj = tmp_path / "proj"
+    shutil.copytree(REPO / "templates" / "consumer-repo", proj)
+    r_list = subprocess.run(
+        [str(installed_cli), "list", "--targets", "gold-targets.yaml"],
+        cwd=proj,
+        env={**trap_env, "XDG_DATA_HOME": str(xdg), "SLT_LOCK_DIR": str(tmp_path / "locks")},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert r_list.returncode == 0, f"stdout:\n{r_list.stdout}\nstderr:\n{r_list.stderr}"
+
+    work_dirs = list((xdg / "striim-test").glob("*/work/*"))
+    assert len(work_dirs) == 1
+    sh = work_dirs[0] / DOWNLOAD_DEPS_REL
+    assert sh.is_file() and bool(sh.stat().st_mode & 0o111)
+
+    # Direct invocation under backslash + spaces path -> exit 2, no curl.
+    r_direct = subprocess.run(
+        ["bash", str(sh)], cwd=tmp_path, env=trap_env, capture_output=True, text=True, timeout=30
+    )
+    assert r_direct.returncode == 2, f"stdout={r_direct.stdout}\nstderr={r_direct.stderr}"
+    assert "STRIIM_URL" in r_direct.stderr and "SLT_STRIIM_DEPS_MANIFEST" in r_direct.stderr
+    assert not trap_marker.exists()
+
+    # Outside file symlink -> exit 2, no curl.
+    ext_link = tmp_path / "outside-link.sh"
+    ext_link.symlink_to(sh)
+    r_link = subprocess.run(
+        ["bash", str(ext_link)], cwd=tmp_path, env=trap_env, capture_output=True, text=True, timeout=30
+    )
+    assert r_link.returncode == 2, f"stdout={r_link.stdout}\nstderr={r_link.stderr}"
+    assert not trap_marker.exists()
+
+    # Positive control: git's real download-dependencies.sh is unchanged and reaches the curl trap.
+    clone_striim = tmp_path / "clone" / "scripts" / "live" / "services" / "striim"
+    clone_striim.mkdir(parents=True)
+    clone_sh = clone_striim / "download-dependencies.sh"
+    shutil.copy2(REPO / DOWNLOAD_DEPS_REL, clone_sh)
+    r_clone = subprocess.run(
+        ["bash", str(clone_sh)], cwd=tmp_path, env=trap_env, capture_output=True, text=True, timeout=30
+    )
+    assert r_clone.returncode == 1
+    assert trap_marker.is_file(), "git clone download-dependencies.sh must still reach curl"
+
+    # validate_wheel refuses a payload carrying the non-stub download-dependencies.sh.
+    from test_launcher_regressions import _rewrite_wheel_with_record
+
+    def restore_real_downloader(members, _di):
+        import io
+        import gzip
+
+        old_tar = members["striim_test_launcher/_data/payload.tar.gz"]
+        real_sh = (REPO / DOWNLOAD_DEPS_REL).read_bytes()
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=io.BytesIO(old_tar), mode="r:gz") as src:
+            with gzip.GzipFile(filename="", mode="wb", fileobj=buf, mtime=0) as gz:
+                with tarfile.open(fileobj=gz, mode="w", format=tarfile.PAX_FORMAT) as dst:
+                    for m in src.getmembers():
+                        data = real_sh if m.name == DOWNLOAD_DEPS_REL else src.extractfile(m).read()
+                        info = tarfile.TarInfo(name=m.name)
+                        info.size = len(data)
+                        info.mode = m.mode
+                        info.mtime = 0
+                        info.type = tarfile.REGTYPE
+                        dst.addfile(info, io.BytesIO(data))
+        new_payload = buf.getvalue()
+        members["striim_test_launcher/_data/payload.tar.gz"] = new_payload
+        inv = json.loads(members["striim_test_launcher/_data/inventory.json"].decode("utf-8"))
+        for entry in inv["entries"]:
+            if entry["path"] == DOWNLOAD_DEPS_REL:
+                entry["sha256"] = _sha256(real_sh)
+        new_inv = (json.dumps(inv, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        members["striim_test_launcher/_data/inventory.json"] = new_inv
+        rel = json.loads(members["striim_test_launcher/_data/release.json"].decode("utf-8"))
+        rel["payloadSha256"] = _sha256(new_payload)
+        rel["inventorySha256"] = _sha256(new_inv)
+        rel["releaseDigest"] = _sha256(
+            f"{rel['version']}\n{rel['gitSha']}\n{rel['payloadSha256']}\n{rel['inventorySha256']}\n".encode()
+        )
+        members["striim_test_launcher/_data/release.json"] = (
+            json.dumps(rel, indent=2, sort_keys=True) + "\n"
+        ).encode("utf-8")
+
+    bad_whl = _rewrite_wheel_with_record(wheel_path, tmp_path / "non-stub.whl", restore_real_downloader)
+    with pytest.raises(release.Refused, match="exit-2 stub"):
+        release.validate_wheel(bad_whl)
+
+
+# --- 3. Contradictions, unsupported packages URL, and single-read manifest validation -------
+
+def test_contradictions_shell_only_keys_and_unsupported_packages_url_exit_2(tmp_path):
+    files, drivers = _source_bundle_files()
     data_dir = _make_bundle(tmp_path / "data", files)
     xdg = tmp_path / "xdg"
+    driver_digests = {k: _sha256(v) for k, v in drivers.items()}
+    manifest = _make_manifest(tmp_path / "m", driver_digests=driver_digests)
 
-    # Shell STRIIM_URL -> sets SLT_STRIIM_NATIVE_ONLY=1, strips SLT_STRIIM_PACKAGES_URL, zero requests.
-    proj_shell = _make_project(tmp_path / "proj-shell")
-    captured = []
-    with _LocalAssetServer({}) as srv:
-        rc = cli.launch(
-            ["run", "--targets", str(proj_shell)],
-            env={
-                "XDG_DATA_HOME": str(xdg),
-                "STRIIM_URL": "http://127.0.0.1:9080",
-                "SLT_STRIIM_PACKAGES_URL": srv.base_url,
-            },
-            cwd=tmp_path,
-            data_dir=data_dir,
-            exec_fn=lambda py, argv, env: captured.append(env) or 0,
-        )
-        assert rc == 0
-        assert srv.requests == []
-    assert captured[-1]["SLT_STRIIM_NATIVE_ONLY"] == "1"
-    assert "SLT_STRIIM_PACKAGES_URL" not in captured[-1]
-
-    # Project .env STRIIM_URL -> also sets SLT_STRIIM_NATIVE_ONLY=1 (even if shell had =0).
-    proj_dot = _make_project(tmp_path / "proj-dot", dotenv="STRIIM_URL=http://127.0.0.1:9080\n")
-    rc = cli.launch(
-        ["run", "--targets", str(proj_dot)],
-        env={"XDG_DATA_HOME": str(xdg), "SLT_STRIIM_NATIVE_ONLY": "0"},
-        cwd=tmp_path,
-        data_dir=data_dir,
-        exec_fn=lambda py, argv, env: captured.append(env) or 0,
-    )
-    assert rc == 0
-    assert captured[-1]["SLT_STRIIM_NATIVE_ONLY"] == "1"
-
-
-def test_native_mode_unreachable_url_fails_before_provisioning(tmp_path, monkeypatch):
-    """With STRIIM_URL pointing at a closed port (or failing probe) and SLT_STRIIM_NATIVE_ONLY=1,
-    _resolve_striim raises RuntimeError (failing the case) and never reaches _provision."""
-    try:
-        import striim_api  # noqa: F401
-    except ImportError:
-        monkeypatch.setitem(sys.modules, "striim_api", types.ModuleType("striim_api"))
-    from livetest import plugin, striim_provision as sp
-
-    closed_port = _unused_local_port()
-    monkeypatch.setenv("STRIIM_URL", f"http://127.0.0.1:{closed_port}")
-    monkeypatch.setenv("SLT_STRIIM_NATIVE_ONLY", "1")
-    monkeypatch.setattr(plugin, "_cluster_provision_lock", lambda: tmp_path / "cluster.lock")
-    monkeypatch.setattr(plugin, "probe_reachable", lambda *a, **k: False)
-    monkeypatch.setattr(time, "sleep", lambda _s: None)
-    monkeypatch.setattr(
-        sp, "ensure_deps", lambda *a, **k: pytest.fail("must never reach provisioning in native mode")
-    )
-    monkeypatch.setattr(
-        sp, "ensure_image", lambda *a, **k: pytest.fail("must never reach provisioning in native mode")
-    )
-    monkeypatch.setattr(
-        sp, "cluster_up", lambda *a, **k: pytest.fail("must never reach provisioning in native mode")
-    )
-
-    with pytest.raises(RuntimeError, match="SLT_STRIIM_NATIVE_ONLY=1"):
-        plugin._resolve_striim(types.SimpleNamespace())
-
-
-# --- 3. Docker mode: packages URL download, pinning, refusal on change/partial/timeout/bad digest
-
-def test_packages_url_downloads_pins_reuses_and_refuses_changed_file(tmp_path):
-    from striim_test_launcher import striim_source
-
-    files, drivers = _phase2_framework_files()
-    data_dir = _make_bundle(tmp_path / "data", files)
-    bundle = inventory.load_bundle(data_dir)
-    debs = {name: f"deb-v1:{name}".encode("utf-8") for name in REQUIRED_DEBS}
-    all_assets = {**debs, **drivers}
-
-    xdg = tmp_path / "xdg"
-    env = {"XDG_DATA_HOME": str(xdg)}
-    with _LocalAssetServer(all_assets) as srv:
-        driver_urls = {name: f"{srv.base_url}/{name}" for name in drivers}
-        # First run downloads 4 debs + 5 required third-party drivers (NOT Teradata).
-        manifest = striim_source.ensure_packages_manifest(
-            srv.base_url,
-            VERSION,
-            env,
-            bundle,
-            teradata_opt_in="0",
-            driver_urls=driver_urls,
-        )
-        assert manifest.is_absolute() and manifest.is_file()
-        assert TERADATA_JAR not in srv.requests
-        assert set(srv.requests) == set(REQUIRED_DEBS) | set(REQUIRED_THIRD_PARTY)
-        doc = json.loads(manifest.read_text(encoding="utf-8"))
-        assert doc["schemaVersion"] == 1
-        assert doc["directory"] == "files"
-        for name in REQUIRED_DEBS:
-            assert doc["sha256"][name] == _sha256(debs[name])
-        assert TERADATA_JAR not in doc["sha256"]
-
-        # Second run verifies cached files without re-downloading.
-        srv.requests.clear()
-        manifest2 = striim_source.ensure_packages_manifest(
-            srv.base_url,
-            VERSION,
-            env,
-            bundle,
-            teradata_opt_in="0",
-            driver_urls=driver_urls,
-        )
-        assert manifest2 == manifest
-        assert srv.requests == []
-
-        # Opting into Teradata fetches ONLY Teradata, publishes a SEPARATE immutable manifest,
-        # and leaves the base manifest bytes and deb pins completely untouched.
-        base_manifest_bytes = manifest.read_bytes()
-        manifest_td = striim_source.ensure_packages_manifest(
-            srv.base_url,
-            VERSION,
-            env,
-            bundle,
-            teradata_opt_in="1",
-            driver_urls=driver_urls,
-        )
-        assert manifest_td != manifest
-        assert manifest.read_bytes() == base_manifest_bytes
-        assert srv.requests == [TERADATA_JAR]
-        doc_td = json.loads(manifest_td.read_text(encoding="utf-8"))
-        assert doc_td["sha256"][TERADATA_JAR] == _sha256(drivers[TERADATA_JAR])
-
-        # Mutate cached deb on disk -> refused (never silently re-pinned).
-        cached_deb = manifest.parent / "files" / REQUIRED_DEBS[0]
-        orig_bytes = cached_deb.read_bytes()
-        cached_deb.write_bytes(b"tampered-deb-bytes")
-        with pytest.raises(errors.LauncherError, match=REQUIRED_DEBS[0]):
-            striim_source.ensure_packages_manifest(
-                srv.base_url,
-                VERSION,
-                env,
-                bundle,
-                teradata_opt_in="0",
-                driver_urls=driver_urls,
-            )
-
-        # Delete cached deb and change upstream bytes at the SAME URL -> refused, never re-pinned!
-        cached_deb.unlink()
-        srv.assets[REQUIRED_DEBS[0]] = b"upstream-changed-deb-v2"
-        with pytest.raises(errors.LauncherError, match="changed|mismatch|re-pin"):
-            striim_source.ensure_packages_manifest(
-                srv.base_url,
-                VERSION,
-                env,
-                bundle,
-                teradata_opt_in="0",
-                driver_urls=driver_urls,
-            )
-        # No partial or replaced file kept, and recorded pin stays v1!
-        assert not cached_deb.exists()
-        assert not list((manifest.parent / "files").glob("*.part-*"))
-        assert json.loads(manifest.read_text(encoding="utf-8"))["sha256"][REQUIRED_DEBS[0]] == _sha256(orig_bytes)
-
-
-def test_packages_url_supports_file_scheme(tmp_path):
-    from striim_test_launcher import striim_source
-
-    files, drivers = _phase2_framework_files()
-    data_dir = _make_bundle(tmp_path / "data", files)
-    bundle = inventory.load_bundle(data_dir)
-    src_dir = tmp_path / "local-pkg-dir"
-    src_dir.mkdir()
-    for name in REQUIRED_DEBS:
-        (src_dir / name).write_bytes(f"file-deb:{name}".encode("utf-8"))
-    for name, raw in drivers.items():
-        (src_dir / name).write_bytes(raw)
-
-    base_url = src_dir.as_uri()
-    driver_urls = {name: (src_dir / name).as_uri() for name in drivers}
-    manifest = striim_source.ensure_packages_manifest(
-        base_url,
-        VERSION,
-        {"XDG_DATA_HOME": str(tmp_path / "xdg")},
-        bundle,
-        teradata_opt_in="0",
-        driver_urls=driver_urls,
-    )
-    assert manifest.is_file()
-    assert (manifest.parent / "files" / REQUIRED_DEBS[0]).read_bytes() == f"file-deb:{REQUIRED_DEBS[0]}".encode()
-
-
-def test_packages_url_refuses_partial_timeout_oversize_wrong_driver_digest_and_file_redirect(tmp_path):
-    from striim_test_launcher import striim_source
-
-    files, drivers = _phase2_framework_files()
-    data_dir = _make_bundle(tmp_path / "data", files)
-    bundle = inventory.load_bundle(data_dir)
-    debs = {name: f"deb-data-0123456789:{name}".encode("utf-8") for name in REQUIRED_DEBS}
-
-    # 1. Partial download (Content-Length says full length, server closes early) -> never counts.
-    with _LocalAssetServer({**debs, **drivers}) as srv:
-        srv.truncate_paths[REQUIRED_DEBS[0]] = 5
-        xdg = tmp_path / "xdg-partial"
-        with pytest.raises(errors.LauncherError, match="partial|truncated|incomplete"):
-            striim_source.ensure_packages_manifest(
-                srv.base_url,
-                VERSION,
-                {"XDG_DATA_HOME": str(xdg)},
-                bundle,
-                driver_urls={n: f"{srv.base_url}/{n}" for n in drivers},
-            )
-        store = striim_source.packages_store_dir(srv.base_url, VERSION, {"XDG_DATA_HOME": str(xdg)})
-        assert not (store / "files" / REQUIRED_DEBS[0]).exists()
-        assert not list((store / "files").glob("*.part-*")) if (store / "files").exists() else True
-
-    # 2. Timeout (trickle faster than per-read socket timeout so ONLY total deadline can trip it)
-    #    -> fails cleanly within bounded time, leaves no partial file.
-    with _LocalAssetServer({**debs, **drivers}) as srv:
-        srv.trickle_paths[REQUIRED_DEBS[0]] = (100, 0.03)
-        xdg = tmp_path / "xdg-timeout"
-        t0 = time.monotonic()
-        with pytest.raises(errors.LauncherError, match="timed out|timeout"):
-            striim_source.ensure_packages_manifest(
-                srv.base_url,
-                VERSION,
-                {"XDG_DATA_HOME": str(xdg)},
-                bundle,
-                driver_urls={n: f"{srv.base_url}/{n}" for n in drivers},
-                timeout_s=0.4,
-                total_timeout_s=0.25,
-            )
-        elapsed = time.monotonic() - t0
-        assert elapsed < 1.2, f"total deadline did not interrupt trickle: {elapsed:.2f}s"
-        store = striim_source.packages_store_dir(srv.base_url, VERSION, {"XDG_DATA_HOME": str(xdg)})
-        assert not (store / "files" / REQUIRED_DEBS[0]).exists()
-
-    # 3. Size bound exceeded on chunked transfer (no Content-Length) -> refused, no partial kept.
-    with _LocalAssetServer({**debs, **drivers}) as srv:
-        srv.assets[REQUIRED_DEBS[0]] = b"X" * 4096
-        srv.chunked_paths.add(REQUIRED_DEBS[0])
-        xdg = tmp_path / "xdg-oversize"
-        with pytest.raises(errors.LauncherError, match="size|limit|exceed"):
-            striim_source.ensure_packages_manifest(
-                srv.base_url,
-                VERSION,
-                {"XDG_DATA_HOME": str(xdg)},
-                bundle,
-                driver_urls={n: f"{srv.base_url}/{n}" for n in drivers},
-                max_deb_bytes=1024,
-            )
-        store = striim_source.packages_store_dir(srv.base_url, VERSION, {"XDG_DATA_HOME": str(xdg)})
-        assert not (store / "files" / REQUIRED_DEBS[0]).exists()
-
-    # 4. Wrong third-party driver digest vs deps.sha256 -> refused, driver not kept.
-    bad_driver = REQUIRED_THIRD_PARTY[1]
-    bad_assets = {**debs, **drivers, bad_driver: b"corrupted-mysql-driver"}
-    with _LocalAssetServer(bad_assets) as srv:
-        xdg = tmp_path / "xdg-bad-driver"
-        with pytest.raises(errors.LauncherError, match=bad_driver):
-            striim_source.ensure_packages_manifest(
-                srv.base_url,
-                VERSION,
-                {"XDG_DATA_HOME": str(xdg)},
-                bundle,
-                driver_urls={n: f"{srv.base_url}/{n}" for n in drivers},
-            )
-        store = striim_source.packages_store_dir(srv.base_url, VERSION, {"XDG_DATA_HOME": str(xdg)})
-        assert not (store / "files" / bad_driver).exists()
-
-    # 5. HTTP redirect to file:// -> refused.
-    with _LocalAssetServer({**debs, **drivers}) as srv:
-        srv.redirect_paths[REQUIRED_DEBS[0]] = (tmp_path / "secret").as_uri()
-        xdg = tmp_path / "xdg-redir"
-        with pytest.raises(errors.LauncherError, match="redirect"):
-            striim_source.ensure_packages_manifest(
-                srv.base_url,
-                VERSION,
-                {"XDG_DATA_HOME": str(xdg)},
-                bundle,
-                driver_urls={n: f"{srv.base_url}/{n}" for n in drivers},
-            )
-
-
-def test_source_keys_refused_in_project_dotenv_and_only_absolute_manifest_reaches_child(tmp_path):
-    files, drivers = _phase2_framework_files()
-    data_dir = _make_bundle(tmp_path / "data", files)
-    xdg = tmp_path / "xdg"
-
-    # Both keys refused in project .env.
+    # 1. Both source keys refused in project .env.
     for key, val in (
-        ("SLT_STRIIM_DEPS_MANIFEST", "/tmp/m.json"),
+        ("SLT_STRIIM_DEPS_MANIFEST", str(manifest)),
         ("SLT_STRIIM_PACKAGES_URL", "https://example.invalid/striim"),
     ):
         proj = _make_project(tmp_path / f"proj-{key}", dotenv=f"{key}={val}\n")
@@ -660,383 +342,190 @@ def test_source_keys_refused_in_project_dotenv_and_only_absolute_manifest_reache
                 env={"XDG_DATA_HOME": str(xdg)},
                 cwd=tmp_path,
                 data_dir=data_dir,
-                exec_fn=lambda *a: 0,
+                exec_fn=lambda *a: pytest.fail("must not launch"),
             )
-        assert exc.value.code == 2
-        assert key in exc.value.message and "shell" in exc.value.message.lower()
+        assert exc.value.code == 2 and key in exc.value.message
 
-    # Relative SLT_STRIIM_DEPS_MANIFEST in shell -> resolved against caller_cwd before child runs.
-    caller = tmp_path / "caller-dir"
-    manifest = _make_manifest_inputs(caller / "rel-deps")
     proj = _make_project(tmp_path / "proj-ok")
-    captured = []
+
+    # 2. Unsupported SLT_STRIIM_PACKAGES_URL in shell -> clean exit 2 without echoing credentials.
+    with pytest.raises(errors.LauncherError) as exc:
+        cli.launch(
+            ["list", "--targets", str(proj)],
+            env={
+                "XDG_DATA_HOME": str(xdg),
+                "SLT_STRIIM_PACKAGES_URL": "https://user:s3cr3t@mirror.invalid/striim",
+            },
+            cwd=tmp_path,
+            data_dir=data_dir,
+            exec_fn=lambda *a: pytest.fail("must not launch"),
+        )
+    assert exc.value.code == 2
+    assert "SLT_STRIIM_PACKAGES_URL" in exc.value.message
+    assert "s3cr3t" not in exc.value.message
+
+    # 3. Contradiction: Docker manifest + SLT_STRIIM_NATIVE_ONLY=1 -> exit 2 before exec.
+    with pytest.raises(errors.LauncherError, match="SLT_STRIIM_NATIVE_ONLY") as exc:
+        cli.launch(
+            ["run", "--targets", str(proj)],
+            env={
+                "XDG_DATA_HOME": str(xdg),
+                "SLT_STRIIM_DEPS_MANIFEST": str(manifest),
+                "SLT_STRIIM_NATIVE_ONLY": "1",
+            },
+            cwd=tmp_path,
+            data_dir=data_dir,
+            exec_fn=lambda *a: pytest.fail("must not launch"),
+        )
+    assert exc.value.code == 2
+
+    # 4. Contradiction: both STRIIM_URL (shell or .env) and SLT_STRIIM_DEPS_MANIFEST -> exit 2.
+    with pytest.raises(errors.LauncherError, match="not both") as exc:
+        cli.launch(
+            ["run", "--targets", str(proj)],
+            env={
+                "XDG_DATA_HOME": str(xdg),
+                "STRIIM_URL": "http://127.0.0.1:9080",
+                "SLT_STRIIM_DEPS_MANIFEST": str(manifest),
+            },
+            cwd=tmp_path,
+            data_dir=data_dir,
+            exec_fn=lambda *a: pytest.fail("must not launch"),
+        )
+    assert exc.value.code == 2
+
+    proj_url = _make_project(tmp_path / "proj-url", dotenv="STRIIM_URL=http://127.0.0.1:9080\n")
+    with pytest.raises(errors.LauncherError, match="not both") as exc:
+        cli.launch(
+            ["run", "--targets", str(proj_url)],
+            env={"XDG_DATA_HOME": str(xdg), "SLT_STRIIM_DEPS_MANIFEST": str(manifest)},
+            cwd=tmp_path,
+            data_dir=data_dir,
+            exec_fn=lambda *a: pytest.fail("must not launch"),
+        )
+    assert exc.value.code == 2
+
+
+def test_docker_manifest_driver_digests_teradata_opt_in_and_single_read_key(tmp_path, monkeypatch):
+    """Covers:
+    - missing manifest fails exit 2 immediately (never launches under a manifest-missing key);
+    - self-consistent wrong third-party driver digest vs shipped deps.sha256 fails exit 2;
+    - Teradata in manifest without SLT_TERADATA_JDBC=1 fails exit 2; missing with =1 fails exit 2;
+    - launcher reads the manifest ONCE per planning pass so working-copy key and bound SHA match."""
+    files, drivers = _source_bundle_files()
+    data_dir = _make_bundle(tmp_path / "data", files)
+    proj = _make_project(tmp_path / "proj")
+    xdg = tmp_path / "xdg"
+    driver_digests = {k: _sha256(v) for k, v in drivers.items()}
+
+    # 1. Missing manifest -> exit 2 immediately.
+    with pytest.raises(errors.LauncherError, match="does not exist") as exc:
+        cli.launch(
+            ["run", "--targets", str(proj)],
+            env={"XDG_DATA_HOME": str(xdg), "SLT_STRIIM_DEPS_MANIFEST": str(tmp_path / "nope.json")},
+            cwd=tmp_path,
+            data_dir=data_dir,
+            exec_fn=lambda *a: pytest.fail("must not launch"),
+        )
+    assert exc.value.code == 2
+
+    # 2. Self-consistent wrong Vertica digest vs shipped deps.sha256 -> exit 2.
+    bad_digests = {**driver_digests, "vertica-jdbc-25.3.0-0.jar": _sha256(b"wrong-vertica")}
+    bad_m = _make_manifest(tmp_path / "bad-v", driver_digests=bad_digests)
+    with pytest.raises(errors.LauncherError, match="vertica-jdbc-25.3.0-0.jar"):
+        cli.launch(
+            ["run", "--targets", str(proj)],
+            env={"XDG_DATA_HOME": str(xdg), "SLT_STRIIM_DEPS_MANIFEST": str(bad_m)},
+            cwd=tmp_path,
+            data_dir=data_dir,
+            exec_fn=lambda *a: pytest.fail("must not launch"),
+        )
+
+    # 3. Teradata included without opt-in -> exit 2; opted-in without Teradata -> exit 2;
+    #    opted-in with matching Teradata -> succeeds.
+    td_m = _make_manifest(tmp_path / "with-td", driver_digests=driver_digests, include_teradata=True)
+    base_m = _make_manifest(tmp_path / "no-td", driver_digests=driver_digests, include_teradata=False)
+    with pytest.raises(errors.LauncherError, match=TERADATA_JAR):
+        cli.launch(
+            ["run", "--targets", str(proj)],
+            env={"XDG_DATA_HOME": str(xdg), "SLT_STRIIM_DEPS_MANIFEST": str(td_m)},
+            cwd=tmp_path,
+            data_dir=data_dir,
+            exec_fn=lambda *a: pytest.fail("must not launch"),
+        )
+    with pytest.raises(errors.LauncherError, match=TERADATA_JAR):
+        cli.launch(
+            ["run", "--targets", str(proj)],
+            env={
+                "XDG_DATA_HOME": str(xdg),
+                "SLT_STRIIM_DEPS_MANIFEST": str(base_m),
+                "SLT_TERADATA_JDBC": "1",
+            },
+            cwd=tmp_path,
+            data_dir=data_dir,
+            exec_fn=lambda *a: pytest.fail("must not launch"),
+        )
+    seen_td = []
     rc = cli.launch(
         ["run", "--targets", str(proj)],
-        env={"XDG_DATA_HOME": str(xdg), "SLT_STRIIM_DEPS_MANIFEST": "rel-deps/deps-manifest.json"},
-        cwd=caller,
+        env={
+            "XDG_DATA_HOME": str(xdg),
+            "SLT_STRIIM_DEPS_MANIFEST": str(td_m),
+            "SLT_TERADATA_JDBC": "1",
+        },
+        cwd=tmp_path,
+        data_dir=data_dir,
+        exec_fn=lambda py, argv, env: seen_td.append(env) or 0,
+    )
+    assert rc == 0 and seen_td[-1]["SLT_STRIIM_NATIVE_ONLY"] == "0"
+
+    # 4. Single-read proof: even if the manifest file mutates during key calculation,
+    #    project_binding.effective_installer_digest uses the already-read manifest_sha256
+    #    without reading the file a second time, so key and bound SHA always agree!
+    m_swap = _make_manifest(tmp_path / "swap", driver_digests=driver_digests, salt=b"A")
+    alt_bytes = _make_manifest(tmp_path / "swap-b", driver_digests=driver_digests, salt=b"B").read_bytes()
+    orig_key_fn = cli.effective_installer_digest
+
+    def mutating_key_fn(*args, **kwargs):
+        # Mutate the file right when effective_installer_digest runs; a second read would disagree!
+        m_swap.write_bytes(alt_bytes)
+        return orig_key_fn(*args, **kwargs)
+
+    monkeypatch.setattr(cli, "effective_installer_digest", mutating_key_fn)
+    captured = []
+    rc2 = cli.launch(
+        ["list", "--targets", str(proj)],
+        env={"XDG_DATA_HOME": str(xdg), "SLT_STRIIM_DEPS_MANIFEST": str(m_swap)},
+        cwd=tmp_path,
         data_dir=data_dir,
         exec_fn=lambda py, argv, env: captured.append(env) or 0,
     )
-    assert rc == 0
-    assert captured[-1]["SLT_STRIIM_DEPS_MANIFEST"] == str(manifest.resolve())
-    assert "SLT_STRIIM_PACKAGES_URL" not in captured[-1]
-
-    # SLT_STRIIM_PACKAGES_URL in shell -> launcher never downloads eagerly and never leaks the URL
-    # to the child; lazy materialization at the live boundary fetches and produces an absolute manifest.
-    from striim_test_launcher import striim_source
-
-    debs = {name: f"deb:{name}".encode("utf-8") for name in REQUIRED_DEBS}
-    with _LocalAssetServer({**debs, **drivers}) as srv:
-        rc = cli.launch(
-            ["run", "--targets", str(proj)],
-            env={"XDG_DATA_HOME": str(xdg), "SLT_STRIIM_PACKAGES_URL": srv.base_url},
-            cwd=caller,
-            data_dir=data_dir,
-            exec_fn=lambda py, argv, env: captured.append(env) or 0,
-            driver_urls={n: f"{srv.base_url}/{n}" for n in drivers},
-        )
-        assert rc == 0
-        assert srv.requests == [], "launcher must not download before real live boundary"
-        got_env = captured[-1]
-        assert "SLT_STRIIM_PACKAGES_URL" not in got_env
-        assert srv.base_url not in json.dumps(got_env)
-        binding = Path(got_env["_STRIIM_TEST_SOURCE_BINDING"])
-        got_manifest, got_sha = striim_source.materialize_from_binding(binding)
-        assert set(srv.requests) == set(REQUIRED_DEBS) | set(REQUIRED_THIRD_PARTY)
-    assert got_manifest.is_absolute() and got_manifest.is_file()
-    assert got_sha == _sha256(got_manifest.read_bytes())
-
-
-# --- 4. Missing source -> exit 2 on every live surface; list/dry-run/doctor never download --
-
-@pytest.mark.git_checkout
-@pytest.mark.parametrize(
-    "argv",
-    [
-        ["run", "--targets", "{manifest}"],
-        ["run", "--tier", "live", "--targets", "{manifest}"],
-        ["preflight", "--targets", "{manifest}", "--tests", "orders-cdc"],
-        ["service", "live", "start", "striim", "--targets", "{manifest}"],
-        ["service", "live", "start", "all", "--targets", "{manifest}"],
-    ],
-)
-def test_missing_striim_source_exits_2_on_every_live_surface(p2_cli, tmp_path, argv):
-    proj = tmp_path / "proj"
-    shutil.copytree(REPO / "templates" / "consumer-repo", proj)
-    (proj / ".env").write_text("SLT_INFRA_OWNERSHIP=shared\nSLT_KEEP_SERVICES=1\n", encoding="utf-8")
-    manifest = proj / "gold-targets.yaml"
-    rendered = [a.format(manifest=str(manifest)) for a in argv]
-    r = subprocess.run(
-        [str(p2_cli), *rendered],
-        cwd=tmp_path,
-        env=_clean_sub_env(
-            {"XDG_DATA_HOME": str(tmp_path / "xdg"), "SLT_LOCK_DIR": str(tmp_path / "locks")}
-        ),
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-    assert r.returncode == 2, f"argv={rendered}\nstdout:\n{r.stdout}\nstderr:\n{r.stderr}"
-    combined = r.stdout + "\n" + r.stderr
-    assert "STRIIM_URL" in combined
-    assert "SLT_STRIIM_DEPS_MANIFEST" in combined
-    assert "SLT_STRIIM_PACKAGES_URL" in combined
-
-
-def test_list_dry_run_and_doctor_never_download_and_integration_runs_without_striim(tmp_path):
-    files, _ = _phase2_framework_files()
-    data_dir = _make_bundle(tmp_path / "data", files)
-    proj_dir = tmp_path / "dual-proj"
-    (proj_dir / "tests" / "live").mkdir(parents=True)
-    (proj_dir / "tests" / "integration").mkdir(parents=True)
-    manifest = proj_dir / "gold-targets.yaml"
-    manifest.write_text(
-        "schemaVersion: 1\n"
-        "targets: []\n"
-        "suites:\n"
-        "  live: tests/live\n"
-        "  integration: tests/integration\n"
-        "stateDir: .state\n",
-        encoding="utf-8",
-    )
-    xdg = tmp_path / "xdg"
-
-    with _LocalAssetServer({}) as srv:
-        for argv in (
-            ["list", "--targets", str(manifest)],
-            ["run", "--dry-run", "--targets", str(manifest)],
-            ["doctor", "--targets", str(manifest)],
-        ):
-            seen = []
-            rc = cli.launch(
-                argv,
-                env={"XDG_DATA_HOME": str(xdg), "SLT_STRIIM_PACKAGES_URL": srv.base_url},
-                cwd=tmp_path,
-                data_dir=data_dir,
-                exec_fn=lambda py, a, e: seen.append(e) or 0,
-            )
-            assert rc == 0, argv
-            assert "SLT_STRIIM_PACKAGES_URL" not in seen[0], argv
-        assert srv.requests == [], f"unexpected downloads: {srv.requests}"
-
-    # Integration-only run works with NO Striim source at all.
-    seen_int = []
-    rc = cli.launch(
-        ["run", "--tier", "integration", "--targets", str(manifest)],
-        env={"XDG_DATA_HOME": str(xdg)},
+    assert rc2 == 0
+    boot = json.loads(captured[-1]["_STRIIM_TEST_LAUNCHER_BOOTSTRAP"])
+    # Stable launch with those exact final bytes picks the SAME working copy home.
+    monkeypatch.setattr(cli, "effective_installer_digest", orig_key_fn)
+    stable = []
+    rc3 = cli.launch(
+        ["list", "--targets", str(proj)],
+        env={"XDG_DATA_HOME": str(xdg), "SLT_STRIIM_DEPS_MANIFEST": str(m_swap)},
         cwd=tmp_path,
         data_dir=data_dir,
-        exec_fn=lambda py, a, e: seen_int.append(a) or 0,
+        exec_fn=lambda py, argv, env: stable.append(env) or 0,
     )
-    assert rc == 0
-    assert seen_int
+    assert rc3 == 0
+    assert boot["expectedManifestSha256"] == _sha256(alt_bytes)
+    assert captured[-1]["SLT_FRAMEWORK_HOME"] == stable[-1]["SLT_FRAMEWORK_HOME"]
 
 
-@pytest.mark.git_checkout
-def test_installed_cli_doctor_missing_source_exits_2_and_relative_manifest_survives_tier_cwd(
-    p2_cli, tmp_path
-):
-    """End-to-end through the real installed console script:
-    1. doctor live checks with NO Striim source exit 2 naming what to set (even with Docker down).
-    2. doctor with SLT_STRIIM_PACKAGES_URL makes zero HTTP requests and reports [ ok ] installers.
-    3. Relative SLT_STRIIM_DEPS_MANIFEST survives dispatch's tier cwd change to .state/runs/<epoch>/live.
-    4. Licence keys placed in project .env are ignored by doctor / never treated as set.
-    """
-    proj = tmp_path / "proj"
-    shutil.copytree(REPO / "templates" / "consumer-repo", proj)
-    # Give valid ownership in .env so ONLY missing Striim source triggers exit 2!
-    (proj / ".env").write_text(
-        "SLT_INFRA_OWNERSHIP=shared\n"
-        "SLT_KEEP_SERVICES=1\n"
-        "PRODUCT_KEY=should-be-ignored-in-dotenv\n"
-        "LICENCE_KEY=should-be-ignored-in-dotenv\n",
-        encoding="utf-8",
-    )
-    xdg = tmp_path / "xdg"
-    locks = tmp_path / "locks"
-    base_env = _clean_sub_env({"XDG_DATA_HOME": str(xdg), "SLT_LOCK_DIR": str(locks)})
+# --- 4. Generated outputs (launcher only) & relocated work/ symlink refusal -----------------
 
-    # 1. Missing source in doctor -> exit 2 (NOT exit 3!) naming what to set.
-    r_missing = subprocess.run(
-        [str(p2_cli), "doctor", "--targets", "gold-targets.yaml"],
-        cwd=proj,
-        env=base_env,
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-    assert r_missing.returncode == 2, f"stdout:\n{r_missing.stdout}\nstderr:\n{r_missing.stderr}"
-    assert "[FAIL] installers:" in r_missing.stdout
-    assert "STRIIM_URL" in r_missing.stdout
-    assert "SLT_STRIIM_DEPS_MANIFEST" in r_missing.stdout
-    assert "SLT_STRIIM_PACKAGES_URL" in r_missing.stdout
-
-    # 2. doctor with SLT_STRIIM_PACKAGES_URL -> ZERO HTTP requests and [ ok ] installers.
-    with _LocalAssetServer({}) as srv:
-        r_pkg_doc = subprocess.run(
-            [str(p2_cli), "doctor", "--targets", "gold-targets.yaml"],
-            cwd=proj,
-            env={**base_env, "SLT_STRIIM_PACKAGES_URL": srv.base_url},
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        assert srv.requests == []
-    assert "[ ok ] env:" in r_pkg_doc.stdout, r_pkg_doc.stdout
-    assert "[ ok ] installers:" in r_pkg_doc.stdout, r_pkg_doc.stdout
-    assert "SLT_STRIIM_PACKAGES_URL" not in r_pkg_doc.stderr
-    assert srv.base_url not in r_pkg_doc.stdout
-    assert srv.base_url not in r_pkg_doc.stderr
-
-    # 3. Relative SLT_STRIIM_DEPS_MANIFEST survives tier cwd change in a real pytest collection child,
-    #    and licence keys placed in project .env never enter the tier environment or enrich_license_env.
-    rel_manifest = _make_manifest_inputs(tmp_path / "caller-sub" / "rel-m")
-    probe_dir = proj / "tests" / "live"
-    conftest = probe_dir / "conftest.py"
-    probe_out = tmp_path / "tier-cwd-probe.json"
-    conftest.write_text(
-        "import json, os\n"
-        "from pathlib import Path\n"
-        "from livetest import striim_provision as sp\n"
-        "def pytest_sessionstart(session):\n"
-        "    enriched, sources = sp.enrich_license_env(os.environ)\n"
-        f"    Path({str(probe_out)!r}).write_text(json.dumps({{\n"
-        "        'cwd': os.getcwd(),\n"
-        "        'manifest': os.environ.get('SLT_STRIIM_DEPS_MANIFEST'),\n"
-        "        'in_checkout': sp._in_checkout(),\n"
-        "        'candidate_mode': sp.candidate_mode(),\n"
-        "        'manifest_exists': Path(os.environ['SLT_STRIIM_DEPS_MANIFEST']).is_file(),\n"
-        "        'product_key_env': os.environ.get('PRODUCT_KEY'),\n"
-        "        'licence_key_env': os.environ.get('LICENCE_KEY'),\n"
-        "        'licence_sources': sources,\n"
-        "    }))\n",
-        encoding="utf-8",
-    )
-    r_list = subprocess.run(
-        [str(p2_cli), "list", "--targets", str(proj / "gold-targets.yaml")],
-        cwd=tmp_path / "caller-sub",
-        env={**base_env, "SLT_STRIIM_DEPS_MANIFEST": "rel-m/deps-manifest.json"},
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-    assert r_list.returncode == 0, f"stdout:\n{r_list.stdout}\nstderr:\n{r_list.stderr}"
-    info = json.loads(probe_out.read_text(encoding="utf-8"))
-    assert Path(info["cwd"]).resolve() != (tmp_path / "caller-sub").resolve()
-    assert info["manifest"] == str(rel_manifest.resolve())
-    assert info["manifest_exists"] is True
-    assert info["in_checkout"] is False
-    assert info["candidate_mode"] is True
-    assert info["product_key_env"] is None
-    assert info["licence_key_env"] is None
-    assert info["licence_sources"]["PRODUCT_KEY"] == "unset"
-    assert info["licence_sources"]["LICENCE_KEY"] == "unset"
-
-
-# --- 5. Revalidate generated outputs before reuse, or rebuild them --------------------------
-
-def test_revalidate_staged_drivers_keeps_valid_and_invalidates_corrupt(tmp_path):
-    files, drivers = _phase2_framework_files()
-    data_dir = _make_bundle(tmp_path / "data", files)
-    bundle = inventory.load_bundle(data_dir)
-    work_dir = tmp_path / "work" / "proj"
-    inventory.extract_working_copy(bundle, work_dir)
-
-    deps = work_dir / "scripts/live/services/striim/images/striim/deps"
-    files_dir = work_dir / "scripts/live/services/striim/images/striim/files"
-    vertica = deps / "vertica-jdbc-25.3.0-0.jar"
-    mysql = deps / "mysql-connector-java-8.0.30.zip"
-    vertica.write_bytes(drivers["vertica-jdbc-25.3.0-0.jar"])
-    mysql.write_bytes(drivers["mysql-connector-java-8.0.30.zip"])
-    (files_dir / "slt-installer-identity.json").write_text("{}\n", encoding="utf-8")
-    (files_dir / "slt-optional-jars.json").write_text("{}\n", encoding="utf-8")
-
-    # Matching drivers are kept untouched.
-    inventory.verify_working_copy(work_dir, bundle, allow_generated=True)
-    invalidated = inventory.revalidate_generated_outputs(work_dir, bundle)
-    assert invalidated == []
-    assert vertica.is_file() and mysql.is_file()
-
-    # Corrupt vertica driver -> removed and stale build identities cleared; valid mysql kept.
-    vertica.write_bytes(b"corrupted-vertica-jar")
-    inventory.verify_working_copy(work_dir, bundle, allow_generated=True)
-    invalidated = inventory.revalidate_generated_outputs(work_dir, bundle)
-    assert any("vertica-jdbc-25.3.0-0.jar" in item for item in invalidated)
-    assert not vertica.exists()
-    assert mysql.is_file()
-    assert not (files_dir / "slt-installer-identity.json").exists()
-    assert not (files_dir / "slt-optional-jars.json").exists()
-
-
-def test_harness_jar_hash_bound_to_source_digest_and_stale_jar_selection_case(tmp_path, monkeypatch):
-    """Covers both harness._is_stale/_build_harness_jar and launcher revalidation:
-    - Real build writes jarSha256 + sourcesSha256 -> second launch reuses it without rebuild.
-    - Tampering jar bytes (fresh mtime) -> stale + invalidated on next launch.
-    - Editing a source with an old mtime -> stale + invalidated.
-    - Round 2 stale-jar selection case: sole inert `inttest-harness-stale.jar` with fresh mtime
-      and matching legacy or forged `.sources` -> refused by harness._is_stale AND removed by
-      launcher revalidation so the real candidate selector never picks it!
-    """
-    from inttest import harness
-    from livetest import dockercmd
-
-    files, _ = _phase2_framework_files()
-    data_dir = _make_bundle(tmp_path / "data", files)
-    bundle = inventory.load_bundle(data_dir)
-    work_dir = tmp_path / "rel" / "work" / "proj"
-    inventory.extract_working_copy(bundle, work_dir)
-
-    java_dir = work_dir / "scripts/integration/java"
-    tdir = java_dir / "target"
-    monkeypatch.setattr(harness, "_JAVA_DIR", java_dir)
-    monkeypatch.setattr(harness, "_JAVA_SRC", java_dir / "src")
-    monkeypatch.setattr(harness, "_JAVA_POM", java_dir / "pom.xml")
-
-    builds = []
-
-    def fake_mvn(argv, **kwargs):
-        builds.append(list(argv))
-        if tdir.exists():
-            shutil.rmtree(tdir)
-        tdir.mkdir(parents=True)
-        (tdir / "inttest-harness.jar").write_bytes(b"real-built-harness-jar-v1")
-        (tdir / "original-inttest-harness.jar").write_bytes(b"original-backup")
-        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
-
-    monkeypatch.setattr(dockercmd, "run", fake_mvn)
-
-    # 1. Real build creates jar + structured .sources with jarSha256 and sourcesSha256.
-    built = harness.ensure_harness_jar()
-    assert built == tdir / "inttest-harness.jar"
-    assert len(builds) == 1
-    assert harness._is_stale(built) is False
-    rec = json.loads(harness._source_record(built).read_text(encoding="utf-8"))
-    assert rec["schemaVersion"] == 1
-    assert rec["jarName"] == "inttest-harness.jar"
-    assert rec["jarSha256"] == _sha256(b"real-built-harness-jar-v1")
-
-    # Second launch revalidates and KEEPS the valid built jar -> ensure_harness_jar reuses it!
-    inventory.verify_working_copy(work_dir, bundle, allow_generated=True)
-    assert inventory.revalidate_generated_outputs(work_dir, bundle) == []
-    assert harness.ensure_harness_jar() == built
-    assert len(builds) == 1
-
-    # 2. Tamper jar bytes while keeping mtime fresh -> _is_stale is True AND launcher invalidates.
-    future = time.time() + 120
-    built.write_bytes(b"tampered-jar-bytes")
-    os.utime(built, (future, future))
-    assert harness._is_stale(built) is True
-    invalidated = inventory.revalidate_generated_outputs(work_dir, bundle)
-    assert invalidated and not tdir.exists()
-
-    # Rebuild cleanly.
-    built = harness.ensure_harness_jar()
-    assert len(builds) == 2
-
-    # 3. Round 2 stale-jar selection case: sole inert `inttest-harness-stale.jar`, fresh mtime,
-    #    matching legacy plain-text `.sources` -> candidate selector picks it, _is_stale MUST say
-    #    True, AND launcher revalidation MUST remove target/ so candidate selector returns [].
-    shutil.rmtree(tdir)
-    tdir.mkdir(parents=True)
-    stale_jar = tdir / "inttest-harness-stale.jar"
-    stale_jar.write_bytes(b"inert-stale-jar")
-    os.utime(stale_jar, (future, future))
-    (tdir / "inttest-harness-stale.jar.sources").write_text(
-        "\n".join(harness._source_names(harness._sources())) + "\n", encoding="utf-8"
-    )
-    assert harness._candidate_jars() == [stale_jar]
-    assert harness._is_stale(stale_jar) is True
-    invalidated = inventory.revalidate_generated_outputs(work_dir, bundle)
-    assert invalidated and not tdir.exists()
-    assert harness._candidate_jars() == []
-
-    # Even with a forged schemaVersion=1 .sources matching inttest-harness-stale.jar's own bytes
-    # and current sourcesSha256, pom.xml pins finalName=inttest-harness.jar -> still refused!
-    tdir.mkdir(parents=True)
-    stale_jar.write_bytes(b"inert-stale-jar")
-    os.utime(stale_jar, (future, future))
-    (tdir / "inttest-harness-stale.jar.sources").write_text(
-        json.dumps(
-            {
-                "jarName": "inttest-harness-stale.jar",
-                "jarSha256": _sha256(b"inert-stale-jar"),
-                "schemaVersion": 1,
-                "sources": harness._source_names(harness._sources()),
-                "sourcesSha256": harness._source_digest(harness._sources()),
-            }
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-    assert harness._is_stale(stale_jar) is True
-    invalidated = inventory.revalidate_generated_outputs(work_dir, bundle)
-    assert invalidated and not tdir.exists()
-
-
-def test_second_launch_revalidates_before_child_runs_on_stale_jar(tmp_path):
-    """End-to-end through cli.launch(): planting inttest-harness-stale.jar in an existing working
-    copy is cleaned up by revalidation before the child process runs."""
-    files, _ = _phase2_framework_files()
+def test_launcher_only_generated_output_checks_and_symlinked_work_refusal(tmp_path):
+    """1. Corrupt staged driver removed + build identities cleared; valid kept.
+    2. Valid leftover Teradata jar removed when SLT_TERADATA_JDBC=0, kept when =1.
+    3. Stale-named jar `inttest-harness-stale.jar` in target/ refused as an integrity mismatch (exit 2);
+       exact `inttest-harness.jar` and `original-inttest-harness.jar` allowed.
+    4. Moving work/ to sibling larger-disk and symlinking work -> larger-disk refused exit 2."""
+    files, drivers = _source_bundle_files()
     data_dir = _make_bundle(tmp_path / "data", files)
     proj = _make_project(tmp_path / "proj")
     xdg = tmp_path / "xdg"
@@ -1051,339 +540,606 @@ def test_second_launch_revalidates_before_child_runs_on_stale_jar(tmp_path):
     )
     assert rc == 0
     work_dir = homes[0]
-    tdir = work_dir / "scripts/integration/java/target"
-    tdir.mkdir(parents=True)
-    (tdir / "inttest-harness-stale.jar").write_bytes(b"inert")
-    (tdir / "inttest-harness-stale.jar.sources").write_text("pom.xml\n", encoding="utf-8")
 
-    # Second launch must remove target/ before child runs.
-    seen_target_in_child = []
+    deps = work_dir / "scripts/live/services/striim/images/striim/deps"
+    files_dir = work_dir / "scripts/live/services/striim/images/striim/files"
+    vertica = deps / "vertica-jdbc-25.3.0-0.jar"
+    mysql = deps / "mysql-connector-java-8.0.30.zip"
+    tera = deps / TERADATA_JAR
+    vertica.write_bytes(b"corrupted-vertica")
+    mysql.write_bytes(drivers["mysql-connector-java-8.0.30.zip"])
+    tera.write_bytes(drivers[TERADATA_JAR])
+    (files_dir / "slt-installer-identity.json").write_text("{}\n", encoding="utf-8")
+    (files_dir / "slt-optional-jars.json").write_text("{}\n", encoding="utf-8")
+
+    # Second launch with Teradata disabled removes corrupt vertica AND leftover valid Teradata,
+    # clears stale identity files, and keeps valid mysql.
     rc2 = cli.launch(
         ["list", "--targets", str(proj)],
         env={"XDG_DATA_HOME": str(xdg)},
         cwd=tmp_path,
         data_dir=data_dir,
-        exec_fn=lambda py, argv, env: seen_target_in_child.append(tdir.exists()) or 0,
+        exec_fn=lambda *a: 0,
     )
     assert rc2 == 0
-    assert seen_target_in_child == [False]
+    assert not vertica.exists()
+    assert not tera.exists()
+    assert mysql.is_file()
+    assert not (files_dir / "slt-installer-identity.json").exists()
+    assert not (files_dir / "slt-optional-jars.json").exists()
 
-
-def test_harness_extra_jars_checks_deps_sha256_in_release_tree_only(tmp_path, monkeypatch):
-    """In a release-stamped working copy, harness._extra_jars() excludes drivers whose SHA-256
-    does not match deps.sha256; in a clone (no release stamp), clone behaviour is unchanged."""
-    from inttest import harness
-
-    files, drivers = _phase2_framework_files()
-    data_dir = _make_bundle(tmp_path / "data", files)
-    bundle = inventory.load_bundle(data_dir)
-    work_dir = tmp_path / "rel" / "work" / "proj"
-    inventory.extract_working_copy(bundle, work_dir)
-
-    fake_harness = work_dir / "scripts/integration/inttest/harness.py"
-    fake_harness.parent.mkdir(parents=True, exist_ok=True)
-    fake_harness.write_text("# copy\n", encoding="utf-8")
-    monkeypatch.setattr(harness, "__file__", str(fake_harness))
-    monkeypatch.delenv("INT_EXTRA_CLASSPATH", raising=False)
-    monkeypatch.setenv("SLT_TERADATA_JDBC", "1")
-
-    deps = work_dir / "scripts/live/services/striim/images/striim/deps"
-    vertica = deps / "vertica-jdbc-25.3.0-0.jar"
-    tera = deps / TERADATA_JAR
-    vertica.write_bytes(drivers["vertica-jdbc-25.3.0-0.jar"])
-    tera.write_bytes(b"corrupted-teradata-jar")
-
-    got = harness._extra_jars()
-    assert str(vertica) in got
-    assert str(tera) not in got
-
-    # Valid Teradata jar is included when opted in, excluded when opted out.
-    tera.write_bytes(drivers[TERADATA_JAR])
-    assert str(tera) in harness._extra_jars()
-    monkeypatch.setenv("SLT_TERADATA_JDBC", "0")
-    assert str(tera) not in harness._extra_jars()
-
-    # Remove release stamp -> clone mode restores unmodified glob behaviour.
-    tera.write_bytes(b"corrupted-teradata-jar")
-    (work_dir / PROVENANCE_REL).unlink()
-    got_clone = harness._extra_jars()
-    assert str(vertica) in got_clone and str(tera) in got_clone
-
-
-def test_harness_clone_layout_preserves_5737620_text_record_and_staleness_rules(tmp_path, monkeypatch):
-    """In a clone layout (no release stamp), harness._is_stale() and _build_harness_jar()
-    behave identically to 5737620: plain-text source list record, mtime/name rules only,
-    and no jar-name, digest, or symlink checks."""
-    from inttest import harness
-    from livetest import dockercmd
-
-    clone_root = tmp_path / "clone"
-    java_dir = clone_root / "scripts" / "integration" / "java"
-    src_a = java_dir / "src" / "main" / "java" / "A.java"
-    src_b = java_dir / "src" / "main" / "java" / "B.java"
-    pom = java_dir / "pom.xml"
-    src_a.parent.mkdir(parents=True)
-    pom.write_bytes((REPO / "scripts/integration/java/pom.xml").read_bytes())
-    src_a.write_text("class A {}\n", encoding="utf-8")
-    src_b.write_text("class B {}\n", encoding="utf-8")
-    for p in (pom, src_a, src_b):
-        os.utime(p, (1000, 1000))
-
-    monkeypatch.setattr(harness, "_JAVA_DIR", java_dir)
-    monkeypatch.setattr(harness, "_JAVA_SRC", java_dir / "src")
-    monkeypatch.setattr(harness, "_JAVA_POM", pom)
-
-    # 1. Existing 5737620 text record -> fresh=False (no digest/jar-name check in clone mode).
-    tdir = java_dir / "target"
+    # Exact harness jar names allowed; stale-named jar refused as integrity mismatch (exit 2 naming repair).
+    tdir = work_dir / "scripts/integration/java/target"
     tdir.mkdir(parents=True)
-    jar = tdir / "inttest-harness.jar"
-    jar.write_bytes(b"pre-existing-clone-jar")
-    os.utime(jar, (2000, 2000))
-    expected_text = "\n".join(harness._source_names(harness._sources())) + "\n"
-    harness._source_record(jar).write_text(expected_text, encoding="utf-8")
-    assert harness._is_stale(jar) is False
-
-    # Same 5737620 rules: editing content behind an older mtime does NOT trigger digest staleness
-    # in a clone, while a newer source mtime DOES.
-    src_a.write_text("class A { int x; }\n", encoding="utf-8")
-    os.utime(src_a, (1000, 1000))
-    assert harness._is_stale(jar) is False
-    os.utime(src_a, (3000, 3000))
-    assert harness._is_stale(jar) is True
-    os.utime(src_a, (1000, 1000))
-    assert harness._is_stale(jar) is False
-
-    # Deleted source -> stale (True).
-    src_b.unlink()
-    assert harness._is_stale(jar) is True
-
-    # 2. _build_harness_jar() in a clone writes the exact 5737620 plain-text format (not JSON).
-    def fake_mvn(argv, **kwargs):
-        if tdir.exists():
-            shutil.rmtree(tdir)
-        tdir.mkdir(parents=True)
-        (tdir / "inttest-harness.jar").write_bytes(b"rebuilt-clone-jar")
-        os.utime(tdir / "inttest-harness.jar", (2000, 2000))
-        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
-
-    monkeypatch.setattr(dockercmd, "run", fake_mvn)
-    built = harness._build_harness_jar()
-    assert built == jar
-    raw_record = harness._source_record(built).read_text(encoding="utf-8")
-    assert raw_record == "\n".join(harness._source_names(harness._sources())) + "\n"
-    assert not raw_record.lstrip().startswith("{")
-    assert harness._is_stale(built) is False
-
-
-def test_harness_release_stamped_layout_writes_json_record_and_checks_digests(tmp_path, monkeypatch):
-    """Matching release-stamped layout test: plain-text 5737620 record is stale, _build_harness_jar()
-    writes the schemaVersion=1 JSON record with jarSha256 and sourcesSha256, and both jar tampering
-    and old-mtime source edits are detected as stale."""
-    from inttest import harness
-    from livetest import dockercmd
-
-    files, _ = _phase2_framework_files()
-    data_dir = _make_bundle(tmp_path / "data", files)
-    bundle = inventory.load_bundle(data_dir)
-    wc_root = tmp_path / "rel" / "work" / "proj"
-    inventory.extract_working_copy(bundle, wc_root)
-    java_dir = wc_root / "scripts" / "integration" / "java"
-    src_a = java_dir / "src" / "main" / "java" / "A.java"
-    pom = java_dir / "pom.xml"
-    monkeypatch.setattr(harness, "_JAVA_DIR", java_dir)
-    monkeypatch.setattr(harness, "_JAVA_SRC", java_dir / "src")
-    monkeypatch.setattr(harness, "_JAVA_POM", pom)
-    for p in harness._sources():
-        os.utime(p, (1000, 1000))
-
-    # Legacy 5737620 plain-text record is treated as stale in a release-stamped working copy.
-    tdir = java_dir / "target"
-    tdir.mkdir(parents=True)
-    jar = tdir / "inttest-harness.jar"
-    jar.write_bytes(b"legacy-jar")
-    os.utime(jar, (2000, 2000))
-    harness._source_record(jar).write_text(
-        "\n".join(harness._source_names(harness._sources())) + "\n", encoding="utf-8"
+    (tdir / "inttest-harness.jar").write_bytes(b"ok")
+    (tdir / "original-inttest-harness.jar").write_bytes(b"orig")
+    (tdir / "inttest-harness.jar.sources").write_text("pom.xml\n", encoding="utf-8")
+    assert (
+        cli.launch(
+            ["list", "--targets", str(proj)],
+            env={"XDG_DATA_HOME": str(xdg)},
+            cwd=tmp_path,
+            data_dir=data_dir,
+            exec_fn=lambda *a: 0,
+        )
+        == 0
     )
-    assert harness._is_stale(jar) is True
 
-    # _build_harness_jar() writes the JSON record bound to jarSha256 and sourcesSha256.
-    def fake_mvn(argv, **kwargs):
-        if tdir.exists():
-            shutil.rmtree(tdir)
-        tdir.mkdir(parents=True)
-        (tdir / "inttest-harness.jar").write_bytes(b"release-built-jar")
-        os.utime(tdir / "inttest-harness.jar", (2000, 2000))
-        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+    (tdir / "inttest-harness-stale.jar").write_bytes(b"stale")
+    with pytest.raises(errors.LauncherError, match="repair") as exc:
+        cli.launch(
+            ["list", "--targets", str(proj)],
+            env={"XDG_DATA_HOME": str(xdg)},
+            cwd=tmp_path,
+            data_dir=data_dir,
+            exec_fn=lambda *a: pytest.fail("must refuse stale-named jar"),
+        )
+    assert exc.value.code == 2
+    (tdir / "inttest-harness-stale.jar").unlink()
 
-    monkeypatch.setattr(dockercmd, "run", fake_mvn)
-    built = harness._build_harness_jar()
-    rec = json.loads(harness._source_record(built).read_text(encoding="utf-8"))
-    assert rec["schemaVersion"] == 1
-    assert rec["jarName"] == "inttest-harness.jar"
-    assert rec["jarSha256"] == _sha256(b"release-built-jar")
-    assert rec["sourcesSha256"] == harness._source_digest(harness._sources())
-    assert harness._is_stale(built) is False
+    # Relocated work/ directory symlinked to sibling larger-disk -> refused exit 2 on reuse!
+    work_parent = work_dir.parent
+    rel_dir = work_parent.parent
+    larger_disk = rel_dir / "larger-disk"
+    work_parent.rename(larger_disk)
+    work_parent.symlink_to(larger_disk)
+    with pytest.raises(errors.LauncherError, match="symlink") as exc:
+        cli.launch(
+            ["list", "--targets", str(proj)],
+            env={"XDG_DATA_HOME": str(xdg)},
+            cwd=tmp_path,
+            data_dir=data_dir,
+            exec_fn=lambda *a: pytest.fail("must refuse symlinked work/ dir"),
+        )
+    assert exc.value.code == 2
 
-    # Old-mtime source content edit is detected as stale via sourcesSha256.
-    src_a.write_text("class A { int changed; }\n", encoding="utf-8")
-    os.utime(src_a, (1000, 1000))
-    assert harness._is_stale(built) is True
 
+# --- 5. Real installed CLI across every source state and every entry point ------------------
 
 @pytest.mark.git_checkout
-def test_missing_source_on_live_test_id_service_start_and_dual_suite_case_selection(p2_cli, tmp_path):
-    """service live start <live-test-id> and dual-suite `run --case <live-id>` require Striim
-    (exit 2 when missing), while `run --case <int-id>` runs the integration case without Striim."""
-    proj_dir = tmp_path / "dual"
-    shutil.copytree(REPO / "templates" / "consumer-repo", proj_dir)
-    (proj_dir / ".env").write_text("SLT_INFRA_OWNERSHIP=shared\nSLT_KEEP_SERVICES=1\n", encoding="utf-8")
-    (proj_dir / "tests/integration/my-int").mkdir(parents=True)
-    (proj_dir / "tests/integration/my-int/test_int.py").write_text(
-        "def test_pure_python_integration():\n    assert 1 + 1 == 2\n", encoding="utf-8"
+def test_installed_cli_matrix_all_source_states_and_entry_points_zero_downloads(
+    installed_cli, tmp_path
+):
+    """End-to-end through the real installed console script with a durable curl trap on PATH.
+    Exercises:
+      - No source: doctor (live -> exit 2, integration-only -> exit 0), run live (fails != 0),
+        preflight --tests orders-cdc (fails != 0), preflight --teardown --restart-app-nodes (fails != 0),
+        service live start striim & orders-cdc (fail != 0), list & dry-run & integration run &
+        empty preflight/run (succeed cleanly with zero downloads).
+      - Native (unreachable closed port): fails live case / preflight / service / doctor without
+        provisioning or downloading.
+      - Docker manifest (relative path + shipped driver digests): survives tier cwd change,
+        doctor reports [ ok ] installers (with Docker stub or real check), zero downloads.
+      - Contradictions (manifest + NATIVE_ONLY=1, both URL and manifest, PACKAGES_URL): exit 2."""
+    bindir, trap_marker = _make_curl_trap(tmp_path)
+    proj = tmp_path / "proj"
+    shutil.copytree(REPO / "templates" / "consumer-repo", proj)
+    int_case = proj / "tests" / "integration" / "my-int"
+    (int_case / "input").mkdir(parents=True)
+    (int_case / "expected").mkdir(parents=True)
+    (int_case / "op.jar").write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+    (int_case / "input" / "events.json").write_text("[]\n", encoding="utf-8")
+    (int_case / "expected" / "events.json").write_text("[]\n", encoding="utf-8")
+    (int_case / "test.yaml").write_text(
+        "name: my-int\n"
+        "purpose: minimal integration case requiring no Striim\n"
+        "op:\n"
+        "  jar: tests/integration/my-int/op.jar\n"
+        "assert:\n"
+        "  data:\n"
+        "    - input: input/events.json\n"
+        "      match: expected/events.json\n",
+        encoding="utf-8",
     )
-    manifest = proj_dir / "gold-targets.yaml"
-    manifest.write_text(
+    (proj / "tests" / "integration" / "test_pure_int.py").write_text(
+        "def test_pure_int():\n    assert 2 + 2 == 4\n", encoding="utf-8"
+    )
+    (proj / "runners").mkdir(parents=True)
+    runner_out = proj / "runners" / "out.txt"
+    runner_py = proj / "runners" / "ok.py"
+    runner_py.write_text(
+        f"import time; from pathlib import Path; Path({str(runner_out)!r}).write_text(f'ok {{time.time_ns()}}\\n')\n",
+        encoding="utf-8",
+    )
+    (proj / "runners" / "custom-check.yaml").write_text(
+        "schemaVersion: 1\n"
+        "name: custom-check\n"
+        "tier: integration\n"
+        f"argv:\n  - {json.dumps(sys.executable)}\n  - {json.dumps(str(runner_py))}\n"
+        "artifacts:\n  reports:\n    - kind: file\n      path: runners/out.txt\n      required: true\n"
+        "timeout:\n  total: 30\n"
+        "result:\n  adapter: none\n  policy:\n    zeroTests: fail\n    requiredSkip: fail\n",
+        encoding="utf-8",
+    )
+    # Rename orders-cdc manifest name to `integration:orders-cdc` to prove real clone selection.
+    case_yaml = proj / "tests" / "live" / "orders-cdc" / "test.yaml"
+    case_yaml.write_text(
+        case_yaml.read_text(encoding="utf-8").replace("name: orders-cdc", "name: integration:orders-cdc"),
+        encoding="utf-8",
+    )
+    (proj / "gold-targets.yaml").write_text(
         "schemaVersion: 1\n"
         "targets: []\n"
         "suites:\n"
         "  live: tests/live\n"
         "  integration: tests/integration\n"
+        "runners:\n"
+        "  - runners/custom-check.yaml\n"
         "stateDir: .state\n",
         encoding="utf-8",
     )
-    env = _clean_sub_env(
-        {"XDG_DATA_HOME": str(tmp_path / "xdg"), "SLT_LOCK_DIR": str(tmp_path / "locks")}
-    )
-
-    for argv in (
-        ["service", "live", "start", "orders-cdc", "--targets", str(manifest)],
-        ["run", "--case", "orders-cdc", "--targets", str(manifest)],
-    ):
-        r = subprocess.run(
-            [str(p2_cli), *argv],
-            cwd=tmp_path,
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        assert r.returncode == 2, f"argv={argv}\nstdout:\n{r.stdout}\nstderr:\n{r.stderr}"
-        assert "STRIIM_URL" in (r.stdout + r.stderr)
-
-    # Integration-only --case runs cleanly with NO Striim source at all.
-    r_int = subprocess.run(
-        [str(p2_cli), "run", "--case", "test_pure_python_integration", "--targets", str(manifest)],
-        cwd=tmp_path,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-    assert r_int.returncode == 0, f"stdout:\n{r_int.stdout}\nstderr:\n{r_int.stderr}"
-
-
-def test_both_manifest_and_packages_url_set_in_docker_mode_exits_2(tmp_path):
-    files, _ = _phase2_framework_files()
-    data_dir = _make_bundle(tmp_path / "data", files)
-    proj = _make_project(tmp_path / "proj")
-    m = _make_manifest_inputs(tmp_path / "m")
-    with pytest.raises(errors.LauncherError, match="not both") as exc:
-        cli.launch(
-            ["list", "--targets", str(proj)],
-            env={
-                "XDG_DATA_HOME": str(tmp_path / "xdg"),
-                "SLT_STRIIM_DEPS_MANIFEST": str(m),
-                "SLT_STRIIM_PACKAGES_URL": "http://127.0.0.1:9999/striim",
-            },
-            cwd=tmp_path,
-            data_dir=data_dir,
-            exec_fn=lambda *a: 0,
-        )
-    assert exc.value.code == 2
-
-
-def test_packages_url_uses_striim_home_detected_version(tmp_path):
-    from striim_test_launcher import striim_source
-
-    files, drivers = _phase2_framework_files()
-    data_dir = _make_bundle(tmp_path / "data", files)
-    bundle = inventory.load_bundle(data_dir)
-    fake_home = tmp_path / "striim-5.4.3"
-    (fake_home / "lib").mkdir(parents=True)
-    (fake_home / "lib" / "Platform-5.4.3.jar").write_bytes(b"jar")
-
-    custom_ver = striim_source.resolve_striim_version({"STRIIM_HOME": str(fake_home)})
-    assert custom_ver == "5.4.3"
-    debs_543 = {
-        f"striim-{part}-5.4.3-Linux.deb": f"deb-543:{part}".encode("utf-8")
-        for part in ("dbms", "node", "agent", "samples")
-    }
-    with _LocalAssetServer({**debs_543, **drivers}) as srv:
-        manifest = striim_source.ensure_packages_manifest(
-            srv.base_url,
-            custom_ver,
-            {"XDG_DATA_HOME": str(tmp_path / "xdg"), "STRIIM_HOME": str(fake_home)},
-            bundle,
-            driver_urls={n: f"{srv.base_url}/{n}" for n in drivers},
-        )
-    doc = json.loads(manifest.read_text(encoding="utf-8"))
-    for name, raw in debs_543.items():
-        assert doc["sha256"][name] == _sha256(raw)
-
-
-def test_third_party_urls_match_download_dependencies_sh():
-    """Guard against divergence between launcher THIRD_PARTY_URLS and download-dependencies.sh."""
-    from striim_test_launcher import striim_source
-
-    sh_text = (REPO / "scripts/live/services/striim/download-dependencies.sh").read_text(encoding="utf-8")
-    for name, url in striim_source.THIRD_PARTY_URLS.items():
-        assert name in sh_text, f"{name} missing from download-dependencies.sh"
-        if "instantclient" not in name:
-            assert url in sh_text, f"URL for {name} diverged from download-dependencies.sh"
-
-
-@pytest.mark.git_checkout
-def test_installed_cli_native_unreachable_url_fails_case_without_provisioning(p2_cli, tmp_path):
-    """End-to-end through the real installed CLI: STRIIM_URL at an unreachable closed port
-    sets SLT_STRIIM_NATIVE_ONLY=1 and fails the live case without ever reaching provisioning."""
-    proj = tmp_path / "proj-native"
-    shutil.copytree(REPO / "templates" / "consumer-repo", proj)
-    closed_port = _unused_local_port()
     (proj / ".env").write_text(
         "SLT_INFRA_OWNERSHIP=shared\n"
         "SLT_KEEP_SERVICES=1\n"
-        f"STRIIM_URL=http://127.0.0.1:{closed_port}\n",
+        "PRODUCT_KEY=dotenv-must-be-ignored\n"
+        "LICENCE_KEY=dotenv-must-be-ignored\n",
         encoding="utf-8",
     )
-    # Shorten _probe_retry sleep in the test project's conftest so the run finishes quickly
-    # and assert _provision / ensure_deps is never called.
+    # Speed up _probe_retry sleep in tests/live/conftest.py and assert ensure_deps is never reached.
     provision_called = tmp_path / "provision-called.txt"
     (proj / "tests" / "live" / "conftest.py").write_text(
-        "import os, time\n"
+        "import time\n"
         "from pathlib import Path\n"
         "from livetest import striim_provision as sp\n"
         "def pytest_sessionstart(session):\n"
-        "    assert os.environ.get('SLT_STRIIM_NATIVE_ONLY') == '1'\n"
         f"    sp.ensure_deps = lambda *a, **k: Path({str(provision_called)!r}).write_text('YES')\n"
         f"    sp.ensure_image = lambda *a, **k: Path({str(provision_called)!r}).write_text('YES')\n"
         "    time.sleep = lambda _s: None\n",
         encoding="utf-8",
     )
+
     xdg = tmp_path / "xdg"
     locks = tmp_path / "locks"
-    r = subprocess.run(
-        [str(p2_cli), "run", "--tier", "live", "--targets", "gold-targets.yaml"],
-        cwd=proj,
-        env=_clean_sub_env({"XDG_DATA_HOME": str(xdg), "SLT_LOCK_DIR": str(locks)}),
+    base_env = _clean_sub_env(
+        {
+            "PATH": f"{bindir}{os.pathsep}{os.environ.get('PATH', '')}",
+            "XDG_DATA_HOME": str(xdg),
+            "SLT_LOCK_DIR": str(locks),
+            "SLT_INFRA_OWNERSHIP": "shared",
+            "SLT_KEEP_SERVICES": "1",
+        }
+    )
+
+    # --- A. NO SOURCE ---
+    # 1. doctor live -> exit 2 + launcher guidance on stderr.
+    r_doc = subprocess.run(
+        [str(installed_cli), "doctor", "--targets", "gold-targets.yaml"],
+        cwd=proj, env=base_env, capture_output=True, text=True, timeout=60,
+    )
+    assert r_doc.returncode == 2, f"stdout:\n{r_doc.stdout}\nstderr:\n{r_doc.stderr}"
+    assert "STRIIM_URL" in r_doc.stderr and "SLT_STRIIM_DEPS_MANIFEST" in r_doc.stderr
+    assert "[FAIL] striim:" in r_doc.stdout
+
+    # 2. doctor integration-only -> exit 0!
+    r_doc_int = subprocess.run(
+        [str(installed_cli), "doctor", "--targets", "gold-targets.yaml", "--case", "tests/integration/my-int"],
+        cwd=proj, env=base_env, capture_output=True, text=True, timeout=60,
+    )
+    assert r_doc_int.returncode == 0, f"stdout:\n{r_doc_int.stdout}\nstderr:\n{r_doc_int.stderr}"
+
+    # 3. list, dry-run, integration run, YAML runner, empty preflight -> all exit 0, zero downloads!
+    for argv in (
+        ["list", "--targets", "gold-targets.yaml"],
+        ["run", "--dry-run", "--targets", "gold-targets.yaml"],
+        ["run", "--tier", "integration", "--suite", "tests/integration", "--case", "test_pure_int", "--targets", "gold-targets.yaml"],
+        ["run", "--case", "test_pure_int", "--targets", "gold-targets.yaml"],
+        ["run", "--suite", "custom-check", "--targets", "gold-targets.yaml"],
+        ["preflight", "--targets", "gold-targets.yaml", "--tests", "not-a-case"],
+    ):
+        r = subprocess.run(
+            [str(installed_cli), *argv],
+            cwd=proj, env=base_env, capture_output=True, text=True, timeout=60,
+        )
+        assert r.returncode == 0, f"argv={argv}\nstdout:\n{r.stdout}\nstderr:\n{r.stderr}"
+
+    # Empty live-case run -> exit 5 (not a download or config failure).
+    r_empty = subprocess.run(
+        [str(installed_cli), "run", "--tier", "live", "--case", "not-a-case", "--targets", "gold-targets.yaml"],
+        cwd=proj, env=base_env, capture_output=True, text=True, timeout=60,
+    )
+    assert r_empty.returncode == 5, f"stdout:\n{r_empty.stdout}\nstderr:\n{r_empty.stderr}"
+
+    # 4. Every live provisioning entry point gets past ownership, fails in _resolve_striim with
+    #    guidance on stderr, and NEVER provisions or downloads.
+    for argv in (
+        ["run", "--targets", "gold-targets.yaml", "--case", "integration:orders-cdc"],
+        ["preflight", "--targets", "gold-targets.yaml", "--tests", "integration:orders-cdc"],
+        ["preflight", "--targets", "gold-targets.yaml", "--teardown", "--restart-app-nodes"],
+        ["service", "live", "start", "striim", "--targets", "gold-targets.yaml"],
+        ["service", "live", "start", "integration:orders-cdc", "--targets", "gold-targets.yaml"],
+    ):
+        r = subprocess.run(
+            [str(installed_cli), *argv],
+            cwd=proj, env=base_env, capture_output=True, text=True, timeout=60,
+        )
+        assert r.returncode == 1, f"argv={argv} rc={r.returncode}\nstdout:\n{r.stdout}\nstderr:\n{r.stderr}"
+        assert "STRIIM_URL" in r.stderr and "SLT_STRIIM_DEPS_MANIFEST" in r.stderr
+        if argv[0] != "run":
+            assert "SLT_STRIIM_NATIVE_ONLY=1" in (r.stdout + r.stderr), f"argv={argv}\n{r.stdout}\n{r.stderr}"
+        assert not provision_called.exists(), f"argv={argv} reached provisioning"
+        assert not trap_marker.exists(), f"argv={argv} triggered curl"
+
+    # --- B. NATIVE (unreachable closed port) ---
+    closed_port = _unused_local_port()
+    native_env = {**base_env, "STRIIM_URL": f"http://127.0.0.1:{closed_port}"}
+    for argv, want_codes in (
+        (["run", "--targets", "gold-targets.yaml", "--case", "integration:orders-cdc"], (1,)),
+        (["preflight", "--targets", "gold-targets.yaml", "--tests", "integration:orders-cdc"], (1,)),
+        (["service", "live", "start", "striim", "--targets", "gold-targets.yaml"], (1,)),
+        (["doctor", "--targets", "gold-targets.yaml"], (3,)),
+    ):
+        r = subprocess.run(
+            [str(installed_cli), *argv],
+            cwd=proj, env=native_env, capture_output=True, text=True, timeout=60,
+        )
+        assert r.returncode in want_codes, f"argv={argv} rc={r.returncode}\nstdout:\n{r.stdout}\nstderr:\n{r.stderr}"
+        assert not provision_called.exists()
+        assert not trap_marker.exists()
+
+    # --- C. DOCKER MANIFEST (relative path survives tier cwd change, relative STRIIM_HOME resolved) ---
+    caller_sub = tmp_path / "caller-sub"
+    rel_manifest = _make_manifest(caller_sub / "rel-m")
+    rel_home = caller_sub / "rel-striim"
+    (rel_home / "lib").mkdir(parents=True)
+    (rel_home / "lib" / "Platform-5.4.9.jar").write_bytes(b"jar")
+    probe_out = tmp_path / "docker-probe.json"
+    (proj / "tests" / "live" / "conftest.py").write_text(
+        "import json, os\n"
+        "from pathlib import Path\n"
+        "from livetest import releases, striim_provision as sp\n"
+        "def pytest_sessionstart(session):\n"
+        "    _, sources = sp.enrich_license_env(os.environ)\n"
+        f"    Path({str(probe_out)!r}).write_text(json.dumps({{\n"
+        "        'cwd': os.getcwd(),\n"
+        "        'manifest': os.environ.get('SLT_STRIIM_DEPS_MANIFEST'),\n"
+        "        'manifest_exists': Path(os.environ['SLT_STRIIM_DEPS_MANIFEST']).is_file(),\n"
+        "        'native_only': os.environ.get('SLT_STRIIM_NATIVE_ONLY'),\n"
+        "        'striim_home': os.environ.get('STRIIM_HOME'),\n"
+        "        'detected_version': releases.resolve_release(os.environ)['STRIIM_VERSION'],\n"
+        "        'product_key_env': os.environ.get('PRODUCT_KEY'),\n"
+        "        'licence_sources': sources,\n"
+        "    }))\n",
+        encoding="utf-8",
+    )
+    r_docker_list = subprocess.run(
+        [str(installed_cli), "list", "--targets", str(proj / "gold-targets.yaml")],
+        cwd=caller_sub,
+        env={
+            **base_env,
+            "SLT_STRIIM_DEPS_MANIFEST": "rel-m/deps-manifest.json",
+            "STRIIM_HOME": "rel-striim",
+        },
         capture_output=True,
         text=True,
         timeout=60,
     )
-    assert r.returncode == 1, f"stdout:\n{r.stdout}\nstderr:\n{r.stderr}"
-    assert not provision_called.exists(), "native mode must never reach _provision"
-    runs = sorted((proj / ".state" / "runs").iterdir())
-    assert runs
-    stdout_log = (runs[-1] / "live" / "stdout.log").read_text(encoding="utf-8")
-    assert "SLT_STRIIM_NATIVE_ONLY=1" in stdout_log
+    assert r_docker_list.returncode == 0, f"stdout:\n{r_docker_list.stdout}\nstderr:\n{r_docker_list.stderr}"
+    info = json.loads(probe_out.read_text(encoding="utf-8"))
+    assert Path(info["cwd"]).resolve() != caller_sub.resolve()
+    assert info["manifest"] == str(rel_manifest.resolve())
+    assert info["manifest_exists"] is True
+    assert info["native_only"] == "0"
+    assert info["striim_home"] == str(rel_home.resolve())
+    assert info["detected_version"] == "5.4.9"
+    assert info["product_key_env"] is None
+    assert info["licence_sources"]["PRODUCT_KEY"] == "unset"
+    assert info["licence_sources"]["LICENCE_KEY"] == "unset"
+
+    # --- D. CONTRADICTIONS ---
+    r_contra = subprocess.run(
+        [str(installed_cli), "run", "--targets", str(proj / "gold-targets.yaml")],
+        cwd=caller_sub,
+        env={
+            **base_env,
+            "SLT_STRIIM_DEPS_MANIFEST": "rel-m/deps-manifest.json",
+            "SLT_STRIIM_NATIVE_ONLY": "1",
+        },
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert r_contra.returncode == 2
+    assert not trap_marker.exists()
+
+
+# --- 6. Exec-time handoff checks: manifest replacement, URL switch, late URL ----------------
+
+@pytest.mark.git_checkout
+def test_bootstrap_refuses_exec_time_manifest_swap_and_dotenv_url_edits(installed_cli, tmp_path):
+    """Directly exercises _child_bootstrap.py (as exec'd by the launcher):
+    1. Replacing customer's manifest bytes between launch planning and bootstrap -> exit 2.
+    2. Switching project .env STRIIM_URL from port 10001 to 10002 at exec -> exit 2.
+    3. Adding a late STRIIM_URL to .env at exec during Docker mode -> exit 2.
+    4. Adding a late STRIIM_URL to .env at exec during no-source mode -> exit 2."""
+    proj = tmp_path / "proj"
+    shutil.copytree(REPO / "templates" / "consumer-repo", proj)
+    (proj / ".env").write_text("SLT_INFRA_OWNERSHIP=shared\nSLT_KEEP_SERVICES=1\n", encoding="utf-8")
+    xdg = tmp_path / "xdg"
+    locks = tmp_path / "locks"
+    base_env = _clean_sub_env({"XDG_DATA_HOME": str(xdg), "SLT_LOCK_DIR": str(locks)})
+
+    # Extract working copy once so we have its real venv python + work_dir.
+    r0 = subprocess.run(
+        [str(installed_cli), "list", "--targets", "gold-targets.yaml"],
+        cwd=proj, env=base_env, capture_output=True, text=True, timeout=60,
+    )
+    assert r0.returncode == 0
+    venv_py = installed_cli.parent / "python"
+    work_dir = next((xdg / "striim-test").glob("*/work/*"))
+    rel_dir = work_dir.parent.parent
+    pythonpath = os.pathsep.join(
+        str(work_dir / "scripts" / sub) for sub in ("cli", "live", "integration")
+    )
+
+    def run_bootstrap(spec: dict, extra_env: dict[str, str]):
+        env = {
+            **base_env,
+            "PYTHONPATH": pythonpath,
+            "SLT_FRAMEWORK_HOME": str(work_dir),
+            "_STRIIM_TEST_LAUNCHER_BOOTSTRAP": json.dumps(spec),
+            **extra_env,
+        }
+        return subprocess.run(
+            [str(venv_py), "-P", "-m", "striim_test_launcher._child_bootstrap", "--", "list", "--targets", str(proj / "gold-targets.yaml")],
+            cwd=proj, env=env, capture_output=True, text=True, timeout=60,
+        )
+
+    base_spec = {
+        "command": "list",
+        "cwd": str(proj),
+        "manifest": str(proj / "gold-targets.yaml"),
+        "module": "striim_test",
+        "protectedRoots": [str(work_dir), str(rel_dir)],
+        "teradataOptIn": "",
+    }
+
+    # 1. Manifest bytes changed after binding -> exit 2.
+    m = _make_manifest(tmp_path / "m-swap", salt=b"v1")
+    orig_sha = _sha256(m.read_bytes())
+    m.write_bytes(m.read_bytes() + b"\n")  # mutated at exec!
+    r1 = run_bootstrap(
+        {
+            **base_spec,
+            "sourceMode": "docker",
+            "expectedStriimUrl": "",
+            "expectedStriimUrlOrigin": "",
+            "expectedManifestPath": str(m.resolve()),
+            "expectedManifestSha256": orig_sha,
+        },
+        {"SLT_STRIIM_DEPS_MANIFEST": str(m.resolve()), "SLT_STRIIM_NATIVE_ONLY": "0"},
+    )
+    assert r1.returncode == 2 and "changed" in r1.stderr.lower()
+
+    # 2. Native .env STRIIM_URL switched 10001 -> 10002 at exec -> exit 2.
+    (proj / ".env").write_text(
+        "SLT_INFRA_OWNERSHIP=shared\nSLT_KEEP_SERVICES=1\nSTRIIM_URL=http://127.0.0.1:10002\n",
+        encoding="utf-8",
+    )
+    r2 = run_bootstrap(
+        {
+            **base_spec,
+            "sourceMode": "native",
+            "expectedStriimUrl": "http://127.0.0.1:10001",
+            "expectedStriimUrlOrigin": "dotenv",
+            "expectedManifestPath": None,
+            "expectedManifestSha256": None,
+        },
+        {"STRIIM_URL": "http://127.0.0.1:10001", "SLT_STRIIM_NATIVE_ONLY": "1"},
+    )
+    assert r2.returncode == 2 and "STRIIM_URL" in r2.stderr
+
+    # 3. Late STRIIM_URL in .env during Docker mode -> exit 2.
+    m_ok = _make_manifest(tmp_path / "m-ok", salt=b"v1")
+    r3 = run_bootstrap(
+        {
+            **base_spec,
+            "sourceMode": "docker",
+            "expectedStriimUrl": "",
+            "expectedStriimUrlOrigin": "",
+            "expectedManifestPath": str(m_ok.resolve()),
+            "expectedManifestSha256": _sha256(m_ok.read_bytes()),
+        },
+        {"SLT_STRIIM_DEPS_MANIFEST": str(m_ok.resolve()), "SLT_STRIIM_NATIVE_ONLY": "0"},
+    )
+    assert r3.returncode == 2 and "STRIIM_URL" in r3.stderr
+
+    # 4. Late STRIIM_URL in .env during no-source mode -> exit 2.
+    r4 = run_bootstrap(
+        {
+            **base_spec,
+            "sourceMode": "none",
+            "expectedStriimUrl": "",
+            "expectedStriimUrlOrigin": "",
+            "expectedManifestPath": None,
+            "expectedManifestSha256": None,
+        },
+        {"STRIIM_URL": striim_source.NO_SOURCE_SENTINEL_URL, "SLT_STRIIM_NATIVE_ONLY": "1"},
+    )
+    assert r4.returncode == 2 and "STRIIM_URL" in r4.stderr
+
+
+# --- 7. Clone purity: inherited launcher vars & stray _provenance.py leave clone at 5737620 -
+
+def test_clone_ignores_inherited_private_env_and_stray_provenance(tmp_path, monkeypatch):
+    """Because scripts/ is strictly at 921c18f (plain clone + lease helper only):
+    - a clone inheriting stale private launcher vars runs list with exit 0;
+    - a stray _provenance.py in a clone does not alter _in_checkout() or harness._is_stale();
+    - _resolve_striim in a clone does not emit an extra machine.env STRIIM_URL warning."""
+    proj = tmp_path / "clone-proj"
+    shutil.copytree(REPO / "templates" / "consumer-repo", proj)
+    (proj / ".env").write_text(
+        "SLT_INFRA_OWNERSHIP=shared\nSLT_KEEP_SERVICES=1\nSTRIIM_URL=http://127.0.0.1:9080\n",
+        encoding="utf-8",
+    )
+    env = _clean_sub_env(
+        {
+            "PYTHONPATH": os.pathsep.join(
+                str(REPO / "scripts" / sub) for sub in ("cli", "live", "integration")
+            ),
+            "_STRIIM_TEST_BOUND_MODE": "docker",
+            "_STRIIM_TEST_BOUND_STRIIM_URL": "",
+        }
+    )
+    r = subprocess.run(
+        [sys.executable, "-m", "striim_test", "list", "--targets", "gold-targets.yaml"],
+        cwd=proj, env=env, capture_output=True, text=True, timeout=60,
+    )
+    assert r.returncode == 0, f"stdout:\n{r.stdout}\nstderr:\n{r.stderr}"
+    assert "orders-cdc" in r.stdout
+
+    # Stray _provenance.py does not change _in_checkout() (plain 5737620 behavior).
+    from livetest import striim_provision as sp
+
+    fake_live = tmp_path / "stray-clone" / "scripts" / "live" / "livetest"
+    fake_live.mkdir(parents=True)
+    fake_sp = fake_live / "striim_provision.py"
+    fake_sp.write_text("# copy\n", encoding="utf-8")
+    (fake_live / "_provenance.py").write_bytes(_release_provenance_bytes())
+    monkeypatch.setattr(sp, "__file__", str(fake_sp))
+    assert sp._in_checkout() is True
+
+
+# --- 8. Direct clone-engine checks with launcher bindings (no-source & Docker manifest) -----
+
+def test_no_source_binding_never_adopts_port_9080_and_never_downloads(tmp_path, monkeypatch):
+    """Under the launcher's no-source binding (NO_SOURCE_SENTINEL_URL + SLT_STRIIM_NATIVE_ONLY=1
+    + sentinel manifest):
+    - plugin._resolve_striim never adopts an unrelated Striim answering on :9080 and never provisions;
+    - striim_provision.ensure_deps fails with StriimDepsError and never runs download-dependencies.sh;
+    - even if a late STRIIM_URL appears in project .env after bootstrap, os.environ wins."""
+    try:
+        import striim_api  # noqa: F401
+    except ImportError:
+        monkeypatch.setitem(sys.modules, "striim_api", types.ModuleType("striim_api"))
+    from livetest import plugin, striim_provision as sp
+
+    sentinel = striim_source.ensure_no_source_manifest(tmp_path / "app-data")
+    monkeypatch.setenv("STRIIM_URL", striim_source.NO_SOURCE_SENTINEL_URL)
+    monkeypatch.setenv("SLT_STRIIM_NATIVE_ONLY", "1")
+    monkeypatch.setenv("SLT_STRIIM_DEPS_MANIFEST", str(sentinel))
+
+    # Even if project .env gains a late STRIIM_URL after bootstrap, os.environ wins.
+    proj = _make_project(tmp_path / "late-env", dotenv="STRIIM_URL=http://127.0.0.1:9080\n")
+    monkeypatch.setenv("SLT_PROJECT_ROOT", str(proj.parent))
+
+    probed_urls = []
+    monkeypatch.setattr(plugin, "_cluster_provision_lock", lambda: tmp_path / "cluster.lock")
+    monkeypatch.setattr(
+        plugin,
+        "probe_reachable",
+        lambda url, *a, **k: probed_urls.append(url) or (":9080" in url),
+    )
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
+    monkeypatch.setattr(sp, "ensure_deps", lambda *a, **k: pytest.fail("must never provision"))
+
+    with pytest.raises(RuntimeError, match="SLT_STRIIM_NATIVE_ONLY=1"):
+        plugin._resolve_striim(types.SimpleNamespace())
+    assert probed_urls and all(u == striim_source.NO_SOURCE_SENTINEL_URL for u in probed_urls)
+
+    # Direct ensure_deps with the sentinel manifest raises StriimDepsError and never downloads.
+    monkeypatch.undo()
+    monkeypatch.setenv("SLT_STRIIM_DEPS_MANIFEST", str(sentinel))
+    with pytest.raises(sp.StriimDepsError):
+        sp.ensure_deps(
+            tmp_path / "striim-ctx",
+            {"STRIIM_VERSION": VERSION},
+            run=lambda *a, **k: pytest.fail("must never run download-dependencies.sh"),
+        )
+
+
+@pytest.mark.git_checkout
+def test_expanded_case_root_service_start_and_docker_manifest_staging_zero_downloads(
+    installed_cli, tmp_path
+):
+    """1. `suites.live: [tests/live, "$CASE_ROOT"]` with `service live start orders-cdc` in
+          no-source mode fails cleanly without downloading.
+    2. Docker manifest with matching real files stages via the plain clone without downloading."""
+    bindir, trap_marker = _make_curl_trap(tmp_path)
+    xdg = tmp_path / "xdg"
+    locks = tmp_path / "locks"
+    base_env = _clean_sub_env(
+        {
+            "PATH": f"{bindir}{os.pathsep}{os.environ.get('PATH', '')}",
+            "XDG_DATA_HOME": str(xdg),
+            "SLT_LOCK_DIR": str(locks),
+            "SLT_INFRA_OWNERSHIP": "shared",
+            "SLT_KEEP_SERVICES": "1",
+        }
+    )
+
+    p2 = tmp_path / "p2"
+    (p2 / "tests" / "live").mkdir(parents=True)
+    ext_root = tmp_path / "p2-ext-root"
+    shutil.copytree(REPO / "templates" / "consumer-repo" / "tests" / "live" / "orders-cdc", ext_root / "orders-cdc")
+    (p2 / "gold-targets.yaml").write_text(
+        "schemaVersion: 1\n"
+        "targets: []\n"
+        "suites:\n"
+        "  live:\n"
+        "    - tests/live\n"
+        '    - "$CASE_ROOT"\n'
+        "stateDir: .state\n",
+        encoding="utf-8",
+    )
+    (p2 / ".env").write_text("SLT_INFRA_OWNERSHIP=shared\nSLT_KEEP_SERVICES=1\n", encoding="utf-8")
+    r_svc = subprocess.run(
+        [str(installed_cli), "service", "live", "start", "orders-cdc", "--targets", "gold-targets.yaml"],
+        cwd=p2,
+        env={**base_env, "CASE_ROOT": str(ext_root)},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert r_svc.returncode == 1, f"stdout:\n{r_svc.stdout}\nstderr:\n{r_svc.stderr}"
+    assert "SLT_STRIIM_NATIVE_ONLY=1" in (r_svc.stdout + r_svc.stderr)
+    assert "STRIIM_URL" in r_svc.stderr and "SLT_STRIIM_DEPS_MANIFEST" in r_svc.stderr
+    assert not trap_marker.exists()
+
+    # Plain clone ensure_deps with a valid launcher-checked manifest stages without calling downloader.
+    from livetest import striim_provision as sp
+
+    files_map, drivers = _source_bundle_files()
+    driver_digests = {k: _sha256(v) for k, v in drivers.items()}
+    m_dir = tmp_path / "stage-m"
+    m = _make_manifest(m_dir, driver_digests=driver_digests, create_files=True)
+    # Write matching driver bytes into m_dir/files so stage_striim_deps verifies every hash.
+    for name in REQUIRED_THIRD_PARTY:
+        (m_dir / "files" / name).write_bytes(drivers[name])
+    ctx = tmp_path / "striim-ctx"
+    (ctx / "images" / "striim" / "files").mkdir(parents=True)
+    old = os.environ.get("SLT_STRIIM_DEPS_MANIFEST")
+    os.environ["SLT_STRIIM_DEPS_MANIFEST"] = str(m.resolve())
+    try:
+        sp.ensure_deps(
+            ctx,
+            {"STRIIM_VERSION": VERSION},
+            run=lambda *a, **k: pytest.fail("must never call download-dependencies.sh"),
+        )
+    finally:
+        if old is None:
+            os.environ.pop("SLT_STRIIM_DEPS_MANIFEST", None)
+        else:
+            os.environ["SLT_STRIIM_DEPS_MANIFEST"] = old
+    assert (ctx / "images" / "striim" / "deps" / REQUIRED_DEBS[0]).is_file()
+    assert not trap_marker.exists()
 
