@@ -263,7 +263,7 @@ def _lease_pass_fds(env=None) -> tuple[int, ...]:
         fd = int(raw)
         if fd < 3 or not stat.S_ISREG(os.fstat(fd).st_mode):
             raise ValueError("not an open regular file descriptor")
-    except (ValueError, OSError) as exc:
+    except (ValueError, OverflowError, OSError) as exc:
         raise CliError(CONFIG, f"invalid {_LEASE_FD_ENV}={raw!r}: {exc}") from exc
     return (fd,)
 

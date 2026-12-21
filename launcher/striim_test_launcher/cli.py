@@ -217,15 +217,19 @@ def _resolve_plan(
             rest, "targets", remove=False, replace_with=str(bound.manifest)
         )
         key_dir: Path | str = bound.root
-        installer_digest = effective_installer_digest(base_env, caller_cwd, bound.root)
         teradata_opt_in = effective_teradata_opt_in(base_env, bound.root, caller_cwd)
+        installer_digest = effective_installer_digest(
+            base_env, caller_cwd, bound.root, teradata_opt_in=teradata_opt_in
+        )
     elif command in ("service", "ledger", "preflight"):
         raw_targets, rest_no_targets = _extract_option(rest, "targets", remove=True)
         bound = bind_project(raw_targets, base_env, caller_cwd)
         forwarded = rest_no_targets
         key_dir = bound.root
-        installer_digest = effective_installer_digest(base_env, caller_cwd, bound.root)
         teradata_opt_in = effective_teradata_opt_in(base_env, bound.root, caller_cwd)
+        installer_digest = effective_installer_digest(
+            base_env, caller_cwd, bound.root, teradata_opt_in=teradata_opt_in
+        )
     else:
         bound = None
         forwarded = list(rest)

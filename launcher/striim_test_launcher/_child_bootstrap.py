@@ -28,6 +28,31 @@ def _norm_teradata(value: str | None) -> str:
     return "0" if raw in ("", "0") else raw
 
 
+def _ensure_empty_fallback_dir(path: Path) -> Path:
+    """Ensure ``path`` is a real, empty directory without ever deleting existing contents."""
+    if path.is_symlink():
+        raise LauncherError(f"fallback case directory {path} is a symlink; refusing to use it")
+    if path.exists():
+        if not path.is_dir():
+            raise LauncherError(f"fallback case directory {path} is not a directory")
+        try:
+            with os.scandir(path) as it:
+                has_entries = next(it, None) is not None
+        except OSError as exc:
+            raise LauncherError(f"cannot inspect fallback case directory {path}: {exc}") from exc
+        if has_entries:
+            raise LauncherError(
+                f"fallback case directory {path} is not empty; remove its contents or declare "
+                "the suite in the project manifest"
+            )
+        return path
+    try:
+        path.mkdir(parents=True, exist_ok=False)
+    except OSError as exc:
+        raise LauncherError(f"cannot create fallback case directory {path}: {exc}") from exc
+    return path
+
+
 def main() -> int:
     raw = os.environ.pop(BOOTSTRAP_ENV, "")
     if not raw:
@@ -86,22 +111,24 @@ def main() -> int:
                 check_state_children=True,
             )
 
-            # Verify effective Teradata opt-in computed by clone matches what the launcher keyed on.
-            # Catch clone configuration errors (such as missing SLT_SERVICES_DIR) and keep exit 2.
+            # Verify effective Teradata opt-in computed by clone matches what the launcher keyed on,
+            # then pin the agreed value in os.environ (disabled as "0") so handoff cannot cross keys.
             try:
                 clone_td = (live_paths.setting("SLT_TERADATA_JDBC", os.environ) or "").strip()
             except (live_paths.PathConfigError, live_project.ProjectError, live_project.LayoutError) as exc:
                 raise LauncherError(str(exc)) from exc
-            if expected_teradata is not None and _norm_teradata(clone_td) != _norm_teradata(expected_teradata):
+            norm_clone_td = _norm_teradata(clone_td)
+            if expected_teradata is not None and norm_clone_td != _norm_teradata(expected_teradata):
                 raise LauncherError(
                     f"SLT_TERADATA_JDBC mismatch between launcher ({expected_teradata!r}) and "
                     f"clone ({clone_td!r}); retry"
                 )
+            os.environ["SLT_TERADATA_JDBC"] = norm_clone_td
 
             # Maintenance commands import livetest.plugin / preflight which freeze SLT_LIVE_CASES
             # at import time. Export the manifest's case roots (including extra live roots) BEFORE
-            # those modules are imported. For projects declaring no live suite (and no explicit
-            # SLT_LIVE_CASES), point at an empty directory under .state so livetest.plugin never
+            # those modules are imported. For projects declaring no suite and no effective shell or
+            # .env root, point at a verified real empty dir under .state so livetest.plugin never
             # falls back to bundled regressions while service-only actions still work.
             if command in ("service", "ledger", "preflight"):
                 expected_state.mkdir(parents=True, exist_ok=True)
@@ -109,16 +136,26 @@ def main() -> int:
                 if "live" in proj.suites:
                     live_roots = [proj.suites["live"], *proj.extra_suites.get("live", ())]
                     os.environ["SLT_LIVE_CASES"] = os.pathsep.join(str(p) for p in live_roots)
-                elif not (os.environ.get("SLT_LIVE_CASES") or "").strip():
-                    empty_live = expected_state / ".empty-live-cases"
-                    empty_live.mkdir(parents=True, exist_ok=True)
-                    os.environ["SLT_LIVE_CASES"] = str(empty_live)
+                else:
+                    try:
+                        eff_live = live_paths._lookup("SLT_LIVE_CASES", os.environ)[0]
+                    except (live_paths.PathConfigError, live_project.ProjectError, live_project.LayoutError) as exc:
+                        raise LauncherError(str(exc)) from exc
+                    if not eff_live:
+                        os.environ["SLT_LIVE_CASES"] = str(
+                            _ensure_empty_fallback_dir(expected_state / ".empty-live-cases")
+                        )
                 if "integration" in proj.suites:
                     os.environ["SLT_INT_CASES"] = str(proj.suites["integration"])
-                elif not (os.environ.get("SLT_INT_CASES") or "").strip():
-                    empty_int = expected_state / ".empty-int-cases"
-                    empty_int.mkdir(parents=True, exist_ok=True)
-                    os.environ["SLT_INT_CASES"] = str(empty_int)
+                else:
+                    try:
+                        eff_int = live_paths._lookup("SLT_INT_CASES", os.environ)[0]
+                    except (live_paths.PathConfigError, live_project.ProjectError, live_project.LayoutError) as exc:
+                        raise LauncherError(str(exc)) from exc
+                    if not eff_int:
+                        os.environ["SLT_INT_CASES"] = str(
+                            _ensure_empty_fallback_dir(expected_state / ".empty-int-cases")
+                        )
             elif command in ("run", "list"):
                 # Bind state for run and list so C2 project runners inherit target's .state
                 # (not a caller's stale SLT_STATE_DIR), while keeping doctor read-only on first run.

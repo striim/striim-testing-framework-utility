@@ -919,15 +919,18 @@ def _expected_export_payload_specs(
     return specs
 
 
-def _expected_export_launcher_specs(export_dir: Path) -> dict[str, str]:
-    """Compute ``{module_name: sha256}`` for shipped launcher modules in ``export_dir``."""
+def _expected_export_launcher_specs(export_dir: Path) -> dict[str, tuple[str, bool]]:
+    """Compute ``{module_name: (sha256, executable)}`` for shipped launcher modules in ``export_dir``."""
     pkg_dir = export_dir / "launcher" / LAUNCHER_PACKAGE
-    specs: dict[str, str] = {}
+    specs: dict[str, tuple[str, bool]] = {}
     for mod in sorted(_LAUNCHER_MODULES):
         path = pkg_dir / mod
         if not path.is_file() or path.is_symlink():
             raise Refused(f"clean export missing launcher module: launcher/{LAUNCHER_PACKAGE}/{mod}")
-        specs[mod] = hashlib.sha256(path.read_bytes()).hexdigest()
+        specs[mod] = (
+            hashlib.sha256(path.read_bytes()).hexdigest(),
+            bool(path.stat().st_mode & 0o111),
+        )
     return specs
 
 
@@ -1117,14 +1120,20 @@ def validate_wheel(
             if want_hash != f"sha256={digest_b64}" or want_size != str(len(raw)):
                 raise Refused(f"wheel RECORD mismatch for {name!r}")
 
-        # Compare staged launcher module bytes directly against the clean export when given.
+        # Compare staged launcher module bytes and executable bits against the clean export.
         if export_dir is not None:
             want_launcher = _expected_export_launcher_specs(export_dir)
-            for mod, want_sha in want_launcher.items():
-                got_sha = hashlib.sha256(zf.read(f"{LAUNCHER_PACKAGE}/{mod}")).hexdigest()
+            for mod, (want_sha, want_exe) in want_launcher.items():
+                member_name = f"{LAUNCHER_PACKAGE}/{mod}"
+                got_sha = hashlib.sha256(zf.read(member_name)).hexdigest()
                 if got_sha != want_sha:
                     raise Refused(
-                        f"wheel launcher module {LAUNCHER_PACKAGE}/{mod!r} bytes differ from clean export"
+                        f"wheel launcher module {member_name!r} bytes differ from clean export"
+                    )
+                got_mode = (zf.getinfo(member_name).external_attr >> 16) & 0o777
+                if bool(got_mode & 0o111) != want_exe:
+                    raise Refused(
+                        f"wheel launcher module {member_name!r} executable bit differs from clean export"
                     )
 
         # Validate release.json, inventory.json, and nested payload.tar.gz.

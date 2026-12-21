@@ -184,11 +184,17 @@ def effective_installer_digest(
     env: dict[str, str],
     cwd: Path,
     project_root: Path | None = None,
+    *,
+    teradata_opt_in: str | None = None,
 ) -> str:
     """Digest of the effective Striim installer inputs that participate in the working-copy key."""
     manifest_raw = (env.get("SLT_STRIIM_DEPS_MANIFEST") or "").strip()
     url_raw = (env.get("SLT_STRIIM_PACKAGES_URL") or "").strip()
-    teradata_raw = effective_teradata_opt_in(env, project_root, cwd)
+    teradata_raw = (
+        effective_teradata_opt_in(env, project_root, cwd)
+        if teradata_opt_in is None
+        else teradata_opt_in
+    )
     version_raw = (env.get("STRIIM_VERSION") or "").strip()
 
     parts: list[str] = []
@@ -286,8 +292,8 @@ def _scan_symlinks_within_depth(
         try:
             with os.scandir(current) as it:
                 entries = list(it)
-        except OSError:
-            return
+        except OSError as exc:
+            raise LauncherError(f"cannot inspect {rel_label} ({current}): {exc}") from exc
         for entry in entries:
             entry_path = Path(entry.path)
             entry_label = f"{rel_label}/{entry.name}"
@@ -339,6 +345,12 @@ def check_write_locations(
     if check_state_children:
         raw_state = bound.root / ".state"
         _scan_symlinks_within_depth(raw_state, "stateDir", protected_roots, max_depth=2)
+        # Resolve effective lifecycle/ledgers independently (even across an external lifecycle link).
+        check_not_protected(
+            raw_state / "lifecycle" / "ledgers",
+            "stateDir/lifecycle/ledgers",
+            protected_roots,
+        )
 
     # Check default .local-evidence location when records aren't explicitly off.
     raw_rec = (env.get("SLT_CASE_RECORDS") or "").strip()

@@ -298,13 +298,14 @@ def load_runner(path, project_root, env=None) -> RunnerDecl:
                       adapter=adapter)
 
 
-def _check_prereq(pr: dict, cwd: Path, env: dict) -> tuple[bool, str]:
+def _check_prereq(pr: dict, cwd: Path, env: dict, lease_fds: tuple[int, ...] = ()) -> tuple[bool, str]:
     kind = pr["kind"]
     if kind == "cmd":
         try:
+            run_extra = {"pass_fds": lease_fds} if lease_fds else {}
             r = subprocess.run(pr["argv"], cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                               timeout=PREREQ_CMD_TIMEOUT)
+                               timeout=PREREQ_CMD_TIMEOUT, **run_extra)
         except (OSError, subprocess.TimeoutExpired) as exc:
             return False, f"{pr['argv'][0]}: {exc}"
         if r.returncode != pr["expectExit"]:
@@ -430,7 +431,7 @@ def execute(decl: RunnerDecl, run_dir, env=None) -> RunnerOutcome:
         return RunnerOutcome(code, reason, detail, out / "result.json", record)
 
     for i, pr in enumerate(decl.prereq):
-        ok, detail = _check_prereq(pr, decl.cwd, child_env)
+        ok, detail = _check_prereq(pr, decl.cwd, child_env, lease_fds)
         if not ok:
             return finish(INFRA, f"prereq[{i}]:{pr['kind']}", detail, launched=False)
 

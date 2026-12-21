@@ -115,6 +115,26 @@ class WorkingCopyLease:
         except OSError as exc:
             raise LauncherError(f"cannot open working-copy lease {lock_path}: {exc}") from exc
 
+        if fd < 3:
+            dup_cmd = getattr(fcntl, "F_DUPFD_CLOEXEC", fcntl.F_DUPFD)
+            try:
+                high_fd = fcntl.fcntl(fd, dup_cmd, 3)
+                if dup_cmd == fcntl.F_DUPFD:
+                    os.set_inheritable(high_fd, False)
+            except OSError as exc:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                raise LauncherError(
+                    f"cannot duplicate working-copy lease {lock_path}: {exc}"
+                ) from exc
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            fd = high_fd
+
         deadline = time.monotonic() + timeout
         try:
             while True:
