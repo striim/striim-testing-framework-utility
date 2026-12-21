@@ -210,80 +210,52 @@ def test_lease_held_while_tier_child_finishes_cleanup_after_cli_parent_killed(re
 
 
 @pytest.mark.git_checkout
-def test_subreaper_holds_lease_when_cli_child_is_killed_during_pytest_cleanup(reg_cli, tmp_path):
-    """Kill the inner CLI child (_child_bootstrap) while pytest runs 2.5s SIGTERM cleanup;
-    the outer launcher (Linux subreaper) must keep holding the lease until pytest exits."""
-    if not sys.platform.startswith("linux"):
-        pytest.skip("PR_SET_CHILD_SUBREAPER is Linux-only")
+def test_invalid_lease_fd_env_refused_with_exit_2_before_creating_run(reg_cli, tmp_path):
+    """If _STRIIM_TEST_LEASE_FD is invalid/closed, dispatch.py refuses with exit 2 before
+    creating any run directory rather than running unlocked."""
     proj = tmp_path / "proj"
     shutil.copytree(REPO / "templates" / "consumer-repo", proj)
-    started = tmp_path / "child-started"
-    finished = tmp_path / "child-finished"
-    (proj / "tests" / "live" / "conftest.py").write_text(
-        "import os, signal, time\n"
-        "from pathlib import Path\n"
-        "def pytest_configure(config):\n"
-        "    got_term = []\n"
-        "    signal.signal(signal.SIGTERM, lambda s, f: got_term.append(s))\n"
-        f"    Path({str(started)!r}).write_text(str(os.getppid()))\n"
-        "    deadline = time.monotonic() + 8.0\n"
-        "    while not got_term and time.monotonic() < deadline:\n"
-        "        time.sleep(0.05)\n"
-        "    time.sleep(2.5)\n"
-        f"    Path({str(finished)!r}).write_text('finished')\n",
-        encoding="utf-8",
+    pypath = os.pathsep.join(
+        str(REPO / p) for p in ("scripts/cli", "scripts/live", "scripts/integration")
     )
-    xdg = tmp_path / "xdg"
-    locks = tmp_path / "locks"
-    env1 = _clean_sub_env({"XDG_DATA_HOME": str(xdg), "SLT_LOCK_DIR": str(locks)})
-    env2 = _clean_sub_env(
-        {"XDG_DATA_HOME": str(xdg), "SLT_LOCK_DIR": str(locks), "STRIIM_TEST_LEASE_TIMEOUT": "0.2"}
+    env = _clean_sub_env(
+        {
+            "PYTHONPATH": pypath,
+            "SLT_LOCK_DIR": str(tmp_path / "locks"),
+            "_STRIIM_TEST_LEASE_FD": "99999",
+        }
     )
-
-    p1 = subprocess.Popen(
-        [str(reg_cli), "list", "--targets", "gold-targets.yaml"],
+    r = subprocess.run(
+        [sys.executable, "-m", "striim_test", "list", "--targets", "gold-targets.yaml"],
         cwd=proj,
-        env=env1,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        env=env,
+        capture_output=True,
         text=True,
+        timeout=30,
     )
-    try:
-        deadline = time.monotonic() + 15.0
-        while not started.is_file() and time.monotonic() < deadline:
-            time.sleep(0.05)
-        assert started.is_file(), "pytest child never started"
-        inner_cli_pid = int(started.read_text().strip())
-        assert inner_cli_pid != p1.pid
-        runs_before = sorted((proj / ".state" / "runs").iterdir())
-        assert len(runs_before) == 1
-
-        # Kill ONLY the inner CLI child; launcher stays alive as subreaper.
-        os.kill(inner_cli_pid, 9)
-
-        # Second invocation during pytest's 2.5s cleanup MUST time out on the busy lease.
-        r2 = subprocess.run(
-            [str(reg_cli), "list", "--tier", "nonexistent", "--targets", "gold-targets.yaml"],
-            cwd=proj,
-            env=env2,
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
-        assert r2.returncode == 2
-        assert "busy" in r2.stderr.lower() and "lease" in r2.stderr.lower(), r2.stderr
-        assert sorted((proj / ".state" / "runs").iterdir()) == runs_before
-        assert not finished.is_file(), "pytest already finished before second launch checked lease"
-
-        p1.communicate(timeout=15)
-        assert finished.is_file()
-    finally:
-        if p1.poll() is None:
-            p1.kill()
-            p1.wait(timeout=10)
+    assert r.returncode == 2, f"stdout={r.stdout}\nstderr={r.stderr}"
+    assert "_STRIIM_TEST_LEASE_FD" in r.stderr
+    assert not (proj / ".state" / "runs").exists()
 
 
 # --- waiting invocation rechecks stateDir and SLT_FRAMEWORK_HOME under lease ----------------
+
+def _wait_until_pid_opens_path(pid: int, target: Path, timeout: float = 10.0) -> bool:
+    """Wait until process ``pid`` has ``target`` open in /proc/<pid>/fd (Linux)."""
+    fd_dir = Path(f"/proc/{pid}/fd")
+    want = str(target.resolve())
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if fd_dir.is_dir():
+            for entry in fd_dir.iterdir():
+                try:
+                    if os.readlink(entry) == want:
+                        return True
+                except OSError:
+                    continue
+        time.sleep(0.03)
+    return False
+
 
 @pytest.mark.git_checkout
 def test_waiting_invocation_rechecks_state_dir_and_home_conflict_under_lease(reg_cli, tmp_path):
@@ -309,11 +281,12 @@ def test_waiting_invocation_rechecks_state_dir_and_home_conflict_under_lease(reg
     assert len(lease_files) == 1
     work_dirs = list((xdg / "striim-test").glob("*/work/*"))
     assert len(work_dirs) == 1
+    orig_manifest = (proj / "gold-targets.yaml").read_text(encoding="utf-8")
 
-    # Hold the real lease, launch a waiting `list`, mutate manifest + .env while it waits, then release.
+    # Case 1: mutate ONLY stateDir while the waiting process has the lock file open.
     held = lease.WorkingCopyLease.acquire(lease_files[0], work_dirs[0], timeout=2.0)
     try:
-        p = subprocess.Popen(
+        p1 = subprocess.Popen(
             [str(reg_cli), "list", "--targets", "gold-targets.yaml"],
             cwd=proj,
             env=env,
@@ -321,22 +294,40 @@ def test_waiting_invocation_rechecks_state_dir_and_home_conflict_under_lease(reg
             stderr=subprocess.PIPE,
             text=True,
         )
-        time.sleep(0.5)
-        assert p.poll() is None, "second launch should be waiting on the lease"
-        manifest_text = (proj / "gold-targets.yaml").read_text(encoding="utf-8")
+        assert _wait_until_pid_opens_path(p1.pid, lease_files[0]), "contender never opened lease"
+        assert p1.poll() is None
         (proj / "gold-targets.yaml").write_text(
-            manifest_text.replace("stateDir: .state", "stateDir: scratch"), encoding="utf-8"
+            orig_manifest.replace("stateDir: .state", "stateDir: scratch"), encoding="utf-8"
         )
-        other_home = tmp_path / "other-clone"
-        other_home.mkdir()
-        (proj / ".env").write_text(f"SLT_FRAMEWORK_HOME={other_home}\n", encoding="utf-8")
     finally:
         held.release()
-
-    out, err = p.communicate(timeout=20)
-    assert p.returncode == 2, f"expected exit 2 after mutation while waiting; stdout={out}\nstderr={err}"
+    out1, err1 = p1.communicate(timeout=20)
+    assert p1.returncode == 2, f"stateDir mutation: stdout={out1}\nstderr={err1}"
+    assert "stateDir" in err1, err1
     assert not (proj / "scratch").exists()
-    assert "stateDir" in err or "SLT_FRAMEWORK_HOME" in err
+    (proj / "gold-targets.yaml").write_text(orig_manifest, encoding="utf-8")
+
+    # Case 2: mutate ONLY project .env to add a conflicting SLT_FRAMEWORK_HOME while waiting.
+    other_home = tmp_path / "other-clone"
+    other_home.mkdir()
+    held2 = lease.WorkingCopyLease.acquire(lease_files[0], work_dirs[0], timeout=2.0)
+    try:
+        p2 = subprocess.Popen(
+            [str(reg_cli), "list", "--targets", "gold-targets.yaml"],
+            cwd=proj,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert _wait_until_pid_opens_path(p2.pid, lease_files[0]), "contender never opened lease"
+        assert p2.poll() is None
+        (proj / ".env").write_text(f"SLT_FRAMEWORK_HOME={other_home}\n", encoding="utf-8")
+    finally:
+        held2.release()
+    out2, err2 = p2.communicate(timeout=20)
+    assert p2.returncode == 2, f"home conflict mutation: stdout={out2}\nstderr={err2}"
+    assert "SLT_FRAMEWORK_HOME" in err2, err2
 
 
 # --- live maintenance uses selected project case roots (including extra roots) --------------
@@ -381,8 +372,19 @@ def test_live_maintenance_uses_selected_project_case_roots(reg_cli, tmp_path):
         assert "SLT_INFRA_OWNERSHIP" in combined, f"{case_id}: {combined}"
         assert "no live test matches" not in combined.lower(), f"{case_id}: {combined}"
 
+        # Pass an unknown control alongside the real case id: livetest.cli must reject ONLY
+        # the bogus control as unknown, proving the real case id resolved from B's live roots.
         r_svc = subprocess.run(
-            [str(reg_cli), "service", "live", "start", case_id, "--targets", "../proj-b/gold-targets.yaml"],
+            [
+                str(reg_cli),
+                "service",
+                "live",
+                "start",
+                case_id,
+                "bogus-control-target",
+                "--targets",
+                "../proj-b/gold-targets.yaml",
+            ],
             cwd=proj_a,
             env=env,
             capture_output=True,
@@ -390,7 +392,12 @@ def test_live_maintenance_uses_selected_project_case_roots(reg_cli, tmp_path):
             timeout=30,
         )
         svc_out = r_svc.stdout + r_svc.stderr
-        assert "unknown target" not in svc_out.lower(), f"{case_id}: {svc_out}"
+        assert r_svc.returncode != 0, f"{case_id}: {svc_out}"
+        assert "unknown target" in svc_out.lower(), f"{case_id}: {svc_out}"
+        assert "bogus-control-target" in svc_out, f"{case_id}: {svc_out}"
+        assert f"'{case_id}'" not in svc_out and f"unknown target(s): {case_id}" not in svc_out.lower(), (
+            f"{case_id} was wrongly reported unknown: {svc_out}"
+        )
 
 
 # --- project runner inherits target's state dir, not caller's -------------------------------
@@ -888,3 +895,795 @@ def test_cli_import_and_windows_refusal_work_without_fcntl():
         timeout=30,
     )
     assert r.returncode == 0, f"stdout={r.stdout}\nstderr={r.stderr}"
+
+
+# --- declared runner holds kernel lease after single CLI kill -------------------------------
+
+@pytest.mark.git_checkout
+def test_lease_held_while_declared_runner_active_after_cli_killed(reg_cli, tmp_path):
+    proj = tmp_path / "proj"
+    shutil.copytree(REPO / "templates" / "consumer-repo", proj)
+    started = tmp_path / "runner-started"
+    finished = tmp_path / "runner-finished"
+    junit_xml = proj / "runner-junit.xml"
+    runner_script = proj / "runners" / "slow_runner.py"
+    runner_script.parent.mkdir(parents=True, exist_ok=True)
+    runner_script.write_text(
+        "import time\n"
+        "from pathlib import Path\n"
+        f"Path({str(started)!r}).write_text('started')\n"
+        "time.sleep(3.0)\n"
+        f"Path({str(junit_xml)!r}).write_text("
+        """'<testsuite tests="1" failures="0" errors="0" skipped="0">"""
+        """<testcase classname="r" name="ok"/></testsuite>\\n')\n"""
+        f"Path({str(finished)!r}).write_text('finished')\n",
+        encoding="utf-8",
+    )
+    (proj / "runners" / "slow.yaml").write_text(
+        "schemaVersion: 1\n"
+        "name: slow-unit\n"
+        "tier: unit\n"
+        f"argv: [{json.dumps(sys.executable)}, {json.dumps(str(runner_script))}]\n"
+        "cwd: .\n"
+        "timeout:\n"
+        "  total: 30\n"
+        "result:\n"
+        "  adapter: junit-xml\n"
+        "  policy:\n"
+        "    zeroTests: fail\n"
+        "    requiredSkip: fail\n"
+        "artifacts:\n"
+        "  reports:\n"
+        "    - kind: junit-xml\n"
+        "      path: runner-junit.xml\n",
+        encoding="utf-8",
+    )
+    (proj / "gold-targets.yaml").write_text(
+        "schemaVersion: 1\n"
+        "targets: []\n"
+        "suites:\n"
+        "  live: tests/live\n"
+        "runners:\n"
+        "  - runners/slow.yaml\n"
+        "stateDir: .state\n",
+        encoding="utf-8",
+    )
+
+    xdg = tmp_path / "xdg"
+    locks = tmp_path / "locks"
+    env1 = _clean_sub_env({"XDG_DATA_HOME": str(xdg), "SLT_LOCK_DIR": str(locks)})
+    env2 = _clean_sub_env(
+        {"XDG_DATA_HOME": str(xdg), "SLT_LOCK_DIR": str(locks), "STRIIM_TEST_LEASE_TIMEOUT": "0.2"}
+    )
+
+    p1 = subprocess.Popen(
+        [str(reg_cli), "run", "--tier", "unit", "--targets", "gold-targets.yaml"],
+        cwd=proj,
+        env=env1,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        deadline = time.monotonic() + 15.0
+        while not started.is_file() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert started.is_file(), "declared runner never started"
+        runs_before = sorted((proj / ".state" / "runs").iterdir())
+        assert len(runs_before) == 1
+
+        # Kill ONLY the CLI process; the separate-session runner continues for ~3s.
+        p1.kill()
+        p1.wait(timeout=10)
+
+        r2 = subprocess.run(
+            [str(reg_cli), "list", "--tier", "missing", "--targets", "gold-targets.yaml"],
+            cwd=proj,
+            env=env2,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert r2.returncode == 2
+        assert "busy" in r2.stderr.lower() and "lease" in r2.stderr.lower(), r2.stderr
+        assert "unknown tier" not in r2.stderr.lower(), r2.stderr
+        assert sorted((proj / ".state" / "runs").iterdir()) == runs_before
+        assert not finished.is_file(), "runner finished before second invocation checked lease"
+
+        wait_done = time.monotonic() + 10.0
+        while not finished.is_file() and time.monotonic() < wait_done:
+            time.sleep(0.05)
+        assert finished.is_file(), "runner never wrote finish marker"
+    finally:
+        if p1.poll() is None:
+            p1.kill()
+            p1.wait(timeout=10)
+
+    r3 = subprocess.run(
+        [str(reg_cli), "list", "--targets", "gold-targets.yaml"],
+        cwd=proj,
+        env=_clean_sub_env(
+            {"XDG_DATA_HOME": str(xdg), "SLT_LOCK_DIR": str(locks), "STRIIM_TEST_LEASE_TIMEOUT": "5"}
+        ),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert r3.returncode == 0, r3.stderr
+
+
+# --- no finite reap-grace cliff: separate-session child holds kernel flock until exit -------
+
+def test_no_reap_grace_expiry_for_separate_session_descendant(tmp_path, monkeypatch):
+    # If the old supervisor is still present, confirm shortening its grace drops ownership early
+    # (the exact defect we remove by switching to execve + inherited kernel flock).
+    assert not hasattr(lease, "supervise_child"), "supervisor must be removed in favor of execve + kernel flock"
+    assert not hasattr(lease, "_REAP_GRACE_S"), "reap grace cliff must not exist"
+
+    lock_path = tmp_path / "leases" / "long.lock"
+    work_dir = tmp_path / "work" / "proj"
+    started = tmp_path / "grandchild-started"
+    finished = tmp_path / "grandchild-finished"
+
+    # Simulate a CLI process holding the lease fd via _STRIIM_TEST_LEASE_FD, spawning a
+    # separate-session child with runner.execute, and dying immediately while the child runs 1.5s.
+    child_script = tmp_path / "child_runner.py"
+    child_script.write_text(
+        "import time\nfrom pathlib import Path\n"
+        f"Path({str(started)!r}).write_text('1')\n"
+        "time.sleep(1.5)\n"
+        f"Path({str(finished)!r}).write_text('1')\n",
+        encoding="utf-8",
+    )
+    cli_sim = f"""
+import os, subprocess, sys
+from pathlib import Path
+sys.path.insert(0, {str(LAUNCHER_DIR)!r})
+sys.path.insert(0, {str(REPO / 'scripts' / 'cli')!r})
+from striim_test_launcher.lease import WorkingCopyLease
+from striim_test import dispatch
+l = WorkingCopyLease.acquire(Path({str(lock_path)!r}), Path({str(work_dir)!r}), timeout=2.0, command=["run"])
+fd = l.prepare_for_exec()
+os.environ["_STRIIM_TEST_LEASE_FD"] = str(fd)
+lease_fds = dispatch._lease_pass_fds()
+assert lease_fds == (fd,), lease_fds
+subprocess.Popen([sys.executable, {str(child_script)!r}], start_new_session=True, pass_fds=lease_fds)
+os._exit(5)
+"""
+    p = subprocess.Popen([sys.executable, "-c", cli_sim])
+    assert p.wait(timeout=10) == 5
+
+    deadline = time.monotonic() + 5.0
+    while not started.is_file() and time.monotonic() < deadline:
+        time.sleep(0.03)
+    assert started.is_file()
+
+    # While the separate-session child is still alive after parent exit, lease MUST stay busy.
+    with pytest.raises(errors.LauncherError, match="busy"):
+        lease.WorkingCopyLease.acquire(lock_path, work_dir, timeout=0.2)
+    assert not finished.is_file()
+
+    wait_done = time.monotonic() + 6.0
+    while not finished.is_file() and time.monotonic() < wait_done:
+        time.sleep(0.05)
+    assert finished.is_file()
+
+    # Immediately available once the separate-session child exits.
+    with lease.WorkingCopyLease.acquire(lock_path, work_dir, timeout=2.0):
+        pass
+
+
+# --- lease record write failure never unlocks an active child -------------------------------
+
+def test_lease_record_write_failure_never_unlocks_running_child(tmp_path, monkeypatch):
+    # No post-spawn set_child or shared-OFD LOCK_UN exists once execve + kernel flock is used.
+    assert not hasattr(lease.WorkingCopyLease, "set_child")
+    lock_path = tmp_path / "leases" / "enospc.lock"
+    work_dir = tmp_path / "work" / "proj"
+
+    # A write error during acquire aborts cleanly before any child exists and leaves lease unlocked.
+    def boom(self):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(lease.WorkingCopyLease, "_write_record", boom)
+    with pytest.raises(errors.LauncherError, match="lease"):
+        lease.WorkingCopyLease.acquire(lock_path, work_dir, timeout=1.0, command=["list"])
+    monkeypatch.undo()
+
+    # Subsequent acquisition succeeds immediately.
+    with lease.WorkingCopyLease.acquire(lock_path, work_dir, timeout=1.0, command=["list"]):
+        pass
+
+
+# --- second Ctrl-C reaches dispatch.py and exits 4 with cancellation outcome ----------------
+
+@pytest.mark.git_checkout
+def test_second_ctrl_c_returns_4_with_cancellation_outcome_like_clone(reg_cli, tmp_path):
+    import signal
+
+    proj = tmp_path / "proj"
+    shutil.copytree(REPO / "templates" / "consumer-repo", proj)
+    got_first_sigint = tmp_path / "got-first-sigint"
+    started = tmp_path / "pytest-started"
+    (proj / "tests" / "live" / "conftest.py").write_text(
+        "import signal, time\n"
+        "from pathlib import Path\n"
+        "def pytest_configure(config):\n"
+        "    caught = []\n"
+        "    def _on_int(sig, frame):\n"
+        "        caught.append(sig)\n"
+        f"        Path({str(got_first_sigint)!r}).write_text('1')\n"
+        "    signal.signal(signal.SIGINT, _on_int)\n"
+        f"    Path({str(started)!r}).write_text('1')\n"
+        "    deadline = time.monotonic() + 15.0\n"
+        "    while not caught and time.monotonic() < deadline:\n"
+        "        time.sleep(0.03)\n"
+        "    time.sleep(6.0)\n",
+        encoding="utf-8",
+    )
+    xdg = tmp_path / "xdg"
+    locks = tmp_path / "locks"
+    env = _clean_sub_env({"XDG_DATA_HOME": str(xdg), "SLT_LOCK_DIR": str(locks)})
+
+    p = subprocess.Popen(
+        [str(reg_cli), "list", "--targets", "gold-targets.yaml"],
+        cwd=proj,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        deadline = time.monotonic() + 15.0
+        while not started.is_file() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert started.is_file(), "pytest child never started"
+
+        # First Ctrl-C -> dispatch.py enters cancel wait and forwards SIGINT to pytest.
+        p.send_signal(signal.SIGINT)
+        deadline = time.monotonic() + 10.0
+        while not got_first_sigint.is_file() and time.monotonic() < deadline:
+            time.sleep(0.03)
+        assert got_first_sigint.is_file(), "pytest did not receive first SIGINT"
+
+        # Second Ctrl-C -> dispatch.py stops immediately, writes outcome.json, and exits 4.
+        time.sleep(0.2)
+        p.send_signal(signal.SIGINT)
+        out, err = p.communicate(timeout=20)
+    finally:
+        if p.poll() is None:
+            p.kill()
+            p.wait(timeout=10)
+
+    assert p.returncode == 4, f"expected exit 4 on second Ctrl-C, got {p.returncode}\nout={out}\nerr={err}"
+    assert "stopping without waiting for cleanup" in (out + err).lower(), out + err
+    run_dirs = sorted((proj / ".state" / "runs").iterdir())
+    assert len(run_dirs) == 1
+    outcome = json.loads((run_dirs[0] / "outcome.json").read_text(encoding="utf-8"))
+    assert outcome["exit"] == 4
+
+
+# --- clone dotenv (SLT_FRAMEWORK_DOTENV) controls Teradata working-copy key -----------------
+
+@pytest.mark.git_checkout
+def test_working_copy_key_reflects_clone_dotenv_teradata_and_refuses_mismatch(reg_cli, tmp_path):
+    proj = tmp_path / "proj"
+    shutil.copytree(REPO / "templates" / "consumer-repo", proj)
+    xdg = tmp_path / "xdg"
+    locks = tmp_path / "locks"
+    clone_dotenv = tmp_path / "clone-settings.env"
+    probe_out = proj / "teradata-probe.json"
+    (proj / "tests" / "live" / "conftest.py").write_text(
+        "import json\nfrom pathlib import Path\n"
+        "from livetest import striim_provision\n"
+        "def pytest_configure(config):\n"
+        f"    Path({str(probe_out)!r}).write_text(json.dumps({{'opted_in': striim_provision.teradata_jdbc_opted_in()}}))\n",
+        encoding="utf-8",
+    )
+
+    def _run_with_clone_td(val: str):
+        clone_dotenv.write_text(f"SLT_TERADATA_JDBC={val}\n", encoding="utf-8")
+        env = _clean_sub_env(
+            {
+                "XDG_DATA_HOME": str(xdg),
+                "SLT_LOCK_DIR": str(locks),
+                "SLT_FRAMEWORK_DOTENV": str(clone_dotenv),
+            }
+        )
+        r = subprocess.run(
+            [str(reg_cli), "list", "--targets", "gold-targets.yaml"],
+            cwd=proj,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert r.returncode == 0, f"stdout={r.stdout}\nstderr={r.stderr}"
+        run_dir = sorted((proj / ".state" / "runs").iterdir())[-1]
+        home = json.loads((run_dir / "identity.json").read_text())["frameworkHome"]
+        opted_in = json.loads(probe_out.read_text())["opted_in"]
+        return home, opted_in
+
+    home_1, opted_1 = _run_with_clone_td("1")
+    home_0, opted_0 = _run_with_clone_td("0")
+    assert opted_1 is True
+    assert opted_0 is False
+    assert home_1 != home_0
+
+    # Verify _child_bootstrap refuses a mismatch between launcher key and clone setting (no bypass).
+    work_dir = Path(home_0)
+    pypath = os.pathsep.join(
+        [
+            str(LAUNCHER_DIR),
+            str(work_dir / "scripts" / "cli"),
+            str(work_dir / "scripts" / "live"),
+            str(work_dir / "scripts" / "integration"),
+        ]
+    )
+    clone_dotenv.write_text("SLT_TERADATA_JDBC=1\n", encoding="utf-8")
+    spec = {
+        "command": "list",
+        "cwd": str(proj),
+        "manifest": str((proj / "gold-targets.yaml").resolve()),
+        "module": "striim_test",
+        "protectedRoots": [str(work_dir.resolve())],
+        "teradataOptIn": "0",
+    }
+    r_mis = subprocess.run(
+        [sys.executable, "-P", "-m", "striim_test_launcher._child_bootstrap", "--", "list"],
+        cwd=proj,
+        env=_clean_sub_env(
+            {
+                "PYTHONPATH": pypath,
+                "SLT_FRAMEWORK_HOME": str(work_dir),
+                "SLT_FRAMEWORK_DOTENV": str(clone_dotenv),
+                "SLT_LOCK_DIR": str(locks),
+                "_STRIIM_TEST_LAUNCHER_BOOTSTRAP": json.dumps(spec),
+            }
+        ),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert r_mis.returncode == 2, f"stdout={r_mis.stdout}\nstderr={r_mis.stderr}"
+    assert "SLT_TERADATA_JDBC" in r_mis.stderr
+
+
+# --- state-root registry and lock file symlinks into protected trees refused ----------------
+
+@pytest.mark.git_checkout
+def test_state_root_registry_and_lock_symlinks_into_protected_trees_refused(reg_cli, tmp_path):
+    proj = tmp_path / "proj"
+    shutil.copytree(REPO / "templates" / "consumer-repo", proj)
+    xdg = tmp_path / "xdg"
+    locks = tmp_path / "locks"
+    env = _clean_sub_env(
+        {"XDG_DATA_HOME": str(xdg), "SLT_LOCK_DIR": str(locks), "INT_STACK_PREFIX": "foo"}
+    )
+
+    r0 = subprocess.run(
+        [str(reg_cli), "list", "--targets", "gold-targets.yaml"],
+        cwd=proj,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert r0.returncode == 0, r0.stderr
+    work_dir = next((xdg / "striim-test").glob("*/work/*"))
+    installed_data = next((Path(reg_cli).resolve().parents[1] / "lib").rglob("striim_test_launcher/_data"))
+
+    # Prefixed started-services registry, unprefixed provision registry, and lock file links
+    # pointing into work_dir or installed _data MUST all be refused with exit 2.
+    bad_links = [
+        (proj / ".state" / ".foo-int-services-up.json", work_dir / "svc.json"),
+        (proj / ".state" / ".int-provision-registry.json", work_dir / "prov.json"),
+        (proj / ".state" / ".foo-services-up.json.lock", installed_data / "svc.lock"),
+    ]
+    for link_path, target_path in bad_links:
+        link_path.symlink_to(target_path)
+        try:
+            r = subprocess.run(
+                [str(reg_cli), "list", "--targets", "gold-targets.yaml"],
+                cwd=proj,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            assert r.returncode == 2, f"{link_path}: stdout={r.stdout}\nstderr={r.stderr}"
+            assert not target_path.exists()
+        finally:
+            link_path.unlink(missing_ok=True)
+
+    # Positive control: external symlink at state root still works.
+    ext_dir = tmp_path / "ext-state-files"
+    ext_dir.mkdir()
+    ok_link = proj / ".state" / ".foo-int-services-up.json"
+    ok_link.symlink_to(ext_dir / "svc.json")
+    try:
+        r_ok = subprocess.run(
+            [str(reg_cli), "list", "--targets", "gold-targets.yaml"],
+            cwd=proj,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert r_ok.returncode == 0, r_ok.stderr
+    finally:
+        ok_link.unlink(missing_ok=True)
+
+
+# --- relative SLT_LOCK_DIR resolved against caller cwd and exported absolute ----------------
+
+@pytest.mark.git_checkout
+def test_relative_slt_lock_dir_resolved_and_exported_absolute(reg_cli, tmp_path):
+    proj_a = tmp_path / "proj-a"
+    proj_b = tmp_path / "proj-b"
+    shutil.copytree(REPO / "templates" / "consumer-repo", proj_a)
+    shutil.copytree(REPO / "templates" / "consumer-repo", proj_b)
+    xdg = tmp_path / "xdg"
+    base_locks = tmp_path / "locks"
+
+    # Prime to get B's working copy path.
+    r0 = subprocess.run(
+        [str(reg_cli), "list", "--targets", "../proj-b/gold-targets.yaml"],
+        cwd=proj_a,
+        env=_clean_sub_env({"XDG_DATA_HOME": str(xdg), "SLT_LOCK_DIR": str(base_locks)}),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert r0.returncode == 0, r0.stderr
+    work_dir = next((xdg / "striim-test").glob("*/work/*"))
+
+    # Link B/alias -> work_dir. Relative "../../../../alias/locks" from B/.state/runs/<epoch>/live
+    # would resolve into work_dir/locks unless exported as absolute from caller cwd (proj_a).
+    (proj_b / "alias").symlink_to(work_dir)
+    probe_out = proj_b / "lock-probe.json"
+    (proj_b / "tests" / "live" / "conftest.py").write_text(
+        "import json, os\nfrom pathlib import Path\nfrom livetest import stack\n"
+        "def pytest_configure(config):\n"
+        "    p = stack.host_lock_path('coordination')\n"
+        f"    Path({str(probe_out)!r}).write_text(json.dumps({{'env': os.environ.get('SLT_LOCK_DIR'), 'lock': str(p)}}))\n",
+        encoding="utf-8",
+    )
+
+    rel_lock = "relative-locks"
+    r1 = subprocess.run(
+        [str(reg_cli), "list", "--targets", "../proj-b/gold-targets.yaml"],
+        cwd=proj_a,
+        env=_clean_sub_env({"XDG_DATA_HOME": str(xdg), "SLT_LOCK_DIR": rel_lock}),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert r1.returncode == 0, r1.stderr
+    obs = json.loads(probe_out.read_text())
+    expected_abs = str((proj_a / rel_lock).resolve())
+    assert obs["env"] == expected_abs
+    assert Path(obs["lock"]).parent == Path(expected_abs)
+    assert not (work_dir / "locks").exists()
+
+    # Exact traversal probe from review: ../../../../alias/locks from proj_a stays outside work_dir.
+    # Make a nested dir inside tmp_path so ../../../../ resolves cleanly inside tmp_path.
+    deep_a = tmp_path / "d1" / "d2" / "d3" / "d4"
+    deep_a.mkdir(parents=True)
+    r2 = subprocess.run(
+        [str(reg_cli), "list", "--targets", str(proj_b / "gold-targets.yaml")],
+        cwd=deep_a,
+        env=_clean_sub_env({"XDG_DATA_HOME": str(xdg), "SLT_LOCK_DIR": "../../../../alias/locks"}),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert r2.returncode == 0, r2.stderr
+    obs2 = json.loads(probe_out.read_text())
+    assert obs2["env"] == str((tmp_path / "alias" / "locks").resolve())
+    assert not (work_dir / "locks").exists()
+
+    # Working copy stays clean on the next list.
+    r3 = subprocess.run(
+        [str(reg_cli), "list", "--targets", "../proj-b/gold-targets.yaml"],
+        cwd=proj_a,
+        env=_clean_sub_env({"XDG_DATA_HOME": str(xdg), "SLT_LOCK_DIR": str(base_locks)}),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert r3.returncode == 0, r3.stderr
+
+
+# --- release validation rejects modified launcher bytes and incompatible inventory schema ---
+
+@pytest.mark.git_checkout
+def test_release_validation_rejects_modified_launcher_bytes_and_bad_inventory_schema(
+    reg_wheel, tmp_path
+):
+    import tomllib
+
+    root_proj = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    commit = _git(REPO, "rev-parse", "HEAD")
+
+    # 1. Incompatible inventory schemaVersion (999) with recomputed digests & RECORD -> Refused
+    def corrupt_schema(members, _di):
+        inv = json.loads(members["striim_test_launcher/_data/inventory.json"].decode("utf-8"))
+        inv["schemaVersion"] = 999
+        inv_bytes = (json.dumps(inv, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        members["striim_test_launcher/_data/inventory.json"] = inv_bytes
+        rel = json.loads(members["striim_test_launcher/_data/release.json"].decode("utf-8"))
+        inv_sha = hashlib.sha256(inv_bytes).hexdigest()
+        rel["inventorySha256"] = inv_sha
+        rel["releaseDigest"] = hashlib.sha256(
+            f"{rel['version']}\n{rel['gitSha']}\n{rel['payloadSha256']}\n{inv_sha}\n".encode("utf-8")
+        ).hexdigest()
+        members["striim_test_launcher/_data/release.json"] = (
+            json.dumps(rel, indent=2, sort_keys=True) + "\n"
+        ).encode("utf-8")
+
+    bad_schema_whl = _rewrite_wheel_with_record(reg_wheel, tmp_path / "bad-schema.whl", corrupt_schema)
+    with pytest.raises(release.Refused, match="schemaVersion"):
+        release.validate_wheel(
+            bad_schema_whl,
+            expected_version=root_proj["version"],
+            expected_commit=commit,
+            root_project=root_proj,
+        )
+
+    # 2. Modified launcher module bytes (emptied _child_bootstrap.py) with valid RECORD -> Refused
+    # when validated against the clean export directory.
+    bad_mod_whl = _rewrite_wheel_with_record(
+        reg_wheel,
+        tmp_path / "empty-bootstrap.whl",
+        lambda members, _di: members.__setitem__("striim_test_launcher/_child_bootstrap.py", b""),
+    )
+    with pytest.raises(release.Refused, match="_child_bootstrap.py"):
+        release.validate_wheel(
+            bad_mod_whl,
+            expected_version=root_proj["version"],
+            expected_commit=commit,
+            root_project=root_proj,
+            export_dir=REPO,
+        )
+
+
+# --- missing external SLT_SERVICES_DIR preserves clone exit 2 and diagnostic ----------------
+
+@pytest.mark.git_checkout
+def test_missing_external_services_dir_preserves_clone_exit_2_and_diagnostic(reg_cli, tmp_path):
+    proj = tmp_path / "proj"
+    shutil.copytree(REPO / "templates" / "consumer-repo", proj)
+    xdg = tmp_path / "xdg"
+    locks = tmp_path / "locks"
+    missing_svc = tmp_path / "no-such-services-dir"
+    env = _clean_sub_env(
+        {
+            "XDG_DATA_HOME": str(xdg),
+            "SLT_LOCK_DIR": str(locks),
+            "SLT_SERVICES_DIR": str(missing_svc),
+        }
+    )
+
+    for cmd in ("doctor", "list"):
+        r = subprocess.run(
+            [str(reg_cli), cmd, "--targets", "gold-targets.yaml"],
+            cwd=proj,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        combined = r.stdout + r.stderr
+        assert r.returncode == 2, f"{cmd}: rc={r.returncode}\n{combined}"
+        assert "Traceback" not in combined, f"{cmd}: {combined}"
+        assert "SLT_SERVICES_DIR" in combined, f"{cmd}: {combined}"
+
+
+# --- integration-only project does not select bundled live regressions ----------------------
+
+@pytest.mark.git_checkout
+def test_project_without_live_suite_does_not_select_bundled_live_cases(reg_cli, tmp_path):
+    proj = tmp_path / "int-only-proj"
+    (proj / "tests" / "integration").mkdir(parents=True)
+    (proj / "gold-targets.yaml").write_text(
+        "schemaVersion: 1\n"
+        "targets: []\n"
+        "suites:\n"
+        "  integration: tests/integration\n"
+        "stateDir: .state\n",
+        encoding="utf-8",
+    )
+    xdg = tmp_path / "xdg"
+    locks = tmp_path / "locks"
+    env = _clean_sub_env({"XDG_DATA_HOME": str(xdg), "SLT_LOCK_DIR": str(locks)})
+
+    # Bundled hello-single MUST NOT be matched by preflight.
+    r_pre = subprocess.run(
+        [str(reg_cli), "preflight", "--targets", "gold-targets.yaml", "--tests", "hello-single"],
+        cwd=proj,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    pre_out = r_pre.stdout + r_pre.stderr
+    assert "SLT_INFRA_OWNERSHIP" not in pre_out, pre_out
+    assert "no live test matches" in pre_out.lower() or "hello-single" in pre_out, pre_out
+
+    # Both hello-single and bogus-ctrl must be reported unknown by service live start.
+    r_svc = subprocess.run(
+        [
+            str(reg_cli),
+            "service",
+            "live",
+            "start",
+            "hello-single",
+            "bogus-ctrl",
+            "--targets",
+            "gold-targets.yaml",
+        ],
+        cwd=proj,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    svc_out = r_svc.stdout + r_svc.stderr
+    assert r_svc.returncode != 0
+    assert "unknown target" in svc_out.lower(), svc_out
+    assert "hello-single" in svc_out and "bogus-ctrl" in svc_out, svc_out
+
+    # Service-only action (postgres) still works (not classified as unknown target).
+    r_pg = subprocess.run(
+        [
+            str(reg_cli),
+            "service",
+            "live",
+            "start",
+            "postgres",
+            "bogus-ctrl",
+            "--targets",
+            "gold-targets.yaml",
+        ],
+        cwd=proj,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    pg_out = r_pg.stdout + r_pg.stderr
+    assert "unknown target(s) ['bogus-ctrl']" in pg_out, pg_out
+
+
+# --- changed key at lease deadline exits 2 cleanly without AttributeError -------------------
+
+def test_changed_key_at_lease_deadline_exits_2_cleanly_without_attribute_error(tmp_path, monkeypatch):
+    from striim_test_launcher import cli as launcher_cli
+
+    data_dir = _make_bundle(tmp_path / "data", _minimal_framework_files())
+    proj_dir = tmp_path / "proj"
+    (proj_dir / "tests" / "live").mkdir(parents=True)
+    manifest = proj_dir / "gold-targets.yaml"
+    manifest.write_text("schemaVersion: 1\ntargets: []\nsuites:\n  live: tests/live\nstateDir: .state\n")
+
+    orig_acquire = lease.WorkingCopyLease.acquire
+    flipped = [False]
+
+    def flipping_acquire(cls, lock_path, work_dir, *, timeout=30.0, command=None):
+        obj = orig_acquire.__func__(cls, lock_path, work_dir, timeout=timeout, command=command)
+        if not flipped[0]:
+            flipped[0] = True
+            (proj_dir / ".env").write_text("SLT_TERADATA_JDBC=1\n", encoding="utf-8")
+        return obj
+
+    monkeypatch.setattr(lease.WorkingCopyLease, "acquire", classmethod(flipping_acquire))
+    with pytest.raises(errors.LauncherError) as exc:
+        launcher_cli.launch(
+            ["list", "--targets", str(manifest)],
+            env={"XDG_DATA_HOME": str(tmp_path / "xdg"), "STRIIM_TEST_LEASE_TIMEOUT": "0"},
+            cwd=tmp_path,
+            data_dir=data_dir,
+            exec_fn=lambda *a: 0,
+        )
+    assert exc.value.code == 2
+    assert "changed" in exc.value.message
+
+
+# --- long case list travels as normal argv without overflowing env entry --------------------
+
+@pytest.mark.git_checkout
+def test_long_case_list_passes_via_argv_without_e2big(reg_cli, tmp_path):
+    proj = tmp_path / "proj"
+    shutil.copytree(REPO / "templates" / "consumer-repo", proj)
+    xdg = tmp_path / "xdg"
+    locks = tmp_path / "locks"
+    env = _clean_sub_env({"XDG_DATA_HOME": str(xdg), "SLT_LOCK_DIR": str(locks)})
+
+    argv = [str(reg_cli), "run", "--dry-run", "--targets", "gold-targets.yaml", "--case"] + [
+        "orders-cdc"
+    ] * 10000
+    r = subprocess.run(argv, cwd=proj, env=env, capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, f"rc={r.returncode}\nstdout={r.stdout[:400]}\nstderr={r.stderr[:400]}"
+    assert "orders-cdc" in r.stdout
+
+
+# --- execve preserves controlling tty and job control session -------------------------------
+
+@pytest.mark.git_checkout
+def test_execve_preserves_controlling_tty_and_session(reg_cli, tmp_path):
+    import pty
+
+    proj = tmp_path / "proj"
+    shutil.copytree(REPO / "templates" / "consumer-repo", proj)
+    tty_probe = proj / "tty-probe.json"
+    # Probe inside the launched CLI process via a custom conftest? Note pytest runs in its own
+    # session per dispatch.py, so verify the CLI process itself (preflight/service/list) via a
+    # thin pty wrapper that checks the launcher PID == CLI PID (execve) and session matches.
+    (proj / "tests" / "live" / "conftest.py").write_text(
+        "import json, os\nfrom pathlib import Path\n"
+        "def pytest_configure(config):\n"
+        f"    Path({str(tty_probe)!r}).write_text(json.dumps({{'cli_pid': os.getppid()}}))\n",
+        encoding="utf-8",
+    )
+    xdg = tmp_path / "xdg"
+    locks = tmp_path / "locks"
+    env = _clean_sub_env({"XDG_DATA_HOME": str(xdg), "SLT_LOCK_DIR": str(locks)})
+
+    master_fd, slave_fd = pty.openpty()
+    try:
+        p = subprocess.Popen(
+            [str(reg_cli), "list", "--targets", "gold-targets.yaml"],
+            cwd=proj,
+            env=env,
+            stdin=slave_fd,
+            stdout=slave_fd,
+            stderr=slave_fd,
+            start_new_session=True,
+        )
+        os.close(slave_fd)
+        slave_fd = -1
+        rc = p.wait(timeout=60)
+    finally:
+        if slave_fd >= 0:
+            os.close(slave_fd)
+        os.close(master_fd)
+
+    assert rc == 0
+    obs = json.loads(tty_probe.read_text())
+    # With os.execve (no outer supervisor), the CLI running pytest HAS the exact PID of reg_cli.
+    assert obs["cli_pid"] == p.pid
+
+
+# --- inert _lease_pass_fds helper in dispatch.py --------------------------------------------
+
+def test_lease_pass_fds_inert_when_unset_and_refuses_invalid(tmp_path):
+    sys.path.insert(0, str(REPO / "scripts" / "cli"))
+    from striim_test import dispatch
+    from striim_test.errors import CONFIG, CliError
+
+    # Completely inert when unset (clone mode).
+    assert dispatch._lease_pass_fds({}) == ()
+    assert dispatch._lease_pass_fds({"_STRIIM_TEST_LEASE_FD": ""}) == ()
+
+    # Refuses invalid, stdio, closed, or directory descriptors with CONFIG (exit 2).
+    for bad in ("not-a-number", "0", "2", "99999"):
+        with pytest.raises(CliError) as exc:
+            dispatch._lease_pass_fds({"_STRIIM_TEST_LEASE_FD": bad})
+        assert exc.value.code == CONFIG
+
+    dir_fd = os.open(tmp_path, os.O_RDONLY)
+    try:
+        with pytest.raises(CliError) as exc:
+            dispatch._lease_pass_fds({"_STRIIM_TEST_LEASE_FD": str(dir_fd)})
+        assert exc.value.code == CONFIG
+    finally:
+        os.close(dir_fd)
+
+    # Accepts an open regular file descriptor.
+    f = tmp_path / "lease.lock"
+    reg_fd = os.open(f, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        assert dispatch._lease_pass_fds({"_STRIIM_TEST_LEASE_FD": str(reg_fd)}) == (reg_fd,)
+    finally:
+        os.close(reg_fd)

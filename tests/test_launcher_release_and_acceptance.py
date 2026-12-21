@@ -69,6 +69,7 @@ def _install_wheel_offline_venv(wheel_path: Path, venv_dir: Path) -> Path:
         "setuptools",
         "wheel",
         "_distutils_hack",
+        "distutils-precedence.pth",
         "pkg_resources",
     )
     for entry in sorted(site_src.iterdir()):
