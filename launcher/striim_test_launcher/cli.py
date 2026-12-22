@@ -115,6 +115,8 @@ _SUB_HELP = {
         "usage: striim-test service {live,integration} [--targets PATH] {start,stop} NAME [NAME ...]\n\n"
         "Start or stop the services of one tier inside the verified working copy (the framework's\n"
         "`python -m livetest.cli` or `python -m inttest.cli`).\n\n"
+        "live needs the Striim setting your runs use (STRIIM_URL, or SLT_STRIIM_DEPS_MANIFEST in the shell), to\n"
+        "see whether another run is using the shared containers; integration does not.\n\n"
         "arguments:\n"
         "  NAME                  a service name such as postgres, or all; live also takes striim\n\n"
         "options:\n" + _TARGETS_HELP +
@@ -131,6 +133,8 @@ _SUB_HELP = {
         "usage: striim-test preflight [--targets PATH] [--tests NAME ...] [--teardown] [--restart-app-nodes]\n\n"
         "Bring up what live tests need, or take it down, inside the verified working copy (the\n"
         "framework's `python -m livetest.preflight`).\n\n"
+        "Needs the Striim setting your runs use (STRIIM_URL, or SLT_STRIIM_DEPS_MANIFEST in the shell), to\n"
+        "see whether another run is using the shared containers.\n\n"
         "options:\n" + _TARGETS_HELP +
         "  --tests NAME ...      the live tests whose services to bring up or take down, by the `name:` in\n"
         "                        their test.yaml, not the id `striim-test list` prints; with no known name\n"
