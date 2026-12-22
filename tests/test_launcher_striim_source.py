@@ -174,38 +174,64 @@ def installed_cli(wheel_path, tmp_path_factory):
 
 # --- 1. Plain-clone invariant: scripts/ knows the launcher only through the lease helper ----
 
-def _lease_statements(source: str) -> list[str]:
-    """Every statement that touches the lease, as source text and in order: the constant, the whole
-    helper, and each statement (a compound one by its header) naming the helper, the constant, the
-    descriptor or a value derived from it."""
-    names = {"_LEASE_FD_ENV", "_lease_pass_fds", "lease_fds", "run_extra", "popen_extra"}
-    bodies = ("body", "orelse", "finalbody", "handlers")
+_LEASE_NAMES = frozenset({"_LEASE_FD_ENV", "_lease_pass_fds", "lease_fds", "run_extra", "popen_extra"})
+
+
+def _touches_lease(node: ast.AST) -> bool:
+    for n in ast.walk(node):
+        if isinstance(n, ast.Name) and n.id in _LEASE_NAMES or isinstance(n, ast.arg) and n.arg in _LEASE_NAMES:
+            return True
+        if isinstance(n, ast.alias) and n.name in _LEASE_NAMES or isinstance(n, ast.Attribute) and n.attr in _LEASE_NAMES:
+            return True
+        if isinstance(n, ast.Constant) and isinstance(n.value, str) and (
+            "_STRIIM_TEST_" in n.value or n.value == "pass_fds"
+        ):
+            return True
+    return False
+
+
+class _OnlyLeaseArguments(ast.NodeTransformer):
+    """Drop the call arguments that have nothing to do with the lease, so framework changes to them
+    (another stderr, a new timeout) do not matter."""
+
+    def visit_Call(self, node: ast.Call):
+        if not _touches_lease(node.func):
+            node.args = [a for a in node.args if _touches_lease(a)]
+            node.keywords = [k for k in node.keywords if _touches_lease(k)]
+        return self.generic_visit(node)
+
+
+def _lease_uses(source: str) -> list[str]:
+    """Every place that reads, tests or passes the lease descriptor, in order. What belongs to the
+    launcher is kept whole: the helper, and any statement whose condition is the lease, with all its
+    branches. Of the framework's own statements only the part that carries the lease is kept."""
     out: list[str] = []
 
-    def touches(node) -> bool:
-        for n in ast.walk(node):
-            if isinstance(n, ast.Name) and n.id in names or isinstance(n, ast.arg) and n.arg in names:
-                return True
-            if isinstance(n, (ast.alias, ast.Attribute)) and getattr(n, "name", getattr(n, "attr", "")) in names:
-                return True
-            if isinstance(n, ast.Constant) and isinstance(n.value, str) and "_STRIIM_TEST_" in n.value:
-                return True
-        return False
+    def reduced(node: ast.AST) -> str:
+        return ast.unparse(_OnlyLeaseArguments().visit(copy.deepcopy(node)))
 
     def visit(stmts) -> None:
         for stmt in stmts:
-            if isinstance(stmt, ast.FunctionDef) and stmt.name == "_lease_pass_fds":
+            if isinstance(stmt, ast.FunctionDef):
+                if stmt.name == "_lease_pass_fds":
+                    helper = copy.deepcopy(stmt)
+                    helper.body = helper.body[1:]           # without the docstring
+                    out.append(ast.unparse(helper))
+                    continue
+                out.extend(f"{stmt.name}({a.arg})" for a in stmt.args.args + stmt.args.kwonlyargs if _touches_lease(a))
+                visit(stmt.body)
+            elif isinstance(stmt, (ast.If, ast.While)) and _touches_lease(stmt.test):
                 out.append(ast.unparse(stmt))
-                continue
-            inner = [getattr(stmt, f) for f in bodies if getattr(stmt, f, None)]
-            header = copy.copy(stmt)
-            for f in bodies:
-                if hasattr(header, f):
-                    setattr(header, f, [])
-            if touches(header):
-                out.append(ast.unparse(header).strip())
-            for block in inner:
-                visit(block)
+            elif any(getattr(stmt, f, None) for f in ("body", "orelse", "finalbody", "handlers")):
+                for child in ast.iter_child_nodes(stmt):    # a loop's iterable, a with's items
+                    if not isinstance(child, (ast.stmt, ast.ExceptHandler)) and _touches_lease(child):
+                        out.append(reduced(child))
+                for block in ("body", "handlers", "orelse", "finalbody"):
+                    visit(getattr(stmt, block, []))
+            elif _touches_lease(stmt):
+                targets = getattr(stmt, "targets", [])
+                own_name = any(_touches_lease(t) for t in targets)
+                out.append(reduced(stmt if own_name or not targets else stmt.value))
 
     visit(ast.parse(source).body)
     return out
@@ -213,50 +239,74 @@ def _lease_statements(source: str) -> list[str]:
 
 _DISPATCH_LEASE_USES = [
     "_LEASE_FD_ENV = '_STRIIM_TEST_LEASE_FD'",
-    "<helper>",
+    """def _lease_pass_fds(env=None) -> tuple[int, ...]:
+    src = os.environ if env is None else env
+    raw = (src.get(_LEASE_FD_ENV) or '').strip()
+    if not raw:
+        return ()
+    try:
+        fd = int(raw)
+        if fd < 3 or not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError('not an open regular file descriptor')
+    except (ValueError, OverflowError, OSError) as exc:
+        raise CliError(CONFIG, f'invalid {_LEASE_FD_ENV}={raw!r}: {exc}') from exc
+    return (fd,)""",
     "_lease_pass_fds()",
     "lease_fds = _lease_pass_fds()",
-    "if lease_fds:",
-    "popen_kw = {**popen_kw, 'pass_fds': (*popen_kw.get('pass_fds', ()), *lease_fds)}",
+    """if lease_fds:
+    popen_kw = {**popen_kw, 'pass_fds': (*popen_kw.get('pass_fds', ()), *lease_fds)}""",
 ]
 _RUNNER_LEASE_USES = [
-    "def _check_prereq(pr: dict, cwd: Path, env: dict, lease_fds: tuple[int, ...]=()) -> tuple[bool, str]:",
+    "_check_prereq(lease_fds)",
     "run_extra = {'pass_fds': lease_fds} if lease_fds else {}",
-    "r = subprocess.run(pr['argv'], cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, "
-    "stderr=subprocess.DEVNULL, timeout=PREREQ_CMD_TIMEOUT, **run_extra)",
+    "subprocess.run(**run_extra)",
     "from striim_test.dispatch import _lease_pass_fds",
     "lease_fds = _lease_pass_fds(env)",
-    "ok, detail = _check_prereq(pr, decl.cwd, child_env, lease_fds)",
+    "_check_prereq(lease_fds)",
     "popen_extra = {'pass_fds': lease_fds} if lease_fds else {}",
-    "proc = subprocess.Popen(decl.argv, cwd=decl.cwd, env=child_env, stdin=subprocess.DEVNULL, stdout=so, "
-    "stderr=se, start_new_session=decl.process_group, **popen_extra)",
+    "subprocess.Popen(**popen_extra)",
 ]
 
 
-def _uses(rel: str, *, replace: tuple[str, str] | None = None) -> list[str]:
+def _uses(rel: str, old: str = "", new: str = "") -> list[str]:
     source = (REPO / rel).read_text(encoding="utf-8")
-    if replace is not None:
-        assert source.count(replace[0]) == 1, replace[0]
-        source = source.replace(*replace)
-    return ["<helper>" if u.startswith("def _lease_pass_fds(") else u for u in _lease_statements(source)]
+    if old:
+        assert source.count(old) == 1, old
+        source = source.replace(old, new)
+    return _lease_uses(source)
 
 
 def test_lease_descriptor_is_only_forwarded_and_never_decided_on():
-    """In the two files that know the lease, it is read by the helper and handed to children, nothing
-    else. A new branch on it, in a file that already names it, changes the list and fails."""
+    """In the two files that know the lease, the helper reads it and children inherit it, nothing
+    else. A new use or branch changes the list and fails, in a file that already names it too. This
+    catches drift in the framework; it is no defence against somebody hiding a change."""
     dispatch, runner = "scripts/cli/striim_test/dispatch.py", "scripts/cli/striim_test/runner.py"
     assert _uses(dispatch) == _DISPATCH_LEASE_USES
     assert _uses(runner) == _RUNNER_LEASE_USES
-    # Controls: a second use of a name these files already carry is seen.
+
     call = "def _prepare(args, origins):\n    _lease_pass_fds()\n"
-    for extra in (
-        "    if os.environ.get(_LEASE_FD_ENV):\n        args.keep_resources = False\n",
-        "    if os.environ.get('_STRIIM_TEST_LEASE_FD'):\n        args.keep_resources = False\n",
-        "    args.keep_resources = args.keep_resources and not _lease_pass_fds()\n",
+    ret = "    return (fd,)\n"
+    block = '        popen_kw = {**popen_kw, "pass_fds": (*popen_kw.get("pass_fds", ()), *lease_fds)}\n'
+    keep = "        args.keep_resources = False\n"
+    for old, new in (
+        (call, call + "    if os.environ.get(_LEASE_FD_ENV):\n" + keep),
+        (call, call + "    if os.environ.get('_STRIIM_TEST_LEASE_FD'):\n" + keep),
+        (call, call + "    args.keep_resources = args.keep_resources and not _lease_pass_fds()\n"),
+        (ret, "    os.environ['SLT_KEEP_RESOURCES'] = '0'\n" + ret),
+        (block, block + "        argv = [a for a in argv if a != '--keep-resources']\n"),
+        (block, block + "    else:\n        cancel_wait = 1.0\n"),
+        (block, block + "    if popen_kw.get('pass_fds'):\n        cancel_wait = 1.0\n"),
     ):
-        assert _uses(dispatch, replace=(call, call + extra)) != _DISPATCH_LEASE_USES, extra
+        assert _uses(dispatch, old, new) != _DISPATCH_LEASE_USES, new
     line = "    lease_fds = _lease_pass_fds(env)\n"
-    assert _uses(runner, replace=(line, line + "    if lease_fds:\n        decl = None\n")) != _RUNNER_LEASE_USES
+    assert _uses(runner, line, line + "    if lease_fds:\n        decl = None\n") != _RUNNER_LEASE_USES
+    # Ordinary framework work around the same statements stays free.
+    for old, new in (
+        ("timeout=PREREQ_CMD_TIMEOUT, **run_extra", "timeout=2 * PREREQ_CMD_TIMEOUT, text=True, **run_extra"),
+        ("def _check_prereq(pr: dict, cwd: Path,", "def _check_prereq(pr: dict, extra: int, cwd: Path,"),
+        ("stdout=so, stderr=se, start_new_session=decl.process_group,", "stdout=so, stderr=so,"),
+    ):
+        assert _uses(runner, old, new) == _RUNNER_LEASE_USES, new
 
 
 def test_framework_tree_knows_the_launcher_only_through_the_lease_helper():
@@ -1137,6 +1187,82 @@ def test_clone_ignores_inherited_private_env_and_stray_provenance(tmp_path, monk
     (fake_live / "_provenance.py").write_bytes(_release_provenance_bytes())
     monkeypatch.setattr(sp, "__file__", str(fake_sp))
     assert sp._in_checkout() is True
+
+
+# --- 7b. Without a Striim source, nothing may start or remove shared containers -------------
+
+@pytest.fixture
+def live_run_on_9080(tmp_path):
+    """A process that has declared a shared live run on Striim port 9080, as a Docker-mode run does."""
+    locks = tmp_path / "locks"
+    code = (
+        "import os, sys; from livetest import infra; infra.declare(os.environ); "
+        "print('declared', flush=True); sys.stdin.read()"
+    )
+    env = _clean_sub_env({
+        "PYTHONPATH": os.pathsep.join(str(REPO / "scripts" / sub) for sub in ("cli", "live", "integration")),
+        "SLT_LOCK_DIR": str(locks), "SLT_INFRA_OWNERSHIP": "shared", "SLT_KEEP_SERVICES": "1",
+        "STRIIM_URL": "http://127.0.0.1:9080", "SLT_PROJECT_ROOT": str(tmp_path),
+    })
+    p = subprocess.Popen([sys.executable, "-c", code], env=env, cwd=tmp_path, text=True,
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    try:
+        assert p.stdout.readline().strip() == "declared"
+        yield locks
+    finally:
+        p.stdin.close()
+        p.wait(timeout=20)
+
+
+def test_service_live_and_preflight_never_touch_containers_without_a_striim_source(
+    installed_cli, tmp_path, live_run_on_9080
+):
+    """The framework finds the runs that use the shared containers by the Striim address. With only the
+    launcher's placeholder address it would find none and remove them under a running test, so these
+    commands refuse first. With the address set, the framework's own guard refuses."""
+    proj = tmp_path / "proj"
+    shutil.copytree(REPO / "templates" / "consumer-repo", proj)
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    calls = tmp_path / "docker-calls"
+    docker = bindir / "docker"
+    docker.write_text(f'#!/bin/sh\necho "$@" >> "{calls}"\nexit 1\n')
+    docker.chmod(0o755)
+
+    def go(*argv, **extra):
+        calls.unlink(missing_ok=True)
+        r = subprocess.run(
+            [str(installed_cli), *argv, "--targets", "gold-targets.yaml"], cwd=proj,
+            env=_clean_sub_env({
+                "PATH": f"{bindir}{os.pathsep}{os.environ.get('PATH', '')}",
+                "XDG_DATA_HOME": str(tmp_path / "xdg"), "SLT_LOCK_DIR": str(live_run_on_9080),
+                "SLT_INFRA_OWNERSHIP": "shared", "SLT_KEEP_SERVICES": "0", **extra,
+            }),
+            capture_output=True, text=True, timeout=60,
+        )
+        return r, calls.read_text() if calls.exists() else ""
+
+    for argv in (
+        ("service", "live", "stop", "postgres"),
+        ("service", "live", "stop", "striim", "--force"),
+        ("service", "live", "start", "postgres"),
+        ("preflight", "--teardown", "--tests", "orders-cdc"),
+        ("preflight", "--tests", "orders-cdc"),
+        ("preflight", "--restart-app-nodes"),
+    ):
+        r, docker_calls = go(*argv)
+        assert r.returncode == 2, (argv, r.stdout, r.stderr)
+        assert "STRIIM_URL" in r.stderr and "SLT_STRIIM_DEPS_MANIFEST" in r.stderr, argv
+        assert docker_calls == "", argv
+
+    for argv in (("service", "live", "stop", "postgres"), ("preflight", "--teardown", "--tests", "orders-cdc")):
+        r, docker_calls = go(*argv, STRIIM_URL="http://127.0.0.1:9080")
+        assert r.returncode == 2 and "refusing to stop" in r.stdout + r.stderr, (argv, r.stdout, r.stderr)
+        assert "down" not in docker_calls, argv
+
+    # Integration services do not depend on Striim and stay available.
+    r, docker_calls = go("service", "integration", "stop", "postgres")
+    assert "down" in docker_calls, (r.stdout, r.stderr)
 
 
 # --- 8. Direct clone-engine checks with launcher bindings (no-source & Docker manifest) -----

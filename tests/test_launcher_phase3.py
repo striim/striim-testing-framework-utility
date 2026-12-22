@@ -457,7 +457,7 @@ def test_pip_uninstall_never_removes_user_data_working_copies(tmp_path):
     assert (work_dirs[0] / "scripts/live/livetest/plugin.py").read_bytes() == plugin_before
 
 
-# --- 2. striim-test repair (including 8975 & 8976) ------------------------------------------
+# --- 2. striim-test repair ---------------------------------------------------------------
 
 def test_repair_builds_fresh_generation_beside_altered_copy_and_leaves_project_state_alone(
     tmp_path, capsys
@@ -563,7 +563,7 @@ def test_repair_builds_fresh_generation_beside_altered_copy_and_leaves_project_s
 def test_repair_advances_from_recorded_generation_when_work_dirs_are_gone(
     tmp_path, capsys, monkeypatch
 ):
-    """Regression for finding 8975: when all work dirs for a key are removed while the
+    """When all work dirs for a key are removed while the
     generation pointer stays at gen 1, repair must advance to gen 2 so the reported path,
     pointer, and next launch agree without a second extraction."""
     b_dir = _make_bundle(tmp_path / "bundle")
@@ -638,7 +638,7 @@ def test_repair_advances_from_recorded_generation_when_work_dirs_are_gone(
 def test_repair_fetch_rebuilds_altered_fetch_working_copy_and_next_fetch_succeeds(
     tmp_path, capsys
 ):
-    """Regression for finding 8976: `striim-test repair --fetch` repairs the `_fetch` working copy."""
+    """`striim-test repair --fetch` repairs the `_fetch` working copy."""
     b_dir = _make_bundle(tmp_path / "bundle")
     bundle = inventory.load_bundle(b_dir)
     dest = tmp_path / "fetch-dest"
@@ -850,11 +850,11 @@ def test_repair_refuses_missing_targets_unknown_flags_and_symlinked_ancestors(tm
         )
 
 
-# --- 3. Finding 8971: Cross-release project-binding protection ------------------------------
+# --- 3. Cross-release project-binding protection --------------------------------------------
 
 @pytest.mark.git_checkout
 def test_installed_launcher_refuses_writes_into_any_release_under_data_root(tmp_path):
-    """Regression for finding 8971: project binding refuses state, state children, records,
+    """Project binding refuses state, state children, records,
     evidence, and project roots resolving into ANY launcher release under data_root."""
     out_dir = tmp_path / "dist"
     wheel = release.build_wheel(REPO, ref="HEAD", out_dir=out_dir, python=sys.executable)
@@ -929,7 +929,7 @@ def test_installed_launcher_refuses_writes_into_any_release_under_data_root(tmp_
     assert r4.returncode == 2, f"expected exit 2, got {r4.returncode}\n{r4.stdout}\n{r4.stderr}"
 
 
-# --- 4. Report-only striim-test cleanup (decision 3167) -------------------------------------
+# --- 4. Report-only striim-test cleanup -----------------------------------------------------
 
 def test_cleanup_report_only_lists_all_states_and_makes_zero_fs_changes(tmp_path, capsys):
     """Report-only cleanup reports sizes, non-blocking lease status, and Docker reference
@@ -1138,7 +1138,7 @@ def test_cleanup_report_only_lists_all_states_and_makes_zero_fs_changes(tmp_path
 def test_cleanup_classification_separates_other_release_active_records_nested_project_and_keep_file(
     tmp_path, capsys
 ):
-    """Regression for finding 9018: neutral inventory heading; removal advice names ONLY proven
+    """Neutral inventory heading; removal advice names ONLY proven
     retired generations of the invoking release. Another release's active .g1, work/saved-runs
     with outcome.json, a release holding only a keep file (no work/), and a nested consumer
     project all appear under preserve / verify before removing."""
@@ -1228,7 +1228,7 @@ def test_cleanup_classification_separates_other_release_active_records_nested_pr
 def test_cleanup_bounds_staging_lease_probes_and_size_walk_on_large_fixture(
     tmp_path, capsys, monkeypatch
 ):
-    """Regression for finding 9020: unparsed staging dirs probe each release's leases at most
+    """Unparsed staging dirs probe each release's leases at most
     once per release, and the size walk respects a visit budget and reports partial size."""
     from striim_test_launcher import maintenance
 
@@ -1282,7 +1282,7 @@ def test_cleanup_bounds_staging_lease_probes_and_size_walk_on_large_fixture(
 def test_cleanup_handles_oversized_and_deeply_nested_pointers_beside_healthy_entry(
     tmp_path, capsys
 ):
-    """Regression for finding 9021: an oversized sparse pointer or deeply nested JSON pointer
+    """An oversized sparse pointer or deeply nested JSON pointer
     is treated as uncertain metadata under preserve/verify without aborting healthy entries."""
     b_curr = _make_bundle(tmp_path / "b-curr", version="0.3.3", git_sha="3" * 40)
     proj_a = tmp_path / "proj-a"
@@ -1472,7 +1472,7 @@ def test_cleanup_report_only_reports_unknown_docker_and_stays_bounded_with_zero_
 
 
 def test_cleanup_accepts_legitimate_empty_or_nullable_docker_fields_as_none(tmp_path, capsys):
-    """Positive control for finding 9019: legitimate empty or nullable Mounts/HostConfig
+    """Positive control: legitimate empty or nullable Mounts/HostConfig
     fields still report `docker: none` (unlike ID-only records which report `unknown`)."""
     b_curr = _make_bundle(tmp_path / "b-curr", version="0.3.3", git_sha="3" * 40)
     proj = tmp_path / "proj"
@@ -1518,7 +1518,7 @@ def test_cleanup_accepts_legitimate_empty_or_nullable_docker_fields_as_none(tmp_
 
 
 def test_cleanup_report_only_never_hangs_on_fifo_lock_or_special_files(tmp_path):
-    """Regression for findings 8977 & 9022: run cleanup inside a bounded child subprocess so a
+    """Run cleanup inside a bounded child subprocess so a
     blocking FIFO open fails within the deadline instead of hanging forever; also verify exact
     bytes of known regular pointer files remain untouched."""
     b_curr = _make_bundle(tmp_path / "b-curr", version="0.3.3", git_sha="3" * 40)
@@ -1764,7 +1764,7 @@ def test_disabled_pypi_trusted_publishing_workflow():
     assert "tools/release.py" in run and "--build-wheel" in run
 
 
-# --- 7. Customer docs (including finding 8978 & report-only cleanup) ------------------------
+# --- 7. Customer docs -----------------------------------------------------------------------
 
 def test_docs_cover_pip_route_without_packages_url_and_keep_editable_route():
     readme = (REPO / "README.md").read_text(encoding="utf-8")

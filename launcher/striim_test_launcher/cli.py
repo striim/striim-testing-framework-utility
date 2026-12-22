@@ -305,12 +305,6 @@ def _should_warn_no_source(command: str, forwarded: list[str]) -> bool:
     clone's own refusal. Purely advisory; enforcement comes from the bound clone settings."""
     if command == "doctor":
         return True
-    if command == "preflight":
-        if "--restart-app-nodes" in forwarded:
-            return True
-        return "--teardown" not in forwarded
-    if command == "service":
-        return len(forwarded) >= 2 and forwarded[0] == "live" and forwarded[1] == "start"
     if command == "run":
         if "--dry-run" in forwarded:
             return False
@@ -489,6 +483,17 @@ def _resolve_plan(
         target_module = "striim_test"
         module_argv = [command, *forwarded]
 
+    if source_mode == "none" and target_module in ("livetest.cli", "livetest.preflight"):
+        # These start and remove the shared containers. The framework looks up who is using them by
+        # the Striim address, and without a source there is only a placeholder address: it would find
+        # nobody and could remove what a running test uses.
+        if module_argv[:1] != ["ggtrail"]:
+            raise LauncherError(
+                f"{command} needs the Striim setting your runs use, to see whether another run is "
+                f"using the shared containers: set STRIIM_URL (native mode) or export "
+                f"{DEPS_MANIFEST_ENV} in the shell (Docker mode)"
+            )
+
     check_framework_home_conflict(
         base_env, caller_cwd, bound.root if bound is not None else None, work_dir
     )
@@ -626,7 +631,11 @@ def launch(
         print(f"Invoking release: {report.current_release}")
         print("Inventory of launcher data directory (report-only; nothing deleted or modified):")
         if not report.entries:
-            print("  (no retired generations or other inventory entries found)")
+            print("  (nothing to list)")
+        print(
+            "Not listed: the working copies this release uses now, and anything in the data directory "
+            "that is not a release. An empty list does not mean the data directory can be deleted."
+        )
         if retired:
             print()
             print(
@@ -660,9 +669,11 @@ def launch(
                 "check `docker ps -a` and `docker inspect` before removing any directory by hand."
             )
         print(
-            "Before removing any directory by hand: verify ownership of its contents, retire that "
-            "framework version across all virtual environments, remove stopped containers "
-            "referencing it (`docker rm` or `docker compose down`), and recheck live use."
+            "Before removing any directory by hand, check that no striim-test command runs from it, "
+            "no virtual environment still has that framework version, nothing in it is yours, and no "
+            "container, running or stopped, refers to it. Do not remove a container to get there "
+            "unless you know nobody uses it: services are shared, and one that an older version "
+            "started may serve runs of a newer one. When in doubt, keep the directory."
         )
         if retired:
             print(

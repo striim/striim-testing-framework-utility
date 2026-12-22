@@ -438,8 +438,11 @@ front of the command, such as `SLT_STACK_PREFIX=a`, stays in front:
 | `python -m livetest.ownership replay <ledger>` | `striim-test ledger replay --targets gold-targets.yaml <ledger>` |
 | `python -m livetest.preflight --restart-app-nodes` | `striim-test preflight --targets gold-targets.yaml --restart-app-nodes` |
 
-`service live ... start` and `preflight` read the ownership settings from your shell, not from `.env`, as
-the clone's commands do. Export them first:
+`service live` and `preflight` refuse (exit 2) when no Striim source is set, because they find out who is
+using the shared containers by the Striim address. Use the same setting as your runs; in Docker mode, export
+`SLT_STRIIM_DEPS_MANIFEST` in the shell you stop services from too. `service live ... start` and `preflight`
+also read the ownership settings from your shell, not from `.env`, as the clone's commands do. Export them
+first:
 
 ```
 export SLT_INFRA_OWNERSHIP=shared SLT_KEEP_SERVICES=1
