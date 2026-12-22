@@ -268,45 +268,62 @@ _RUNNER_LEASE_USES = [
 ]
 
 
-def _uses(rel: str, old: str = "", new: str = "") -> list[str]:
-    source = (REPO / rel).read_text(encoding="utf-8")
-    if old:
-        assert source.count(old) == 1, old
-        source = source.replace(old, new)
-    return _lease_uses(source)
-
-
 def test_lease_descriptor_is_only_forwarded_and_never_decided_on():
     """In the two files that know the lease, the helper reads it and children inherit it, nothing
     else. A new use or branch changes the list and fails, in a file that already names it too. This
     catches drift in the framework; it is no defence against somebody hiding a change."""
-    dispatch, runner = "scripts/cli/striim_test/dispatch.py", "scripts/cli/striim_test/runner.py"
-    assert _uses(dispatch) == _DISPATCH_LEASE_USES
-    assert _uses(runner) == _RUNNER_LEASE_USES
+    cli_dir = REPO / "scripts" / "cli" / "striim_test"
+    assert _lease_uses((cli_dir / "dispatch.py").read_text(encoding="utf-8")) == _DISPATCH_LEASE_USES
+    assert _lease_uses((cli_dir / "runner.py").read_text(encoding="utf-8")) == _RUNNER_LEASE_USES
 
-    call = "def _prepare(args, origins):\n    _lease_pass_fds()\n"
-    ret = "    return (fd,)\n"
-    block = '        popen_kw = {**popen_kw, "pass_fds": (*popen_kw.get("pass_fds", ()), *lease_fds)}\n'
-    keep = "        args.keep_resources = False\n"
-    for old, new in (
-        (call, call + "    if os.environ.get(_LEASE_FD_ENV):\n" + keep),
-        (call, call + "    if os.environ.get('_STRIIM_TEST_LEASE_FD'):\n" + keep),
-        (call, call + "    args.keep_resources = args.keep_resources and not _lease_pass_fds()\n"),
-        (ret, "    os.environ['SLT_KEEP_RESOURCES'] = '0'\n" + ret),
-        (block, block + "        argv = [a for a in argv if a != '--keep-resources']\n"),
-        (block, block + "    else:\n        cancel_wait = 1.0\n"),
-        (block, block + "    if popen_kw.get('pass_fds'):\n        cancel_wait = 1.0\n"),
-    ):
-        assert _uses(dispatch, old, new) != _DISPATCH_LEASE_USES, new
-    line = "    lease_fds = _lease_pass_fds(env)\n"
-    assert _uses(runner, line, line + "    if lease_fds:\n        decl = None\n") != _RUNNER_LEASE_USES
-    # Ordinary framework work around the same statements stays free.
-    for old, new in (
-        ("timeout=PREREQ_CMD_TIMEOUT, **run_extra", "timeout=2 * PREREQ_CMD_TIMEOUT, text=True, **run_extra"),
-        ("def _check_prereq(pr: dict, cwd: Path,", "def _check_prereq(pr: dict, extra: int, cwd: Path,"),
-        ("stdout=so, stderr=se, start_new_session=decl.process_group,", "stdout=so, stderr=so,"),
-    ):
-        assert _uses(runner, old, new) == _RUNNER_LEASE_USES, new
+
+# The same shapes as dispatch.py and runner.py, so that changing those files never breaks the controls.
+_LEASE_SAMPLE = """
+def _lease_pass_fds(env=None):
+    'docstring'
+    fd = int((env or os.environ)[_LEASE_FD_ENV])
+    return (fd,)
+
+def prepare(args):
+    _lease_pass_fds()
+    return args
+
+def tier(argv, wait, **popen_kw):
+    lease_fds = _lease_pass_fds()
+    if lease_fds:
+        popen_kw = {**popen_kw, 'pass_fds': lease_fds}
+    return subprocess.Popen(argv, **popen_kw)
+
+def prereq(pr, cwd, lease_fds=()):
+    run_extra = {'pass_fds': lease_fds} if lease_fds else {}
+    r = subprocess.run(pr, cwd=cwd, timeout=5, **run_extra)
+    return r.returncode
+"""
+_KEEP = "        args.keep = False\n    return args\n"
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "seen"),
+    [
+        ("    return args\n", "    if os.environ.get(_LEASE_FD_ENV):\n" + _KEEP, True),
+        ("    return args\n", "    if os.environ.get('_STRIIM_TEST_LEASE_FD'):\n" + _KEEP, True),
+        ("    return args\n", "    args.keep = args.keep and not _lease_pass_fds()\n    return args\n", True),
+        ("    return (fd,)\n", "    os.environ['SLT_KEEP_RESOURCES'] = '0'\n    return (fd,)\n", True),
+        ("'pass_fds': lease_fds}\n    return", "'pass_fds': lease_fds}\n        argv = argv[:1]\n    return", True),
+        ("'pass_fds': lease_fds}\n    return", "'pass_fds': lease_fds}\n    else:\n        wait = 1\n    return", True),
+        ("    return subprocess.Popen", "    if popen_kw.get('pass_fds'):\n        wait = 1\n    return subprocess.Popen", True),
+        ("timeout=5,", "timeout=(1 if lease_fds else 5),", True),
+        ("timeout=5,", "timeout=9, text=True,", False),
+        ("def prereq(pr, cwd,", "def prereq(pr, extra, cwd,", False),
+        ("def prepare(args):\n", "def prepare(args, more=None):\n    'new docstring'\n", False),
+        ("Popen(argv, **popen_kw)", "Popen(argv, stderr=None, **popen_kw)", False),
+        ("'docstring'", "'another docstring'", False),
+    ],
+)
+def test_lease_uses_sees_new_uses_and_ignores_ordinary_edits(old, new, seen):
+    assert _LEASE_SAMPLE.count(old) == 1, old
+    changed = _lease_uses(_LEASE_SAMPLE.replace(old, new)) != _lease_uses(_LEASE_SAMPLE)
+    assert changed is seen
 
 
 def test_framework_tree_knows_the_launcher_only_through_the_lease_helper():
