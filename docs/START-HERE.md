@@ -97,7 +97,7 @@ Browse the [documentation catalog](CATALOG.md) for every guide, grouped by audie
 - **Golden**: the expected result, a CSV (or JSON) file under `expected/`.
 - **Token**: a `${NAME}` the framework fills in for each run: hosts, users, names.
 - **`${TID}`**: a per-test prefix for every object name, so two tests, or two runs, never collide.
-  In a live case it is never empty; in an integration case run serially it is empty.
+  It is never empty, serial runs included.
 - **Route**: which database and account a `ddl:`, `seed:` or assertion uses, such as
   `postgres-source` (the `qasource` schema) or `postgres-target` (`qatarget`).
 - **Run directory**: where a run writes its logs, JUnit XML and evidence, printed as `run-dir:`.
