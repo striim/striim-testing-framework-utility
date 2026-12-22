@@ -123,16 +123,20 @@ _SUB_HELP = {
     "ledger": (
         "usage: striim-test ledger replay [--targets PATH] LEDGER_FILE\n\n"
         "Repeat the clean-up recorded in an ownership ledger, inside the verified working copy (the\n"
-        "framework's `python -m livetest.ownership replay`). `striim-test doctor` names leftover ledgers.\n\n"
+        "framework's `python -m livetest.ownership replay`). `striim-test doctor --targets PATH`\n"
+        "names leftover ledgers.\n\n"
         "options:\n" + _TARGETS_HELP
     ),
     "preflight": (
-        "usage: striim-test preflight [--targets PATH] [--tests ID ...] [--teardown] [--restart-app-nodes]\n\n"
+        "usage: striim-test preflight [--targets PATH] [--tests NAME ...] [--teardown] [--restart-app-nodes]\n\n"
         "Bring up what live tests need, or take it down, inside the verified working copy (the\n"
         "framework's `python -m livetest.preflight`).\n\n"
         "options:\n" + _TARGETS_HELP +
-        "  --tests ID ...        the live tests whose services to bring up or take down\n"
-        "  --teardown            take them down instead\n"
+        "  --tests NAME ...      the live tests whose services to bring up or take down, by the `name:` in\n"
+        "                        their test.yaml, not the id `striim-test list` prints; with no known name\n"
+        "                        it does nothing and exits 0\n"
+        "  --teardown            take them down instead; does nothing while SLT_KEEP_SERVICES=1 or\n"
+        "                        SLT_KEEP_RESOURCES_ON_ERROR=1 (use `striim-test service live stop NAME`)\n"
         "  --restart-app-nodes   restart the shared Striim app nodes once; ignores --tests\n"
     ),
     "list": (
@@ -179,8 +183,9 @@ _SUB_HELP = {
         "Report-only inventory of the launcher data directory: separates proven retired\n"
         "generations of the invoking release from entries to preserve or verify before removing\n"
         "(other releases, unrecognized directories, uncertain metadata, leased trees, and\n"
-        "container-referenced or unknown Docker state). Never deletes or modifies files\n"
-        "(--dry-run is accepted as a no-op alias).\n"
+        "container-referenced or unknown Docker state). The copies the invoking release uses now are\n"
+        "not listed, so an empty report does not mean the directory can be deleted. Never deletes or\n"
+        "modifies files (--dry-run is accepted as a no-op alias).\n"
     ),
 }
 

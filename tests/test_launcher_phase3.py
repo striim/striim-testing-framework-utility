@@ -1880,7 +1880,7 @@ def test_documented_manifest_snippet_makes_a_manifest_the_launcher_accepts(tmp_p
     from striim_test_launcher import striim_source
 
     text = (REPO / "docs" / "SET-UP-YOUR-OWN-REPO.md").read_text(encoding="utf-8")
-    snippet = text.split("python3 - <<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+    snippet = text.split("python3 - /path/to/installers <<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
     folder = tmp_path / "installers"
     folder.mkdir()
     drivers = [
@@ -1895,7 +1895,17 @@ def test_documented_manifest_snippet_makes_a_manifest_the_launcher_accepts(tmp_p
         (folder / name).write_bytes(name.encode())
     (folder / ".gitignore").write_text("*\n")          # as in a clone's deps folder
     (folder / "extra-lib").mkdir()
-    subprocess.run([sys.executable, "-c", snippet], cwd=folder, check=True, timeout=30)
+    # Run as documented: from the test repo, naming the folder. The printed export is absolute, and
+    # nothing in the block leaves the repo, so the relative gold-targets.yaml after it still works.
+    repo = tmp_path / "my tests"
+    repo.mkdir()
+    r = subprocess.run(
+        [sys.executable, "-", "../installers"], input=snippet, cwd=repo, check=True,
+        capture_output=True, text=True, timeout=30,
+    )
+    assert r.stdout == f"export SLT_STRIIM_DEPS_MANIFEST='{folder}/deps-manifest.json'\n"
+    pip_guide = text.split("## Install with pip\n", 1)[1].split("\n## ", 1)[0]
+    assert not re.search(r"^cd ", pip_guide, re.M), "a cd breaks the relative paths that follow"
 
     files = _minimal_framework_files()
     files["scripts/live/services/striim/deps.sha256"] = (

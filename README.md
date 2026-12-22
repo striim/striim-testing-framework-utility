@@ -45,7 +45,7 @@ If your tests live in a repository of your own, with a `gold-targets.yaml` that 
 `stateDir: .state`, you can install the `striim-test` command from a wheel instead of keeping a
 framework checkout next to it. The package is **not on PyPI**: install the wheel file, which the
 maintainers give you or you
-[build from a clone](docs/SET-UP-YOUR-OWN-REPO.md#get-the-wheel).
+[build](docs/SET-UP-YOUR-OWN-REPO.md#get-the-wheel).
 
 ```
 python3.12 -m venv .venv && . .venv/bin/activate     # Python 3.12 or later
@@ -67,10 +67,10 @@ striim-test run --targets gold-targets.yaml
 ```
 
 The first launch unpacks the framework into a working copy in your user data directory; later launches
-check it and reuse it. `striim-test repair` replaces a damaged working copy. `striim-test cleanup` is a
+check it and reuse it. `striim-test repair --targets gold-targets.yaml` replaces a damaged working copy. `striim-test cleanup` is a
 report-only inventory of that directory: it deletes nothing.
 
-Main limits: one run at a time per project (a runner of yours that leaves a detached process behind
+Main limits: one run at a time per working copy (a runner of yours that leaves a detached process behind
 ends that protection), no `import livetest` or `import inttest` from your own scripts, and no native
 Windows. To import or edit the framework, use the editable install instead:
 

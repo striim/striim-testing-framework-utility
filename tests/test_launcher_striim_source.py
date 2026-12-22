@@ -5,6 +5,8 @@ No real network downloads, no Docker, no Striim, no Maven.
 """
 from __future__ import annotations
 
+import ast
+import copy
 import hashlib
 import json
 import os
@@ -171,6 +173,91 @@ def installed_cli(wheel_path, tmp_path_factory):
 
 
 # --- 1. Plain-clone invariant: scripts/ knows the launcher only through the lease helper ----
+
+def _lease_statements(source: str) -> list[str]:
+    """Every statement that touches the lease, as source text and in order: the constant, the whole
+    helper, and each statement (a compound one by its header) naming the helper, the constant, the
+    descriptor or a value derived from it."""
+    names = {"_LEASE_FD_ENV", "_lease_pass_fds", "lease_fds", "run_extra", "popen_extra"}
+    bodies = ("body", "orelse", "finalbody", "handlers")
+    out: list[str] = []
+
+    def touches(node) -> bool:
+        for n in ast.walk(node):
+            if isinstance(n, ast.Name) and n.id in names or isinstance(n, ast.arg) and n.arg in names:
+                return True
+            if isinstance(n, (ast.alias, ast.Attribute)) and getattr(n, "name", getattr(n, "attr", "")) in names:
+                return True
+            if isinstance(n, ast.Constant) and isinstance(n.value, str) and "_STRIIM_TEST_" in n.value:
+                return True
+        return False
+
+    def visit(stmts) -> None:
+        for stmt in stmts:
+            if isinstance(stmt, ast.FunctionDef) and stmt.name == "_lease_pass_fds":
+                out.append(ast.unparse(stmt))
+                continue
+            inner = [getattr(stmt, f) for f in bodies if getattr(stmt, f, None)]
+            header = copy.copy(stmt)
+            for f in bodies:
+                if hasattr(header, f):
+                    setattr(header, f, [])
+            if touches(header):
+                out.append(ast.unparse(header).strip())
+            for block in inner:
+                visit(block)
+
+    visit(ast.parse(source).body)
+    return out
+
+
+_DISPATCH_LEASE_USES = [
+    "_LEASE_FD_ENV = '_STRIIM_TEST_LEASE_FD'",
+    "<helper>",
+    "_lease_pass_fds()",
+    "lease_fds = _lease_pass_fds()",
+    "if lease_fds:",
+    "popen_kw = {**popen_kw, 'pass_fds': (*popen_kw.get('pass_fds', ()), *lease_fds)}",
+]
+_RUNNER_LEASE_USES = [
+    "def _check_prereq(pr: dict, cwd: Path, env: dict, lease_fds: tuple[int, ...]=()) -> tuple[bool, str]:",
+    "run_extra = {'pass_fds': lease_fds} if lease_fds else {}",
+    "r = subprocess.run(pr['argv'], cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, "
+    "stderr=subprocess.DEVNULL, timeout=PREREQ_CMD_TIMEOUT, **run_extra)",
+    "from striim_test.dispatch import _lease_pass_fds",
+    "lease_fds = _lease_pass_fds(env)",
+    "ok, detail = _check_prereq(pr, decl.cwd, child_env, lease_fds)",
+    "popen_extra = {'pass_fds': lease_fds} if lease_fds else {}",
+    "proc = subprocess.Popen(decl.argv, cwd=decl.cwd, env=child_env, stdin=subprocess.DEVNULL, stdout=so, "
+    "stderr=se, start_new_session=decl.process_group, **popen_extra)",
+]
+
+
+def _uses(rel: str, *, replace: tuple[str, str] | None = None) -> list[str]:
+    source = (REPO / rel).read_text(encoding="utf-8")
+    if replace is not None:
+        assert source.count(replace[0]) == 1, replace[0]
+        source = source.replace(*replace)
+    return ["<helper>" if u.startswith("def _lease_pass_fds(") else u for u in _lease_statements(source)]
+
+
+def test_lease_descriptor_is_only_forwarded_and_never_decided_on():
+    """In the two files that know the lease, it is read by the helper and handed to children, nothing
+    else. A new branch on it, in a file that already names it, changes the list and fails."""
+    dispatch, runner = "scripts/cli/striim_test/dispatch.py", "scripts/cli/striim_test/runner.py"
+    assert _uses(dispatch) == _DISPATCH_LEASE_USES
+    assert _uses(runner) == _RUNNER_LEASE_USES
+    # Controls: a second use of a name these files already carry is seen.
+    call = "def _prepare(args, origins):\n    _lease_pass_fds()\n"
+    for extra in (
+        "    if os.environ.get(_LEASE_FD_ENV):\n        args.keep_resources = False\n",
+        "    if os.environ.get('_STRIIM_TEST_LEASE_FD'):\n        args.keep_resources = False\n",
+        "    args.keep_resources = args.keep_resources and not _lease_pass_fds()\n",
+    ):
+        assert _uses(dispatch, replace=(call, call + extra)) != _DISPATCH_LEASE_USES, extra
+    line = "    lease_fds = _lease_pass_fds(env)\n"
+    assert _uses(runner, replace=(line, line + "    if lease_fds:\n        decl = None\n")) != _RUNNER_LEASE_USES
+
 
 def test_framework_tree_knows_the_launcher_only_through_the_lease_helper():
     """The framework runs as a plain clone. Under scripts/, the launcher's private names appear only

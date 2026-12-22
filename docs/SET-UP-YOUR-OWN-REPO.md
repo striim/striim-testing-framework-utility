@@ -305,11 +305,11 @@ Docker mode. The wheel contains no Striim software and no samples.
 
 **The package is not on PyPI.** `pip install striim-testing-framework-utility` finds nothing today, and
 would install somebody else's code if that name were ever taken there. Install the wheel file itself:
-the framework's maintainers give it to you, or you build it from a clone:
+the framework's maintainers give it to you, or you build it from a framework checkout that has a
+`launcher/` folder. v0.3.2 and earlier do not have one. If your checkout has none, ask the maintainers
+for the wheel. In the checkout:
 
 ```
-git clone https://github.com/striim/striim-testing-framework-utility.git
-cd striim-testing-framework-utility
 python3.12 -m venv .venv
 .venv/bin/pip install "setuptools>=68" wheel packaging pyyaml
 .venv/bin/python tools/release.py --build-wheel --ref HEAD --out-dir dist
@@ -317,8 +317,7 @@ python3.12 -m venv .venv
 
 The last line it prints is the wheel's path,
 `dist/striim_testing_framework_utility-<version>-py3-none-any.whl`. `--ref` takes a tag or a commit
-and builds exactly that, never uncommitted changes. v0.3.2 and earlier have no wheel; the command
-refuses them.
+and builds exactly that, never uncommitted changes.
 
 ### Install it
 
@@ -386,23 +385,27 @@ Then choose one source for Striim:
 A pip-installed `striim-test` never downloads the Striim installers; a clone does. The manifest names
 nine files: the four `striim-*` packages of your release and five drivers. If you do not have them,
 `scripts/live/services/striim/download-dependencies.sh` in a framework clone downloads all nine (about
-6.3 GB) into `images/striim/deps/` beside it. This writes the manifest for a folder that holds them:
+6.3 GB) into `images/striim/deps/` beside it. This writes the manifest into the folder that holds them.
+Run it from your repo and give it that folder:
 
 ```
-cd /path/to/the/nine/files
-python3 - <<'PY'
-import hashlib, json, pathlib
-names = [p for p in pathlib.Path(".").iterdir() if p.name.endswith((".deb", ".gz", ".zip", ".jar"))]
+python3 - /path/to/installers <<'PY'
+import hashlib, json, pathlib, sys
+folder = pathlib.Path(sys.argv[1]).resolve()
+names = [p for p in folder.iterdir() if p.name.endswith((".deb", ".gz", ".zip", ".jar"))]
 def sha256(path):
     with path.open("rb") as f:
         return hashlib.file_digest(f, "sha256").hexdigest()
 doc = {"schemaVersion": 1, "directory": ".", "sha256": {p.name: sha256(p) for p in sorted(names)}}
-pathlib.Path("deps-manifest.json").write_text(json.dumps(doc, indent=2) + "\n")
+manifest = folder / "deps-manifest.json"
+manifest.write_text(json.dumps(doc, indent=2) + "\n")
+print(f"export SLT_STRIIM_DEPS_MANIFEST='{manifest}'")
 PY
 ```
 
-The snippet needs Python 3.11 or later. The first Docker run copies the files (about 5.2 GB) into the
-working copy described below, once per project, framework version and manifest.
+It prints the `export` line to run next. The snippet needs Python 3.11 or later. The first Docker run
+copies the files (about 5.2 GB) into the working copy described below, once per project, framework version
+and manifest.
 
 ### Check and run
 
@@ -484,19 +487,40 @@ match, reinstall the wheel with `--force-reinstall --no-deps`.
 
 ### Clean up and uninstall
 
-`striim-test cleanup` is a **report-only** inventory: it lists what is in the data directory, with
-sizes, and deletes nothing. Its first group holds older repaired copies of the release you run; its second group
-is what you have to check yourself: other releases, folders it does not recognise, copies in use, and
-copies a Docker container still refers to. Before you delete a directory by hand:
+`striim-test cleanup` is a **report-only** inventory: it lists directories in the data directory that may
+be left over, with sizes, and deletes nothing. The first group holds older repaired copies of the release
+you run that it found free and without a container. The second group is what you have to judge yourself:
+other releases, folders it does not recognise, and anything in use, or that a container refers to, or
+that it could not check.
 
-- make sure no virtual environment still uses that framework version, and that nothing in the
-  directory is yours;
-- remove the containers that refer to it with `docker rm` or `docker compose down`. A stopped
-  container still refers to its folder.
+**It does not list the copies your installed release uses now,** nor files and folders directly in the
+data directory that are not releases. So an empty report does not mean the data directory can go.
 
-To remove the framework completely, first stop the services your runs started, since uninstalling
-removes neither containers nor working copies. Use the same Striim settings your runs use, and name each
-service (`docker ps` shows them as `slt-<name>` and `int-<name>`):
+**Before you delete anything by hand,** the directory must pass all of these checks. Repeat them right
+before you delete:
+
+1. No `striim-test` command is running from it (`lease: free` in the report; for a copy the report does
+   not list, no `striim-test` command is running for any project).
+2. No virtual environment, of yours or of anyone else using this data directory, still has that
+   framework version.
+3. Nothing in it is yours: no state, results or files you put there.
+4. No container refers to it, running or stopped. This lists every container's name, state, mounted
+   folders and compose files; look for the directory's path:
+
+   ```
+   docker inspect $(docker ps -aq) --format '{{.Name}} {{.State.Status}} {{range .Mounts}}{{.Source}} {{end}}{{index .Config.Labels "com.docker.compose.project.config_files"}}'
+   ```
+
+If a container does refer to it, find out who uses that service before you touch it. Services are shared:
+a database or Striim that an older version started keeps serving the runs of a newer one, so stopping it
+can break a run that has nothing to do with the old version. When in doubt, keep the directory. Only when
+nobody uses the container, and its data can go, remove it (`docker rm`, or `striim-test service` below).
+
+**To remove the framework completely,** first stop the services your runs started, since uninstalling
+removes neither containers nor working copies. Everyone who runs this framework on the machine shares
+these containers, and a stop deletes the service's data, so do this only when nobody else uses them. Use
+the Striim settings your runs use, and name each service (`docker ps` shows them as `slt-<name>` and
+`int-<name>`):
 
 ```
 striim-test service live --targets gold-targets.yaml stop striim postgres
@@ -505,12 +529,9 @@ striim-test cleanup
 pip uninstall striim-testing-framework-utility
 ```
 
-A stop also deletes the service's data. Everyone who runs this framework on the machine shares these
-containers, so stop them only when nobody else is using them. `stop all` stops every service, those that
-other people or other checkouts started included; use it only when this Docker is yours alone.
-
-Then, once no container and no other project on this machine uses it, delete the `striim-test` data
-directory named above. The Striim Docker image stays until you remove it (`docker image ls`).
+Do not use `stop all` on a shared machine: it stops every service, those that other people or other
+checkouts started included. Then delete the `striim-test` data directory named above, once every directory
+in it has passed the four checks. The Striim Docker image stays until you remove it (`docker image ls`).
 
 ### Need to import or edit the framework?
 
@@ -525,11 +546,14 @@ pip install -e "git+https://github.com/striim/striim-testing-framework-utility.g
 
 ### Known limits (pip wheel mode)
 
-- **One run at a time per project.** A second command for the same project waits 30 seconds for the
-  first to end, then exits 2 and names its process. `STRIIM_TEST_LEASE_TIMEOUT=<seconds>` changes the
-  wait. This holds even for a run that needs no service. For runs side by side, use separate copies of
-  your repo. A runner of yours that closes file descriptors it did not open, or leaves a detached
-  process behind, ends this protection when the runner exits.
+- **One run at a time per working copy.** A second command for the same project waits 30 seconds for the
+  first to end, then exits 2 and names its process, even when it needs no service.
+  `STRIIM_TEST_LEASE_TIMEOUT=<seconds>` changes the wait. A working copy belongs to one project folder,
+  framework release, installer manifest and `SLT_TERADATA_JDBC` value. Two commands that differ in one of
+  these get two working copies and do **not** wait for each other, although both write to the project's
+  `.state/`: do not run them at the same time. For runs side by side, use separate copies of your repo. A
+  runner of yours that closes file descriptors it did not open, or leaves a detached process behind, ends
+  this protection when the runner exits.
 - **Docker mode needs the manifest.** As in a clone, a Striim that already answers at the default
   address is used as it is, and a `STRIIM_URL` added to `.env` during a run can redirect that run.
 - **State stays in the project.** `stateDir` must be `.state`, and no state, record or lock path may
