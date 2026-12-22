@@ -593,7 +593,9 @@ def test_slt_lock_dir_inside_working_copy_or_installed_data_refused(reg_cli, tmp
     symlink_locks.symlink_to(work_dir / "locks")
 
     for bad_lock_dir in (work_dir / "locks", symlink_locks, installed_data / "locks"):
-        env = _clean_sub_env({"XDG_DATA_HOME": str(xdg), "SLT_LOCK_DIR": str(bad_lock_dir)})
+        env = _clean_sub_env({
+            "XDG_DATA_HOME": str(xdg), "SLT_LOCK_DIR": str(bad_lock_dir), "STRIIM_URL": "http://127.0.0.1:9",
+        })
         r = subprocess.run(
             [str(reg_cli), "preflight", "--targets", "gold-targets.yaml", "--teardown"],
             cwd=proj,

@@ -1218,10 +1218,13 @@ def test_cleanup_classification_separates_other_release_active_records_nested_pr
     assert "empty" not in preserve[str(rel_keep)].lower(), preserve[str(rel_keep)]
     assert "no work/" in preserve[str(rel_keep)].lower() or "missing work/" in preserve[str(rel_keep)].lower()
 
-    # Guidance warns about ownership, retiring across all venvs, and rechecking live use.
+    # The output says what it leaves out, and never tells people to remove containers of an old release.
     low = out.lower()
-    assert "ownership" in low
-    assert "virtual environment" in low or "venv" in low
+    assert "not listed: the working copies this release uses now" in low
+    assert "nothing in it is yours" in low
+    assert "virtual environment" in low
+    assert "running or stopped" in low and "services are shared" in low
+    assert "docker compose down" not in low and "docker rm" not in low
     assert "recheck" in low
 
 

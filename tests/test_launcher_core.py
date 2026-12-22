@@ -690,7 +690,7 @@ def test_maintenance_entry_points_dispatch_to_working_copy_modules(tmp_path):
     for argv_in, want_tail in cases:
         rc = cli.launch(
             argv_in,
-            env={"XDG_DATA_HOME": str(xdg)},
+            env={"XDG_DATA_HOME": str(xdg), "STRIIM_URL": "http://127.0.0.1:9"},
             cwd=caller_cwd,
             data_dir=data_dir,
             exec_fn=capture,

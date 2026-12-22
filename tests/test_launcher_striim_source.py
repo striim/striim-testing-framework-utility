@@ -793,9 +793,8 @@ def test_installed_cli_matrix_all_source_states_and_entry_points_zero_downloads(
     """End-to-end through the real installed console script with a durable curl trap on PATH.
     Exercises:
       - No source: doctor (live -> exit 2, integration-only -> exit 0), run live (fails != 0),
-        preflight --tests orders-cdc (fails != 0), preflight --teardown --restart-app-nodes (fails != 0),
-        service live start striim & orders-cdc (fail != 0), list & dry-run & integration run &
-        empty preflight/run (succeed cleanly with zero downloads).
+        preflight and service live (refused with exit 2 before the framework starts), list & dry-run &
+        integration run & empty run (succeed cleanly with zero downloads).
       - Native (unreachable closed port): fails live case / preflight / service / doctor without
         provisioning or downloading.
       - Docker manifest (relative path + shipped driver digests): survives tier cwd change,
@@ -907,14 +906,13 @@ def test_installed_cli_matrix_all_source_states_and_entry_points_zero_downloads(
     )
     assert r_doc_int.returncode == 0, f"stdout:\n{r_doc_int.stdout}\nstderr:\n{r_doc_int.stderr}"
 
-    # 3. list, dry-run, integration run, YAML runner, empty preflight -> all exit 0, zero downloads!
+    # 3. list, dry-run, integration run, YAML runner -> all exit 0, zero downloads!
     for argv in (
         ["list", "--targets", "gold-targets.yaml"],
         ["run", "--dry-run", "--targets", "gold-targets.yaml"],
         ["run", "--tier", "integration", "--suite", "tests/integration", "--case", "test_pure_int", "--targets", "gold-targets.yaml"],
         ["run", "--case", "test_pure_int", "--targets", "gold-targets.yaml"],
         ["run", "--suite", "custom-check", "--targets", "gold-targets.yaml"],
-        ["preflight", "--targets", "gold-targets.yaml", "--tests", "not-a-case"],
     ):
         r = subprocess.run(
             [str(installed_cli), *argv],
@@ -929,23 +927,21 @@ def test_installed_cli_matrix_all_source_states_and_entry_points_zero_downloads(
     )
     assert r_empty.returncode == 5, f"stdout:\n{r_empty.stdout}\nstderr:\n{r_empty.stderr}"
 
-    # 4. Every live provisioning entry point gets past ownership, fails in _resolve_striim with
-    #    guidance on stderr, and NEVER provisions or downloads.
-    for argv in (
-        ["run", "--targets", "gold-targets.yaml", "--case", "integration:orders-cdc"],
-        ["preflight", "--targets", "gold-targets.yaml", "--tests", "integration:orders-cdc"],
-        ["preflight", "--targets", "gold-targets.yaml", "--teardown", "--restart-app-nodes"],
-        ["service", "live", "start", "striim", "--targets", "gold-targets.yaml"],
-        ["service", "live", "start", "integration:orders-cdc", "--targets", "gold-targets.yaml"],
+    # 4. A live run fails in _resolve_striim, preflight and service live are refused by the launcher;
+    #    each says what to set, and none provisions or downloads.
+    for argv, want_rc in (
+        (["run", "--targets", "gold-targets.yaml", "--case", "integration:orders-cdc"], 1),
+        (["preflight", "--targets", "gold-targets.yaml", "--tests", "integration:orders-cdc"], 2),
+        (["preflight", "--targets", "gold-targets.yaml", "--teardown", "--restart-app-nodes"], 2),
+        (["service", "live", "start", "striim", "--targets", "gold-targets.yaml"], 2),
+        (["service", "live", "start", "integration:orders-cdc", "--targets", "gold-targets.yaml"], 2),
     ):
         r = subprocess.run(
             [str(installed_cli), *argv],
             cwd=proj, env=base_env, capture_output=True, text=True, timeout=60,
         )
-        assert r.returncode == 1, f"argv={argv} rc={r.returncode}\nstdout:\n{r.stdout}\nstderr:\n{r.stderr}"
+        assert r.returncode == want_rc, f"argv={argv} rc={r.returncode}\nstdout:\n{r.stdout}\nstderr:\n{r.stderr}"
         assert "STRIIM_URL" in r.stderr and "SLT_STRIIM_DEPS_MANIFEST" in r.stderr
-        if argv[0] != "run":
-            assert "SLT_STRIIM_NATIVE_ONLY=1" in (r.stdout + r.stderr), f"argv={argv}\n{r.stdout}\n{r.stderr}"
         assert not provision_called.exists(), f"argv={argv} reached provisioning"
         assert not trap_marker.exists(), f"argv={argv} triggered curl"
 
@@ -955,6 +951,8 @@ def test_installed_cli_matrix_all_source_states_and_entry_points_zero_downloads(
     for argv, want_codes in (
         (["run", "--targets", "gold-targets.yaml", "--case", "integration:orders-cdc"], (1,)),
         (["preflight", "--targets", "gold-targets.yaml", "--tests", "integration:orders-cdc"], (1,)),
+        (["preflight", "--targets", "gold-targets.yaml", "--tests", "not-a-case"], (0,)),
+        (["service", "live", "start", "integration:orders-cdc", "--targets", "gold-targets.yaml"], (1,)),
         (["service", "live", "start", "striim", "--targets", "gold-targets.yaml"], (1,)),
         (["doctor", "--targets", "gold-targets.yaml"], (3,)),
     ):
@@ -963,6 +961,8 @@ def test_installed_cli_matrix_all_source_states_and_entry_points_zero_downloads(
             cwd=proj, env=native_env, capture_output=True, text=True, timeout=60,
         )
         assert r.returncode in want_codes, f"argv={argv} rc={r.returncode}\nstdout:\n{r.stdout}\nstderr:\n{r.stderr}"
+        if argv[0] in ("preflight", "service") and want_codes == (1,):
+            assert "SLT_STRIIM_NATIVE_ONLY=1" in (r.stdout + r.stderr), f"argv={argv}\n{r.stdout}\n{r.stderr}"
         assert not provision_called.exists()
         assert not trap_marker.exists()
 
@@ -1317,8 +1317,8 @@ def test_no_source_binding_never_adopts_port_9080_and_never_downloads(tmp_path, 
 def test_expanded_case_root_service_start_and_docker_manifest_staging_zero_downloads(
     installed_cli, tmp_path
 ):
-    """1. `suites.live: [tests/live, "$CASE_ROOT"]` with `service live start orders-cdc` in
-          no-source mode fails cleanly without downloading.
+    """1. `suites.live: [tests/live, "$CASE_ROOT"]` with `service live start orders-cdc`
+          finds the case in the expanded root, and with Striim unreachable fails without downloading.
     2. Docker manifest with matching real files stages via the plain clone without downloading."""
     bindir, trap_marker = _make_curl_trap(tmp_path)
     xdg = tmp_path / "xdg"
@@ -1351,14 +1351,14 @@ def test_expanded_case_root_service_start_and_docker_manifest_staging_zero_downl
     r_svc = subprocess.run(
         [str(installed_cli), "service", "live", "start", "orders-cdc", "--targets", "gold-targets.yaml"],
         cwd=p2,
-        env={**base_env, "CASE_ROOT": str(ext_root)},
+        env={**base_env, "CASE_ROOT": str(ext_root), "STRIIM_URL": f"http://127.0.0.1:{_unused_local_port()}"},
         capture_output=True,
         text=True,
         timeout=60,
     )
     assert r_svc.returncode == 1, f"stdout:\n{r_svc.stdout}\nstderr:\n{r_svc.stderr}"
     assert "SLT_STRIIM_NATIVE_ONLY=1" in (r_svc.stdout + r_svc.stderr)
-    assert "STRIIM_URL" in r_svc.stderr and "SLT_STRIIM_DEPS_MANIFEST" in r_svc.stderr
+    assert "unknown target" not in r_svc.stderr
     assert not trap_marker.exists()
 
     # Plain clone ensure_deps with a valid launcher-checked manifest stages without calling downloader.
@@ -1395,8 +1395,8 @@ def test_expanded_case_root_service_start_and_docker_manifest_staging_zero_downl
 @pytest.mark.git_checkout
 def test_no_source_sentinel_never_reaches_http_adapter_with_proxy_set(installed_cli, tmp_path):
     """With no Striim source and HTTP_PROXY/HTTPS_PROXY set (and NO_PROXY unset):
-    - requests.adapters.HTTPAdapter.send is NEVER called for service live start striim (exit 1),
-      preflight (exit 1), live run (exit 1), doctor (exit 2), or integration run (exit 0);
+    - requests.adapters.HTTPAdapter.send is NEVER called for service live start striim (exit 2),
+      preflight (exit 2), live run (exit 1), doctor (exit 2), or integration run (exit 0);
     - a positive control confirms the sitecustomize adapter hook is active in the child."""
     proj = tmp_path / "proj-proxy"
     shutil.copytree(REPO / "templates" / "consumer-repo", proj)
@@ -1463,8 +1463,8 @@ def test_no_source_sentinel_never_reaches_http_adapter_with_proxy_set(installed_
 
     # Now drive every no-source command through the real installed CLI under HTTP_PROXY/HTTPS_PROXY.
     cases = (
-        (["service", "live", "start", "striim", "--targets", "gold-targets.yaml"], 1),
-        (["preflight", "--targets", "gold-targets.yaml", "--tests", "orders-cdc"], 1),
+        (["service", "live", "start", "striim", "--targets", "gold-targets.yaml"], 2),
+        (["preflight", "--targets", "gold-targets.yaml", "--tests", "orders-cdc"], 2),
         (["run", "--tier", "live", "--targets", "gold-targets.yaml"], 1),
         (["doctor", "--targets", "gold-targets.yaml"], 2),
         (["run", "--tier", "integration", "--targets", "gold-targets.yaml"], 0),

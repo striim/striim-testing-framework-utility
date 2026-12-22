@@ -423,7 +423,9 @@ def test_real_wheel_maintenance_entry_points_run_inside_working_copy(installed_c
     shutil.copytree(REPO / "templates" / "consumer-repo", proj)
     xdg = tmp_path / "xdg"
     locks = tmp_path / "locks"
-    env = _clean_sub_env({"XDG_DATA_HOME": str(xdg), "SLT_LOCK_DIR": str(locks)})
+    env = _clean_sub_env({
+        "XDG_DATA_HOME": str(xdg), "SLT_LOCK_DIR": str(locks), "STRIIM_URL": "http://127.0.0.1:9",
+    })
 
     # Bad target name proves livetest.cli / inttest.cli actually executed from the working copy.
     r_live = subprocess.run(
@@ -476,7 +478,7 @@ def test_real_wheel_maintenance_entry_points_run_inside_working_copy(installed_c
     r_restart = subprocess.run(
         [str(installed_cli), "preflight", "--targets", "gold-targets.yaml", "--restart-app-nodes"],
         cwd=proj,
-        env={**env, "STRIIM_URL": "http://127.0.0.1:9"},
+        env=env,
         capture_output=True,
         text=True,
         timeout=30,
