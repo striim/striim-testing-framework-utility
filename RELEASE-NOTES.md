@@ -5,6 +5,17 @@ the last release; the release makes it that version's entry.
 
 ## Unreleased
 
+**New features**
+
+- **The `striim-test` command can be installed from a wheel.** A team whose tests are in its own
+  repository no longer needs a framework checkout next to it. The wheel carries the framework and
+  runs it from a verified working copy per project, exactly as a clone runs. Striim comes from
+  `STRIIM_URL`, or in Docker mode from installers you list in `SLT_STRIIM_DEPS_MANIFEST`; the wheel
+  contains and downloads none. New commands: `striim-test service`, `ledger`, `preflight`, `repair`
+  and `cleanup` (report-only). Maintainers build the wheel with `tools/release.py --build-wheel`. It
+  is not on PyPI. Clones and `pip install -e` work as before. The guide is
+  docs/SET-UP-YOUR-OWN-REPO.md, "Install with pip".
+
 **Breaking changes and changed behaviour**
 
 - **Misspelt or unknown keys in an assertion spec are refused at load.** This covers keys inside

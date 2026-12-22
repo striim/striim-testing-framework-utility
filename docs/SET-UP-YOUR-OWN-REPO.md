@@ -8,6 +8,10 @@ version you choose. At the end of this page you have:
 - one command that sets the framework up the same way on any machine or CI runner;
 - a working test to start from.
 
+There are two ways to get the framework: a checkout next to your repo (steps 1 to 6), or a wheel that
+you install with pip ([Install with pip](#install-with-pip)). The wheel needs no checkout; the
+checkout also lets your own Python import the framework.
+
 You use the framework as it is: you never change its code. If you find a bug in it, report it as
 an issue on the framework's repository.
 
@@ -286,6 +290,289 @@ Size the CPU caps so every concurrent node fits the license's CPU count (three t
 four CPUs per node request 24), and leave memory for every node, the service containers and the
 host; the heap (`MEM_MAX`) must fit below the container limit (`MEM_LIMIT`).
 
+## Install with pip
+
+Instead of keeping a framework checkout next to your repo with `scripts/sync-framework.py`, you can
+install the `striim-test` command from a wheel: one file that carries the framework. Use one route
+per repo. With this one, `framework.pin` and `scripts/sync-framework.py` have no effect, so delete
+them from your copy of the template.
+
+**What you need:** Linux or macOS (Windows only through WSL 2), Python 3.12 or later, Docker for the
+services your tests require, and Striim: your own server, or its installers and your license for
+Docker mode. The wheel contains no Striim software and no samples.
+
+### Get the wheel
+
+**The package is not on PyPI.** `pip install striim-testing-framework-utility` finds nothing today, and
+would install somebody else's code if that name were ever taken there. Install the wheel file itself:
+the framework's maintainers give it to you, or you build it from a framework checkout that has a
+`launcher/` folder. v0.3.2 and earlier do not have one. If your checkout has none, ask the maintainers
+for the wheel. In the checkout:
+
+```
+python3.12 -m venv .venv
+.venv/bin/pip install "setuptools>=68" wheel packaging pyyaml
+.venv/bin/python tools/release.py --build-wheel --ref HEAD --out-dir dist
+```
+
+The last line it prints is the wheel's path,
+`dist/striim_testing_framework_utility-<version>-py3-none-any.whl`. `--ref` takes a tag or a commit
+and builds exactly that, never uncommitted changes.
+
+### Install it
+
+In your own repo, started from the template (step 1 above):
+
+```
+python3.12 -m venv .venv
+. .venv/bin/activate
+pip install /path/to/striim_testing_framework_utility-<version>-py3-none-any.whl
+striim-test --version
+test -f .env || cp .env.example .env   # keeps a .env you already have
+```
+
+Use a new venv, not one that already has the framework installed with `pip install -e`: both are the
+same package to pip, so one replaces the other. pip downloads the Python dependencies (database
+drivers, Google Cloud and Kafka clients, pytest) from your package index. For the optional extras, add
+them after the file name: `pip install "/path/to/<wheel>.whl[teradata]"` or `[ui]`.
+
+Keep the wheel, or its exact version and where it came from, with your repo, so every machine and CI
+runner installs the same one.
+
+**Without internet access,** collect the wheel and its dependencies once on a connected machine with
+the same operating system, processor type and Python version, copy the folder over and install from it:
+
+```
+# connected machine
+python3.12 -m pip download -d wheelhouse /path/to/striim_testing_framework_utility-<version>-py3-none-any.whl
+
+# offline machine, in your repo, with its venv active
+pip install --no-index --find-links wheelhouse striim-testing-framework-utility
+```
+
+**From a private package index,** upload the wheel there and name only that index. It must also serve
+the dependencies:
+
+```
+pip install --index-url https://<your-index>/simple "striim-testing-framework-utility==<version>"
+```
+
+Do not use `--extra-index-url` for this: pip then also looks on PyPI and takes whichever has the
+higher version.
+
+### Configure `.env` and Striim
+
+Live runs require the ownership settings, which the template's `.env.example` already has:
+
+```
+SLT_INFRA_OWNERSHIP=shared
+SLT_KEEP_SERVICES=1
+```
+
+Then choose one source for Striim:
+
+- **Native mode (your own Striim server):** set `STRIIM_URL`, `STRIIM_USER` and `STRIIM_PASS` in
+  your repo's `.env`.
+- **Docker mode:** export the path of a manifest of the Striim installers **in your shell** (it is
+  refused in `.env`), and your license settings (`COMPANY_NAME`, `CLUSTER_NAME`, `PRODUCT_KEY`,
+  `LICENCE_KEY`) in your shell or `machine.env`
+  ([RUN-YOUR-FIRST-TEST.md](RUN-YOUR-FIRST-TEST.md#3b-docker-mode)):
+
+  ```bash
+  export SLT_STRIIM_DEPS_MANIFEST=/path/to/deps-manifest.json
+  ```
+
+A pip-installed `striim-test` never downloads the Striim installers; a clone does. The manifest names
+nine files: the four `striim-*` packages of your release and five drivers. If you do not have them,
+`scripts/live/services/striim/download-dependencies.sh` in a framework clone downloads all nine (about
+6.3 GB) into `images/striim/deps/` beside it. This writes the manifest into the folder that holds them.
+Run it from your repo and give it that folder:
+
+```
+python3 - /path/to/installers <<'PY'
+import hashlib, json, pathlib, sys
+folder = pathlib.Path(sys.argv[1]).resolve()
+names = [p for p in folder.iterdir() if p.name.endswith((".deb", ".gz", ".zip", ".jar"))]
+def sha256(path):
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+doc = {"schemaVersion": 1, "directory": ".", "sha256": {p.name: sha256(p) for p in sorted(names)}}
+manifest = folder / "deps-manifest.json"
+manifest.write_text(json.dumps(doc, indent=2) + "\n")
+print(f"export SLT_STRIIM_DEPS_MANIFEST='{manifest}'")
+PY
+```
+
+It prints the `export` line to run next. The snippet needs Python 3.11 or later. The first Docker run
+copies the files (about 5.2 GB) into the working copy described below, once per project, framework version
+and manifest.
+
+### Check and run
+
+Every project command needs `--targets` (or `GOLD_TARGETS`) naming your `gold-targets.yaml`, which must
+contain the line `stateDir: .state` exactly, as the template's does:
+
+```
+striim-test doctor --targets gold-targets.yaml
+striim-test list --targets gold-targets.yaml
+striim-test run --targets gold-targets.yaml
+```
+
+The first launch unpacks the framework into a working copy for this project, checks every file, and
+runs the framework from there exactly as a clone would run. Later launches check it again and reuse it.
+Working copies live under:
+
+- Linux: `${XDG_DATA_HOME:-~/.local/share}/striim-test/<version>+<digest>/work/`
+- macOS: `~/Library/Application Support/striim-test/<version>+<digest>/work/`
+
+Your tests, settings, run directories (`.state/`) and case records (`.local-evidence/`) stay in your
+repo.
+
+Where these docs or a message give a `python -m` command for a clone, use the pip form. A setting in
+front of the command, such as `SLT_STACK_PREFIX=a`, stays in front:
+
+| In a clone | With pip |
+|---|---|
+| `python -m livetest.cli start postgres` | `striim-test service live --targets gold-targets.yaml start postgres` |
+| `python -m inttest.cli stop postgres` | `striim-test service integration --targets gold-targets.yaml stop postgres` |
+| `python -m livetest.ownership replay <ledger>` | `striim-test ledger replay --targets gold-targets.yaml <ledger>` |
+| `python -m livetest.preflight --restart-app-nodes` | `striim-test preflight --targets gold-targets.yaml --restart-app-nodes` |
+
+`service live` and `preflight` refuse (exit 2) when no Striim source is set, because they find out who is
+using the shared containers by the Striim address. Use the same setting as your runs; in Docker mode, export
+`SLT_STRIIM_DEPS_MANIFEST` in the shell you stop services from too. `service live ... start` and `preflight`
+also read the ownership settings from your shell, not from `.env`, as the clone's commands do. Export them
+first:
+
+```
+export SLT_INFRA_OWNERSHIP=shared SLT_KEEP_SERVICES=1
+```
+
+`striim-test --help` lists the commands and `striim-test <command> --help` explains one.
+
+**In CI,** install the wheel instead of running the sync script; the rest of
+[Run it in CI](#run-it-in-ci) applies as it is:
+
+```
+python3.12 -m venv .venv
+.venv/bin/pip install /path/to/striim_testing_framework_utility-<version>-py3-none-any.whl
+test -f .env || cp .env.example .env
+.venv/bin/striim-test run --targets gold-targets.yaml
+```
+
+### Upgrade
+
+```
+pip install /path/to/striim_testing_framework_utility-<new version>-py3-none-any.whl
+striim-test doctor --targets gold-targets.yaml
+striim-test run --targets gold-targets.yaml
+```
+
+Read [UPGRADING.md](UPGRADING.md) first. Two builds from different commits can carry the same version
+number, and pip then keeps the one you have; add `--force-reinstall --no-deps` to replace it.
+
+Each release unpacks beside the older ones, so going back is installing the older wheel again. Your
+repo is not touched. Docker mode copies the Striim installers again for the new release.
+
+### Repair
+
+If a file in the working copy was edited or lost, `striim-test` refuses to run (exit 2) and names this
+command:
+
+```
+striim-test repair --targets gold-targets.yaml
+striim-test repair --fetch            # for the working copy `striim-test fetch` uses
+```
+
+It builds a fresh copy beside the old one and uses it from then on. It never edits the old copy, and
+never touches `.state/` or `.local-evidence/`. If the message says the *installed* package does not
+match, reinstall the wheel with `--force-reinstall --no-deps`.
+
+### Clean up and uninstall
+
+`striim-test cleanup` is a **report-only** inventory: it lists directories in the data directory that may
+be left over, with sizes, and deletes nothing. The first group holds older repaired copies of the release
+you run that it found free and without a container. The second group is what you have to judge yourself:
+other releases, folders it does not recognise, and anything in use, or that a container refers to, or
+that it could not check.
+
+**It does not list the copies your installed release uses now,** nor files and folders directly in the
+data directory that are not releases. So an empty report does not mean the data directory can go.
+
+**Before you delete anything by hand,** the directory must pass all of these checks. Repeat them right
+before you delete:
+
+1. No `striim-test` command is running from it (`lease: free` in the report; for a copy the report does
+   not list, no `striim-test` command is running for any project).
+2. No virtual environment, of yours or of anyone else using this data directory, still has that
+   framework version.
+3. Nothing in it is yours: no state, results or files you put there.
+4. No container refers to it, running or stopped. This lists every container's name, state, mounted
+   folders and compose files; look for the directory's path:
+
+   ```
+   docker inspect $(docker ps -aq) --format '{{.Name}} {{.State.Status}} {{range .Mounts}}{{.Source}} {{end}}{{index .Config.Labels "com.docker.compose.project.config_files"}}'
+   ```
+
+If a container does refer to it, find out who uses that service before you touch it. Services are shared:
+a database or Striim that an older version started keeps serving the runs of a newer one, so stopping it
+can break a run that has nothing to do with the old version. When in doubt, keep the directory. Only when
+nobody uses the container, and its data can go, remove it (`docker rm`, or `striim-test service` below).
+
+**To remove the framework completely,** first stop the services your runs started, since uninstalling
+removes neither containers nor working copies. Everyone who runs this framework on the machine shares
+these containers, and a stop deletes the service's data, so do this only when nobody else uses them. Use
+the Striim settings your runs use, and name each service (`docker ps` shows them as `slt-<name>` and
+`int-<name>`):
+
+```
+striim-test service live --targets gold-targets.yaml stop striim postgres
+striim-test service integration --targets gold-targets.yaml stop postgres
+striim-test cleanup
+pip uninstall striim-testing-framework-utility
+```
+
+Do not use `stop all` on a shared machine: it stops every service, those that other people or other
+checkouts started included. Then delete the `striim-test` data directory named above, once every directory
+in it has passed the four checks. The Striim Docker image stays until you remove it (`docker image ls`).
+
+### Need to import or edit the framework?
+
+The wheel gives you the command, not the Python packages: `import livetest` or `import inttest` fails
+in your own scripts. They can be imported only in what `striim-test` itself starts, such as a pytest
+file in your integration suite. For anything else, or to edit the framework, use the editable install
+in a separate venv:
+
+```
+pip install -e "git+https://github.com/striim/striim-testing-framework-utility.git@<tag>#egg=striim-testing-framework-utility"
+```
+
+### Known limits (pip wheel mode)
+
+- **One run at a time per working copy.** A second command for the same project waits 30 seconds for the
+  first to end, then exits 2 and names its process, even when it needs no service.
+  `STRIIM_TEST_LEASE_TIMEOUT=<seconds>` changes the wait. A working copy belongs to one project folder,
+  framework release, installer manifest and `SLT_TERADATA_JDBC` value. Two commands that differ in one of
+  these get two working copies and do **not** wait for each other, although both write to the project's
+  `.state/`: do not run them at the same time. For runs side by side, use separate copies of your repo. A
+  runner of yours that closes file descriptors it did not open, or leaves a detached process behind, ends
+  this protection when the runner exits.
+- **Docker mode needs the manifest.** As in a clone, a Striim that already answers at the default
+  address is used as it is, and a `STRIIM_URL` added to `.env` during a run can redirect that run.
+- **State stays in the project.** `stateDir` must be `.state`, and no state, record or lock path may
+  lie inside the launcher's data directory.
+- **Paths outside the working copy are yours.** `SLT_SERVICES_DIR` and `servicesRoots` behave as in a
+  clone.
+- **What has been tested.** Installing, unpacking, `list`, `doctor`, dry runs, repair and cleanup, on Linux
+  and on a Mac (Apple Silicon); integration runs without a service, on Linux. Two live cases, a Postgres
+  initial load and a Postgres CDC case, on the Mac only: in Docker mode, including the first image build and
+  cluster start, and through `STRIIM_URL` against a Striim 5.4.2 cluster that was already running. No live
+  case has been run from the wheel on Linux yet, or against a Striim installed outside Docker. Windows is
+  refused (exit 2); use WSL 2, which is untested.
+
+Error messages and their fixes are in
+[TROUBLESHOOTING.md](TROUBLESHOOTING.md#pip-installed-striim-test).
+
 ## Without the template
 
 **A worked consumer repo inside this checkout:** [examples/acme-retail](../examples/acme-retail/README.md)
@@ -304,6 +591,6 @@ To try the framework against your tests quickly, without a repo of your own:
   shell, the `.env` is read from that folder instead of the clone.
 - **At a tag, by hand:**
   `git clone --depth 1 --branch <tag> https://github.com/striim/striim-testing-framework-utility.git`
-  next to your repo, then `pip install -e` it into your venv. This also assumes the maintainers tag
-  releases. A plain `pip install` of the package is not enough: the services, compose files and
-  Java harness are not part of the Python package.
+  next to your repo, then `pip install -e` it into your venv (or use the editable git one-liner
+  above). `pip install` of the source tree without `-e` is not enough: it leaves out the services,
+  compose files and Java harness. The [wheel](#install-with-pip) carries them.

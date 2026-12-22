@@ -82,7 +82,7 @@ Browse the [documentation catalog](CATALOG.md) for every guide, grouped by audie
 | see it work | [RUN-YOUR-FIRST-TEST.md](RUN-YOUR-FIRST-TEST.md) |
 | test your own app | [WRITING-TESTS.md](WRITING-TESTS.md), then [TEST-YAML.md](TEST-YAML.md) as a reference |
 | write, tune or review the TQL itself | [tql/README.md](tql/README.md) |
-| keep tests in your own repo | [SET-UP-YOUR-OWN-REPO.md](SET-UP-YOUR-OWN-REPO.md) |
+| keep tests in your own repo, or install with pip | [SET-UP-YOUR-OWN-REPO.md](SET-UP-YOUR-OWN-REPO.md) |
 | use your own databases, or add one | [SERVICES.md](SERVICES.md), [YOUR-OWN-SERVICES.md](YOUR-OWN-SERVICES.md) |
 | test an Open Processor or UDF | [TESTING-YOUR-JAVA.md](TESTING-YOUR-JAVA.md), [INTEGRATION-TESTS.md](INTEGRATION-TESTS.md) |
 | run your tests against a patched Striim jar | [TRYOUT-JARS.md](TRYOUT-JARS.md) |

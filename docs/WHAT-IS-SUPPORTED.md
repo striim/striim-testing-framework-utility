@@ -24,6 +24,12 @@ hermetic coverage, with no live qualification recorded here.
 | **Docker mode**: the framework builds a Striim image and starts a cluster (`STRIIM_URL` unset) | **tested**: the original qualification set on the Linux host, serially and with `--parallel`; sample 01 on the Mac | two Striim nodes and an agent. The first run downloads 6.3 GB and builds a 22 GB image |
 | **Native mode**: your own Striim at `STRIIM_URL` | **tested**: the original qualification set but 03 (which needs Docker mode), on the Linux host, against a native 5.4.2 install | the differences are below |
 
+Both modes also exist for a `striim-test` installed from the wheel
+([SET-UP-YOUR-OWN-REPO.md](SET-UP-YOUR-OWN-REPO.md#install-with-pip)), which runs the same framework
+code. That route is **tested** on the Mac with two live Postgres cases: in Docker mode, first image build
+included, and through `STRIIM_URL` against a running Striim 5.4.2 cluster. On Linux only its install,
+checks and dry runs have been tested.
+
 What differs in native mode:
 
 | | Docker mode | Native mode |

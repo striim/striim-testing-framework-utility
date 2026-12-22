@@ -55,6 +55,35 @@ either the same way.
 | skipped: `provisioned cluster did not become reachable in time` (exit 3) | the Docker cluster did not start | read `cluster-logs/` in the run directory; check the two rows above |
 | `PathConfigError: KEY='…' … does not exist` | a path setting names a folder that is not there | fix it, or unset it to use the default |
 
+## Pip-installed `striim-test`
+
+For a `striim-test` installed from the wheel
+([SET-UP-YOUR-OWN-REPO.md](SET-UP-YOUR-OWN-REPO.md#install-with-pip)). Its own refusals exit 2 and start
+with `striim-test: error:`.
+
+| You see | Why | Fix |
+|---|---|---|
+| pip: `No matching distribution found for striim-testing-framework-utility` | the package is not on PyPI | install the wheel file: `pip install /path/to/<wheel>.whl` |
+| pip: `… is already installed with the same version as the provided wheel` | two builds carry the same version number | add `--force-reinstall --no-deps` |
+| pip offline: `No matching distribution found for` a dependency | the wheel folder was made for another Python version, processor or operating system | make it again on a machine like this one |
+| `--targets <path> or GOLD_TARGETS is required` | the launcher has no suites of its own to fall back to | pass `--targets gold-targets.yaml` |
+| ``must set `stateDir: .state` literally`` | the project manifest has another state folder, or none | put `stateDir: .state` in `gold-targets.yaml` |
+| `no Striim source configured` | neither source is set, so live cases cannot run | set `STRIIM_URL` in `.env`, or export `SLT_STRIIM_DEPS_MANIFEST` in your shell |
+| `STRIIM_URL='disabled://…'` in a check or a failure | the same: this is the address the launcher sets when there is no source | the same |
+| `contradictory Striim settings` | native and Docker settings are both set | keep one: unset `SLT_STRIIM_DEPS_MANIFEST`, or remove `STRIIM_URL` from your shell and `.env` |
+| `SLT_STRIIM_DEPS_MANIFEST is set in …` | it is a shell-only setting | remove it from the file and export it |
+| `missing required third-party driver`, or `digest mismatch for third-party driver` | the manifest lacks one of the five drivers, or lists another version of it | use the file names and versions in [RUN-YOUR-FIRST-TEST.md](RUN-YOUR-FIRST-TEST.md#3b-docker-mode) |
+| `working copy … is busy: exclusive lease … (held by pid …)` | another command for this project is still running | wait for it, or raise `STRIIM_TEST_LEASE_TIMEOUT` (seconds, default 30) |
+| `working copy integrity mismatch` | a framework file in the working copy was changed or lost | `striim-test repair --targets gold-targets.yaml` |
+| `installed payload digest mismatch` | the installed package itself is damaged | reinstall the wheel with `--force-reinstall --no-deps` |
+| `conflicting SLT_FRAMEWORK_HOME` | the shell or `.env` still points at a framework checkout | remove `SLT_FRAMEWORK_HOME` |
+| `needs the Striim setting your runs use` from `striim-test service live` or `preflight` | without it, they cannot see whether another run uses the shared containers | set `STRIIM_URL`, or export `SLT_STRIIM_DEPS_MANIFEST` in this shell |
+| `live runs must declare infrastructure ownership` from `striim-test service` or `preflight` | these two read the ownership settings from the shell, not from `.env` | `export SLT_INFRA_OWNERSHIP=shared SLT_KEEP_SERVICES=1` |
+| `must not point inside the launcher working copy or installed package data` | a state, record or lock path lies in the launcher's data directory | point it somewhere else |
+| `ModuleNotFoundError: No module named 'livetest'` (or `inttest`) in your own script | the wheel installs the command, not those packages | run the script in a venv with the [editable install](SET-UP-YOUR-OWN-REPO.md#need-to-import-or-edit-the-framework) |
+
+The Python snippets further down this page import `livetest`, so they need the editable install too.
+
 ## Selecting cases
 
 | You see | Why | Fix |

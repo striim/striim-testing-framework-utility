@@ -7,6 +7,27 @@ Review the changes below before reusing services started by an older framework.
 What `main` has changed since v0.3.2. Each heading is something to check before moving your pin
 past it. [RELEASE-NOTES.md](../RELEASE-NOTES.md) lists every change.
 
+### Upgrading a pip-installed `striim-test`
+
+Install the new wheel file over the old one in the same virtual environment, then run
+`striim-test doctor --targets gold-targets.yaml`. The package is not on PyPI, so `pip install --upgrade
+striim-testing-framework-utility` finds nothing. The steps are in
+[SET-UP-YOUR-OWN-REPO.md](SET-UP-YOUR-OWN-REPO.md#upgrade).
+
+- Each release unpacks into its own directory on the first launch and leaves older ones alone, so
+  containers that still refer to an older one keep working. Docker mode copies the Striim installers
+  again (about 5.2 GB).
+- Nothing removes an old release for you: `striim-test cleanup` is a report-only inventory. Keep an old
+  release's directory while any virtual environment uses that version or any container, stopped ones
+  included, refers to it. Do not remove such a container just because nobody has the old version installed
+  any more: a shared Striim or database that the old version started may be serving runs of the new one.
+  Go through the checks in
+  [SET-UP-YOUR-OWN-REPO.md](SET-UP-YOUR-OWN-REPO.md#clean-up-and-uninstall) before you delete anything,
+  ownership of the contents included.
+- Moving from a checkout to the wheel: make a new virtual environment, and delete `framework.pin` and
+  `scripts/sync-framework.py` from your repo. An editable install (`pip install -e`) is unaffected by
+  all of this.
+
 ### Unknown keys in assertion specs (breaking)
 
 A misspelt or unknown key inside an `assert:` spec (`data`, `diff`, `file`, `gcs`, `json`) or in

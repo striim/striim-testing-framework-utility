@@ -22,6 +22,7 @@ import os
 import re
 import shlex
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -244,7 +245,31 @@ def check_perf_layout(project) -> None:
                                f"({integ or 'not declared'})")
 
 
+_LEASE_FD_ENV = "_STRIIM_TEST_LEASE_FD"
+
+
+def _lease_pass_fds(env=None) -> tuple[int, ...]:
+    """Return ``(fd,)`` when ``_STRIIM_TEST_LEASE_FD`` names an open regular file descriptor.
+
+    In a clone the variable is unset and this returns ``()`` (no-op). When set to an invalid,
+    closed, or non-regular descriptor, fail with ``CliError(CONFIG, ...)`` rather than running
+    unlocked.
+    """
+    src = os.environ if env is None else env
+    raw = (src.get(_LEASE_FD_ENV) or "").strip()
+    if not raw:
+        return ()
+    try:
+        fd = int(raw)
+        if fd < 3 or not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("not an open regular file descriptor")
+    except (ValueError, OverflowError, OSError) as exc:
+        raise CliError(CONFIG, f"invalid {_LEASE_FD_ENV}={raw!r}: {exc}") from exc
+    return (fd,)
+
+
 def _prepare(args, origins):
+    _lease_pass_fds()
     project = project_io.load(args.targets)
     runners = project_io.load_runners(project)
     for tier, p in sorted(project.suites.items()):
@@ -529,6 +554,9 @@ def run_tier_process(argv, label: str, cancel_wait: float | None = None, **popen
     SIGTERM to the group, ``TIER_STOP_WAIT_S``, then SIGKILL. However it ends, nothing of the tier's
     group is left running."""
     cancel_wait = TIER_CANCEL_WAIT_S if cancel_wait is None else cancel_wait
+    lease_fds = _lease_pass_fds()
+    if lease_fds:
+        popen_kw = {**popen_kw, "pass_fds": (*popen_kw.get("pass_fds", ()), *lease_fds)}
     caught = []
 
     def on_signal(sig, frame):

@@ -39,6 +39,48 @@ striim-test run samples/live/01-plain-replication
 Exit code 0 means it passed. [docs/RUN-YOUR-FIRST-TEST.md](docs/RUN-YOUR-FIRST-TEST.md) has every
 step in detail, with the output to expect and what to do when something fails.
 
+## Install with pip (your own test repo)
+
+If your tests live in a repository of your own, with a `gold-targets.yaml` that sets
+`stateDir: .state`, you can install the `striim-test` command from a wheel instead of keeping a
+framework checkout next to it. The package is **not on PyPI**: install the wheel file, which the
+maintainers give you or you
+[build](docs/SET-UP-YOUR-OWN-REPO.md#get-the-wheel).
+
+```
+python3.12 -m venv .venv && . .venv/bin/activate     # Python 3.12 or later
+pip install /path/to/striim_testing_framework_utility-<version>-py3-none-any.whl
+test -f .env || cp .env.example .env                 # keeps a .env you already have
+```
+
+Keep `SLT_INFRA_OWNERSHIP=shared` and `SLT_KEEP_SERVICES=1` in `.env`, and choose where Striim comes
+from. The wheel contains no Striim software and never downloads any:
+
+- **Your own Striim server (native mode):** set `STRIIM_URL`, `STRIIM_USER` and `STRIIM_PASS` in `.env`.
+- **Docker mode:** export `SLT_STRIIM_DEPS_MANIFEST=/path/to/deps-manifest.json` and your license
+  settings in your shell
+  ([what the manifest holds](docs/SET-UP-YOUR-OWN-REPO.md#configure-env-and-striim)).
+
+```
+striim-test doctor --targets gold-targets.yaml
+striim-test run --targets gold-targets.yaml
+```
+
+The first launch unpacks the framework into a working copy in your user data directory; later launches
+check it and reuse it. `striim-test repair --targets gold-targets.yaml` replaces a damaged working copy. `striim-test cleanup` is a
+report-only inventory of that directory: it deletes nothing.
+
+Main limits: one run at a time per working copy (a runner of yours that leaves a detached process behind
+ends that protection), no `import livetest` or `import inttest` from your own scripts, and no native
+Windows. To import or edit the framework, use the editable install instead:
+
+```
+pip install -e "git+https://github.com/striim/striim-testing-framework-utility.git@<tag>#egg=striim-testing-framework-utility"
+```
+
+[SET-UP-YOUR-OWN-REPO.md](docs/SET-UP-YOUR-OWN-REPO.md#install-with-pip) is the full guide: offline and
+private-index installs, CI, upgrade, repair, uninstall and every limit.
+
 ## The samples
 
 | Sample | Shows | Prerequisites |
@@ -122,6 +164,7 @@ also covers running against your own Striim server.
 - `scripts/cli`: the `striim-test` command (`run`, `list`, `doctor`, `fetch`).
 - `scripts/live`: the live test engine (`livetest`), its services and its own regression tests.
 - `scripts/integration`: the integration test engine (`inttest`).
+- `launcher/`: the `striim-test` command that the wheel installs.
 - `tools/python/striim_api.py`: the Striim REST client both engines use.
 - `docs/`: these docs.
 - `examples/`: a worked example of a consumer repo (Acme Retail).

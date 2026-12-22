@@ -81,3 +81,30 @@ def _hermetic_env(monkeypatch, _hermetic_lock_dir):
     # Docker free space: doctor and the build gate would otherwise ask the real daemon.
     from livetest import docker_disk
     monkeypatch.setattr(docker_disk, "vm_free_bytes", lambda run=None: (None, "hermetic test"))
+
+
+@pytest.fixture(autouse=True)
+def macos_data_dir(request):
+    """On macOS the pip launcher keeps its data under ``$HOME`` and ignores ``XDG_DATA_HOME``, which
+    the launcher tests isolate themselves with. Give each of them a private ``HOME`` whose
+    ``Library/Application Support`` links to the test's ``xdg`` folder, so none writes to the user's
+    own. A test that names its folder otherwise passes it to this and uses the path it returns.
+    Elsewhere it changes nothing and returns the folder as it is."""
+    if sys.platform != "darwin" or not request.module.__name__.startswith("test_launcher_"):
+        yield lambda data_home: data_home
+        return
+    tmp_path = request.getfixturevalue("tmp_path")
+    link = tmp_path / "mac-home" / "Library" / "Application Support"
+    link.parent.mkdir(parents=True)
+
+    def use(data_home: Path) -> Path:
+        data_home.mkdir(exist_ok=True)
+        link.unlink(missing_ok=True)
+        link.symlink_to(data_home)
+        return link
+
+    use(tmp_path / "xdg")
+    # Its own patcher: a test's monkeypatch.undo() must not bring the real HOME back.
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("HOME", str(tmp_path / "mac-home"))
+        yield use
