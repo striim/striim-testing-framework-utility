@@ -1,7 +1,7 @@
 """Phase 3 hermetic tests: side-by-side upgrades, repair, report-only cleanup, macOS layout,
 project-binding cross-release protection, CI, and docs.
 
-macOS path layout logic is unit-tested on Linux here; the real macOS leg is not run (no test Mac).
+macOS path layout logic is unit-tested on every platform here; CI runs on Linux only.
 """
 from __future__ import annotations
 
@@ -838,7 +838,7 @@ def test_repair_refuses_missing_targets_unknown_flags_and_symlinked_ancestors(tm
 
     outside = tmp_path / "outside"
     outside.mkdir()
-    xdg.mkdir(parents=True)
+    xdg.mkdir(parents=True, exist_ok=True)
     (xdg / "striim-test").symlink_to(outside)
     with pytest.raises(errors.LauncherError, match="symlink"):
         cli.launch(
@@ -1646,10 +1646,10 @@ def test_cleanup_report_only_symlink_dotdot_xdg_matches_canonical_docker_bind(tm
     assert _lstat_snapshot(real_xdg) == snap_before
 
 
-# --- 5. macOS layout (unit-tested on Linux) & native Windows refusal ------------------------
+# --- 5. macOS layout (unit-tested on every platform) & native Windows refusal ------------------------
 
 def test_macos_layout_paths_with_spaces_repair_and_cleanup_on_linux(tmp_path, capsys):
-    """macOS path logic unit-tested on Linux (real macOS leg not run — no test Mac)."""
+    """macOS path logic, unit-tested on every platform."""
     b_dir = _make_bundle(tmp_path / "bundle", version="0.3.2", git_sha="a" * 40)
     fake_home = tmp_path / "Users" / "Jane Doe"
     proj = tmp_path / "My Project"
@@ -1924,7 +1924,7 @@ def test_documented_manifest_snippet_makes_a_manifest_the_launcher_accepts(tmp_p
 
 
 @pytest.mark.git_checkout
-def test_installed_wheel_repair_and_report_only_cleanup_end_to_end(tmp_path):
+def test_installed_wheel_repair_and_report_only_cleanup_end_to_end(tmp_path, macos_data_dir):
     """End-to-end subprocess test through the real wheel-installed ``striim-test`` console script."""
     out_dir = tmp_path / "dist"
     wheel = release.build_wheel(REPO, ref="HEAD", out_dir=out_dir, python=sys.executable)
@@ -1932,7 +1932,7 @@ def test_installed_wheel_repair_and_report_only_cleanup_end_to_end(tmp_path):
     script = _install_wheel_offline_venv(wheel, venv_dir)
     consumer = tmp_path / "consumer repo"
     shutil.copytree(REPO / "templates" / "consumer-repo", consumer)
-    xdg = tmp_path / "xdg data"
+    xdg = macos_data_dir(tmp_path / "xdg data")
     locks = tmp_path / "locks"
     bin_dir = tmp_path / "docker-bin"
     env = _clean_sub_env(

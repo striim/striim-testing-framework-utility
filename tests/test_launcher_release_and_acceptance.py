@@ -199,10 +199,10 @@ def test_validate_wheel_rejects_stray_top_level_package(built_wheel, tmp_path):
 # --- acceptance test: consumer template in fresh venv outside worktree ----------------------
 
 @pytest.mark.git_checkout
-def test_wheel_acceptance_consumer_template_list_and_doctor(installed_cli, tmp_path):
+def test_wheel_acceptance_consumer_template_list_and_doctor(installed_cli, tmp_path, macos_data_dir):
     consumer = tmp_path / "my consumer repo"
     shutil.copytree(REPO / "templates" / "consumer-repo", consumer)
-    xdg = tmp_path / "xdg data dir"
+    xdg = macos_data_dir(tmp_path / "xdg data dir")
     locks = tmp_path / "slt locks"
     # Unset PYTHONDONTWRITEBYTECODE so only the launcher's own suppression prevents .pyc writes.
     env = _clean_sub_env({"XDG_DATA_HOME": str(xdg), "SLT_LOCK_DIR": str(locks)})

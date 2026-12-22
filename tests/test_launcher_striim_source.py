@@ -364,7 +364,7 @@ def test_framework_tree_knows_the_launcher_only_through_the_lease_helper():
 @pytest.mark.git_checkout
 def test_release_wheel_replaces_download_dependencies_sh_with_stub_while_git_stays_real(
     wheel_path, installed_cli, tmp_path
-):
+, macos_data_dir):
     """In the wheel payload, download-dependencies.sh is replaced by an executable exit-2 stub:
     - direct execution, outside file symlink, path with spaces, and path with a literal backslash
       all exit 2 with ZERO curl calls;
@@ -374,7 +374,7 @@ def test_release_wheel_replaces_download_dependencies_sh_with_stub_while_git_sta
     trap_env = _clean_sub_env({"PATH": f"{bindir}{os.pathsep}{os.environ.get('PATH', '')}"})
 
     # Extract working copy under an XDG_DATA_HOME containing BOTH a space and a literal backslash.
-    xdg = tmp_path / "linux\\path with spaces"
+    xdg = macos_data_dir(tmp_path / "linux\\path with spaces")
     proj = tmp_path / "proj"
     shutil.copytree(REPO / "templates" / "consumer-repo", proj)
     r_list = subprocess.run(

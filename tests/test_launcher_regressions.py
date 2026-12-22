@@ -186,7 +186,8 @@ def test_lease_held_while_tier_child_finishes_cleanup_after_cli_parent_killed(re
         assert not finished.is_file(), "child already finished before second launch checked lease"
 
         # Wait for the cleaning child to finish.
-        wait_done = time.monotonic() + 10.0
+        # Without a parent-death signal (macOS) the child first waits out its own 8 s deadline.
+        wait_done = time.monotonic() + 20.0
         while not finished.is_file() and time.monotonic() < wait_done:
             time.sleep(0.05)
         assert finished.is_file(), "child never wrote finish marker"
@@ -241,18 +242,17 @@ def test_invalid_lease_fd_env_refused_with_exit_2_before_creating_run(reg_cli, t
 # --- waiting invocation rechecks stateDir and SLT_FRAMEWORK_HOME under lease ----------------
 
 def _wait_until_pid_opens_path(pid: int, target: Path, timeout: float = 10.0) -> bool:
-    """Wait until process ``pid`` has ``target`` open in /proc/<pid>/fd (Linux)."""
-    fd_dir = Path(f"/proc/{pid}/fd")
+    """Wait until process ``pid`` has ``target`` open."""
+    import psutil
+
     want = str(target.resolve())
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if fd_dir.is_dir():
-            for entry in fd_dir.iterdir():
-                try:
-                    if os.readlink(entry) == want:
-                        return True
-                except OSError:
-                    continue
+        try:
+            if any(os.path.realpath(f.path) == want for f in psutil.Process(pid).open_files()):
+                return True
+        except psutil.Error:
+            pass
         time.sleep(0.03)
     return False
 
@@ -642,7 +642,7 @@ def test_working_copy_key_reflects_effective_teradata_opt_in_from_dotenv_and_mac
             timeout=60,
         )
         assert r.returncode == 0, r.stderr
-        run_dir = sorted((proj / ".state" / "runs").iterdir())[-1]
+        run_dir = max((proj / ".state" / "runs").iterdir(), key=lambda d: d.stat().st_mtime_ns)
         return json.loads((run_dir / "identity.json").read_text())["frameworkHome"]
 
     # 1. Project .env toggle 1 vs 0 -> distinct working copies
@@ -760,7 +760,20 @@ def test_release_validation_requires_cli_entry_points_and_directory_case_rules(r
         release.build_wheel(disp1, ref="HEAD", out_dir=out1, python=sys.executable)
     assert not out1.exists()
 
-    # 2. Implied directory case collision (POSTGRES vs postgres) -> build_wheel refuses
+    # 2. Deleting striim_test_launcher/cli.py from a built wheel (with updated RECORD) -> validate_wheel refuses
+    bad_whl = _rewrite_wheel_with_record(
+        reg_wheel,
+        tmp_path / "missing-cli.whl",
+        lambda members, _di: members.pop("striim_test_launcher/cli.py"),
+    )
+    with pytest.raises(release.Refused, match="cli.py"):
+        release.validate_wheel(bad_whl)
+
+    # 3. Implied directory case collision (POSTGRES vs postgres) -> build_wheel refuses
+    (tmp_path / "case-probe").mkdir()
+    if (tmp_path / "CASE-PROBE").exists():
+        pytest.skip("the directory case rule needs a case-sensitive disk")
+
     def add_case_dir(w: Path):
         p = w / "scripts/live/services/POSTGRES/notes.txt"
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -771,15 +784,6 @@ def test_release_validation_requires_cli_entry_points_and_directory_case_rules(r
     with pytest.raises(release.Refused, match="case-colliding"):
         release.build_wheel(disp2, ref="HEAD", out_dir=out2, python=sys.executable)
     assert not out2.exists()
-
-    # 3. Deleting striim_test_launcher/cli.py from a built wheel (with updated RECORD) -> validate_wheel refuses
-    bad_whl = _rewrite_wheel_with_record(
-        reg_wheel,
-        tmp_path / "missing-cli.whl",
-        lambda members, _di: members.pop("striim_test_launcher/cli.py"),
-    )
-    with pytest.raises(release.Refused, match="cli.py"):
-        release.validate_wheel(bad_whl)
 
 
 # --- validate_wheel catches changed dep extras and misplaced console script -----------------
@@ -1248,7 +1252,7 @@ def test_working_copy_key_reflects_clone_dotenv_teradata_and_refuses_mismatch(re
             timeout=60,
         )
         assert r.returncode == 0, f"stdout={r.stdout}\nstderr={r.stderr}"
-        run_dir = sorted((proj / ".state" / "runs").iterdir())[-1]
+        run_dir = max((proj / ".state" / "runs").iterdir(), key=lambda d: d.stat().st_mtime_ns)
         home = json.loads((run_dir / "identity.json").read_text())["frameworkHome"]
         opted_in = json.loads(probe_out.read_text())["opted_in"]
         return home, opted_in
@@ -2101,7 +2105,7 @@ def test_teradata_setting_resolved_once_and_pinned_across_timed_flips(
             timeout=60,
         )
         assert r.returncode == 0, r.stderr
-        run_dir = sorted((proj / ".state" / "runs").iterdir())[-1]
+        run_dir = max((proj / ".state" / "runs").iterdir(), key=lambda d: d.stat().st_mtime_ns)
         home = json.loads((run_dir / "identity.json").read_text())["frameworkHome"]
         probe = json.loads(probe_out.read_text())
         return home, probe
