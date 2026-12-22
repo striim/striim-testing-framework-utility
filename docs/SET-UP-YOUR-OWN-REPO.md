@@ -563,9 +563,12 @@ pip install -e "git+https://github.com/striim/striim-testing-framework-utility.g
   lie inside the launcher's data directory.
 - **Paths outside the working copy are yours.** `SLT_SERVICES_DIR` and `servicesRoots` behave as in a
   clone.
-- **What has been tested.** Installing, unpacking, `list`, `doctor`, dry runs, integration runs without a
-  service, repair and cleanup, on Linux. No test has been run from the wheel against a live Striim or
-  Docker services yet, and none on a Mac. Windows is refused (exit 2); use WSL 2, which is untested.
+- **What has been tested.** Installing, unpacking, `list`, `doctor`, dry runs, repair and cleanup, on Linux
+  and on a Mac (Apple Silicon); integration runs without a service, on Linux. Two live cases, a Postgres
+  initial load and a Postgres CDC case, on the Mac only: in Docker mode, including the first image build and
+  cluster start, and through `STRIIM_URL` against a Striim 5.4.2 cluster that was already running. No live
+  case has been run from the wheel on Linux yet, or against a Striim installed outside Docker. Windows is
+  refused (exit 2); use WSL 2, which is untested.
 
 Error messages and their fixes are in
 [TROUBLESHOOTING.md](TROUBLESHOOTING.md#pip-installed-striim-test).

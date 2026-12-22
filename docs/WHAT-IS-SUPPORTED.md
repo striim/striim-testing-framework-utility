@@ -26,8 +26,9 @@ hermetic coverage, with no live qualification recorded here.
 
 Both modes also exist for a `striim-test` installed from the wheel
 ([SET-UP-YOUR-OWN-REPO.md](SET-UP-YOUR-OWN-REPO.md#install-with-pip)), which runs the same framework
-code. That route is **supported, not exercised here** against a live Striim: only its install,
-checks and dry runs have been tested, on Linux.
+code. That route is **tested** on the Mac with two live Postgres cases: in Docker mode, first image build
+included, and through `STRIIM_URL` against a running Striim 5.4.2 cluster. On Linux only its install,
+checks and dry runs have been tested.
 
 What differs in native mode:
 
