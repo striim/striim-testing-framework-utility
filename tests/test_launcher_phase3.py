@@ -1795,11 +1795,15 @@ def test_docs_cover_pip_route_without_packages_url_and_keep_editable_route():
         assert "reuse" in text.lower() or "reuses" in text.lower(), name
         assert "detached" in text.lower() or "close" in text.lower(), name
 
-    # Upgrading guide warns that stopping containers alone leaves stopped container references
-    # and instructs users to retire the version across venvs / verify ownership before removal.
-    assert "docker rm" in upgrading or "docker compose down" in upgrading
-    assert "stopped" in upgrading.lower()
-    assert "ownership" in upgrading.lower() or "virtual environment" in upgrading.lower()
+    # Deleting by hand: the upgrade notes must not tell people to remove containers of an old release,
+    # which may serve runs of the new one; they warn and point to the checks. The checks say what the
+    # report leaves out and cover stopped containers and shared services.
+    up, guide = (" ".join(t.split()) for t in (upgrading, setup))
+    assert "Do not remove such a container just because" in up
+    assert "(SET-UP-YOUR-OWN-REPO.md#clean-up-and-uninstall)" in up
+    assert "It does not list the copies your installed release uses now" in guide
+    assert "No container refers to it, running or stopped" in guide
+    assert "Services are shared" in guide
     assert "inventory" in readme.lower() and "inventory" in setup.lower()
 
 
