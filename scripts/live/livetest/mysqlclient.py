@@ -302,12 +302,13 @@ class MySQLAdmin:
             return f"`{_check(parts[0])}`.`{_check(parts[1])}`"
         raise ValueError(f"invalid table name: {table!r}")
 
-    def count_rows(self, table: str) -> int:
+    def count_rows(self, table: str, where: str | None = None) -> int:
         """Count rows in the specified table."""
+        from livetest.sqlutil import where_clause
         conn = self._get_conn()
         try:
             cursor = conn.cursor()
-            cursor.execute(f"SELECT COUNT(*) FROM {self._qualified(table)}")
+            cursor.execute(f"SELECT COUNT(*) FROM {self._qualified(table)}{where_clause(where)}")
             row = cursor.fetchone()
             return int(row[0]) if row else 0
         finally:

@@ -2,7 +2,7 @@ from __future__ import annotations
 import re
 import time
 import warnings
-from livetest.sqlutil import coerce_cell, split_sql_statements
+from livetest.sqlutil import coerce_cell, split_sql_statements, where_clause
 
 # Vertica admin for pytest's own connection (setup + DDL/seed + diff/data reads), backed by
 # vertica-python. Mirrors TeradataAdmin: one admin drives ONE data role (role="source" ->
@@ -211,10 +211,10 @@ class VerticaAdmin:
         finally:
             conn.close()
 
-    def count_rows(self, table: str) -> int:
+    def count_rows(self, table: str, where: str | None = None) -> int:
         # Vertica's default isolation is READ COMMITTED, so this count never includes a
         # writer's uncommitted rows and no count_rows_committed is needed (assertions/data.py).
-        _, rows = self._query(f"SELECT COUNT(*) FROM {self._qualified(table)}")
+        _, rows = self._query(f"SELECT COUNT(*) FROM {self._qualified(table)}{where_clause(where)}")
         return int(rows[0][0])
 
     def count_rows_bounded(self, table: str, remaining: float) -> int:

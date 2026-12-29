@@ -1,7 +1,7 @@
 from __future__ import annotations
 import re
 import time
-from livetest.sqlutil import coerce_cell
+from livetest.sqlutil import coerce_cell, where_clause
 
 # Oracle service registration can lag container health on a cold start, so the first
 # connection may transiently fail with these codes before FREEPDB1 is usable. Retry
@@ -316,8 +316,8 @@ class OraAdmin:
         finally:
             conn.close()
 
-    def count_rows(self, table: str) -> int:
-        _, rows = self._query(f"SELECT count(*) FROM {self._qualified(table)}")
+    def count_rows(self, table: str, where: str | None = None) -> int:
+        _, rows = self._query(f"SELECT count(*) FROM {self._qualified(table)}{where_clause(where)}")
         return int(rows[0][0])
 
     def select_rows(self, table: str) -> list[dict]:

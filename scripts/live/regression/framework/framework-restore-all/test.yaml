@@ -1,0 +1,35 @@
+name: framework-restore-all
+depth: fault
+purpose: After every app node is killed, recover.restore_all starts every application of the case again, and running checks that all of them are up at the end
+
+tql: app.tql
+
+ddl:
+  - {file: ddl_source.sql, db: postgres-source}
+  - {file: ddl_target.sql, db: postgres-target}
+  - {file: slot.sql, db: postgres-source}
+
+topology: single
+requires: [postgres]
+
+seed:
+  - {file: seed.sql, db: postgres-source, when: post_start}
+  - {file: late.sql, db: postgres-source, when: post_recover}
+
+disabled_parallel: "mode: kill SIGKILLs the shared app nodes, killing every other worker's apps"
+
+recover:
+  mode: kill
+  after: 10
+  settle: 30
+  restore_all: true          # without it only ${APP} is started again
+
+assert:
+  smoke: ["", "_child"]      # both applications reached RUNNING before the seeds
+  data:
+    - {target: '${PG_TARGET_SCHEMA}.${TID}parent', target_db: postgres-target, rows: 2}
+    - {target: '${PG_TARGET_SCHEMA}.${TID}child', target_db: postgres-target, rows: 2}
+  running: true              # every application app.tql creates, read last
+
+timeout: 600
+tags: [framework, recover, postgres, regression]

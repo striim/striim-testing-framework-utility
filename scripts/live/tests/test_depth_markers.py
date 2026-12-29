@@ -38,9 +38,9 @@ def _child_env() -> dict:
     return _hermetic_child.child_env(LIVE_ROOT / ".no-such-settings-file", base=base)
 
 # The smoke count (rule B) of the framework's own regression tree. The regression/gate
-# collection counts pin a consumer's own corpus and stay with it. 43 since the
-# gcs, kafka, spanner and vertica cdc-diff cases (see their README.md files).
-EXPECTED_SMOKE = 43
+# collection counts pin a consumer's own corpus and stay with it. 47 since the
+# framework wait-for (two), while-down and run-script cases.
+EXPECTED_SMOKE = 47
 
 
 # ---- _declared_depth (collection-time raw read, mirrors _declared_services) ----------------
@@ -112,7 +112,7 @@ def _collect_count(marker: str) -> int:
     return int(last.split("/", 1)[0])
 
 
-def test_collect_only_depth_smoke_finds_exactly_43():
+def test_collect_only_depth_smoke_finds_exactly_47():
     assert _collect_count("depth_smoke") == EXPECTED_SMOKE
 
 def test_no_test_fails_on_an_unknown_depth_marker():

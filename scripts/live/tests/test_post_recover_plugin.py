@@ -172,9 +172,9 @@ def test_plugin_watches_the_post_recover_settle_and_the_gap_between_cycles():
     block = _recover_block()
     call = block[block.index("_restore_then_post_recover("):]
     call = call[:call.index("report=lambda msg: _report(m.name, msg))")]
-    assert re.search(r"status=\(lambda: client\.current_status\(_rc_app\)\)\s+if _rc\[\"expect_running\"\] else None", call)
+    assert re.search(r"status=_rc_status if _rc\[\"expect_running\"\] else None", call)
     gap = block[block.index("_wait_before_interrupt("):]
-    assert re.match(r"_wait_before_interrupt\(\s*_wait,\s*status=\(lambda: client\.current_status\(_rc_app\)\) if _i else None", gap)
+    assert re.match(r"_wait_before_interrupt\(\s*_wait,\s*status=_rc_status if _i else None", gap)
     assert "time.sleep(min(2.0, _wait - _el))" not in block      # the blind gap loop is gone
     # restore() records what expect_running: false found
     assert "record=self._slt_records.append" in block[block.index("recovery.restore("):]

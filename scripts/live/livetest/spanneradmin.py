@@ -4,7 +4,7 @@ import re
 import json
 import threading
 import time
-from livetest.sqlutil import coerce_cell
+from livetest.sqlutil import coerce_cell, where_clause
 
 # Spanner admin client — the Spanner counterpart to PgAdmin/OraAdmin, on the
 # google-cloud-spanner client (which targets the emulator when SPANNER_EMULATOR_HOST
@@ -331,8 +331,8 @@ class SpannerAdmin:
             raise ValueError(f"unsafe change stream name: {name!r}")
         self._teardown_drop(f"DROP CHANGE STREAM {name}", time.monotonic() + TEARDOWN_DDL_DEADLINE_S)
 
-    def count_rows(self, table: str) -> int:
-        _, rows = self._query(f"SELECT count(*) FROM {_check_table(table)}")
+    def count_rows(self, table: str, where: str | None = None) -> int:
+        _, rows = self._query(f"SELECT count(*) FROM {_check_table(table)}{where_clause(where)}")
         return int(rows[0][0])
 
     def count_key(self, table: str, key: str, value, remaining: float) -> int:

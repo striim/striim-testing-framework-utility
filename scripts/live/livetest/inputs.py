@@ -63,9 +63,12 @@ def referenced(m, manifest_path) -> list[tuple[str, Path]]:
     out += [("seed", at(entry[1])) for entry in (getattr(m, "seed_files", None) or [])]
     out += [("server-file", local) for entry in (getattr(m, "server_files", None) or [])
             if (local := _server_file_source(src, entry[0])) is not None]
+    down = (getattr(m, "recover", None) or {}).get("while_down") or {}
+    out += [("seed", at(entry[1])) for entry in down.get("seed", [])]
     for spec in getattr(m, "action_specs", None) or []:            # action-time files
         if spec.get("file"):
-            out.append(("tql-fragment", src / spec["file"]))
+            script = spec.get("type") == "run_script"
+            out.append(("script", at(spec["file"])) if script else ("tql-fragment", src / spec["file"]))
         out += [("seed", at(e[1])) for k in ("stopped_seed", "seed") for e in spec.get(k) or []]
         out += [("server-file", src / sf) for sf, _dest in spec.get("server_files") or []]
     out += [("upload", at(u["from"])) for u in (getattr(m, "op_uploads", None) or []) if u.get("from")]

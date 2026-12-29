@@ -57,6 +57,11 @@ filtering, dest rendering and unknown-kind failure).
 | `framework-recover` | `recover:` — interrupt a running app and restart it, then assert. The POSITIVE case: a writer committing every second survives a `STOP` with no loss. A defect reproduction does not belong in a gallery of features that work |
 | `framework-recover-quiesce` | the same, under `mode: quiesce` — `QUIESCE APPLICATION`, which unlike `STOP` **does** flush. Positive case, and the matched pair for `framework-recover`: identical fixtures, `mode:` the only difference |
 | `framework-recover-kill` | the same, under `mode: kill` — SIGKILL the app node containers, restart them, re-authenticate, wait for the cluster. Positive case. Carries `disabled_parallel` because it takes the shared nodes down with it |
+| `framework-wait-for` | `wait_for:` on a seed: it runs once the stated table counts hold in one poll |
+| `framework-wait-for-spanner` | the same, counting rows in Spanner tables on the emulator, with a `where` |
+| `framework-while-down` | `recover.while_down`: seeds that run while one of two apps is stopped, and the counts that must hold before it is started again |
+| `framework-restore-all` | `recover.restore_all` and `assert.running`: every app of the case is started again after a node kill. Carries `disabled_parallel` |
+| `framework-run-script` | `action: run_script`: a bash script of the case, between a `wait_for:` and the assertions |
 | `framework-action` | `action:` — `stop_start_cycle` stops and restarts the app N times while a `concurrent:` SQL script runs on its own thread throughout. `data: rows` proves the script's rows arrived (a loop that errors or never succeeds fails the case); the diff proves its rows survived both stops. Rows written WHILE stopped are not exercised — no assert tier expresses "at least N". The script is rendered with the same token substitution as every other SQL file — it was `str.format`, which is why three databasewriter cases had hardcoded a schema |
 | `framework-diff-poll` | `diff_poll` — the `diff` tier's polling interval |
 | `framework-xfail` | `xfail:` — a manifest that documents a defect, reported as expected-fail rather than red |

@@ -19,6 +19,7 @@ under both and the delta isolates the shutdown path from the pipeline.
 """
 from __future__ import annotations
 
+import re
 import subprocess
 import os
 import time
@@ -310,6 +311,37 @@ def watched_settle(status, seconds: float, *, app: str, poll: float = 2.0, repor
         sleep(min(poll, left))
 
 
+_TQL_QUOTED_OR_COMMENT = re.compile(r"""'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|--[^\n]*|/\*.*?\*/""", re.S)
+_CREATE_APPLICATION = re.compile(r"\s*CREATE\s+(?:OR\s+REPLACE\s+)?APPLICATION\s+(\S+)", re.I)
+_USE_NAMESPACE = re.compile(r"\s*USE\s+(\S+)\s*", re.I)
+
+
+def tql_applications(tql: str, ns: str) -> list[str]:
+    """Every application ``tql`` creates, in order. A name without a namespace is in the one the last
+    `USE` named, or ``ns``."""
+    names, text = [], _TQL_QUOTED_OR_COMMENT.sub(" ", tql)
+    if "'" in text or '"' in text:      # the quotes do not pair up: list too many rather than miss one
+        text = re.sub(r"--[^\n]*", " ", tql)
+    for statement in text.split(";"):
+        if m := _USE_NAMESPACE.fullmatch(statement):
+            ns = m[1]
+        elif m := _CREATE_APPLICATION.match(statement):
+            names.append(m[1] if "." in m[1] else f"{ns}.{m[1]}")
+    return list(dict.fromkeys(names))
+
+
+def all_status(client, apps) -> str:
+    """One status for several applications: the first that is neither RUNNING nor COMPLETED, with its name;
+    else COMPLETED when all are, else RUNNING."""
+    seen = set()
+    for a in apps:
+        status = client.current_status(a)
+        if status not in ("RUNNING", "COMPLETED"):
+            return f"{status}: {a}"
+        seen.add(status)
+    return "COMPLETED" if seen == {"COMPLETED"} else "RUNNING"
+
+
 def _await_left_status(client, app: str, from_status: str, timeout: float,
                        poll: float = 2.0):
     """Poll until `app` reports something other than `from_status`, and return it.
@@ -391,16 +423,20 @@ def _restore_budget(default: float = 600.0) -> float:
     return value if value > 0 else default
 
 
-def require_running_before_interrupt(client, apps) -> None:
+_HALT_NEEDS_RUNNING = ("'recover' with 'expect_halt: true' asserts that the restart halts the app, so a halt or "
+                       "stop before the interruption fails the case")
+RESTORE_ALL_NEEDS_RUNNING = ("'recover.restore_all' brings every application back, so each must be running when the "
+                             "nodes are killed")
+
+
+def require_running_before_interrupt(client, apps, why: str = _HALT_NEEDS_RUNNING) -> None:
     """`recover:` + `expect_halt`: every app the halt is asserted on must be RUNNING when the
-    interruption is issued. A halt before it was not caused by the restart; raises RecoveryError."""
+    interruption is issued. A halt before it was not caused by the restart; raises RecoveryError.
+    `restore_all` requires the same of every application."""
     for a in apps:
         status = client.current_status(a)
         if status != "RUNNING":
-            raise RecoveryError(
-                f"{a} was {status} before the interruption, not RUNNING -- 'recover' with "
-                f"'expect_halt: true' asserts that the restart halts the app, so a halt or stop "
-                f"before the interruption fails the case")
+            raise RecoveryError(f"{a} was {status} before the interruption, not RUNNING -- {why}")
 
 
 def _restore_expecting_halt(client, app: str, budget: float, poll: float, say) -> str:
@@ -425,10 +461,59 @@ def _restore_expecting_halt(client, app: str, budget: float, poll: float, say) -
     return status
 
 
+def _start_again(client, app: str, budget: float, poll: float, say) -> None:
+    """START `app` after the interruption, when its status allows one."""
+    # An app under RECOVERY may restart itself once its node is back, so a START would race
+    # with the platform. Ask first, and only start from a state where starting is meaningful.
+    status = client.current_status(app)
+    if status != "RUNNING":
+        if status in _RESTARTABLE:
+            say(f"recover: {app} is {status}; START APPLICATION")
+            client.start_app(app)
+            # START is ASYNCHRONOUS, exactly as STOP is, so the next read can still return the
+            # status we started FROM. That matters only because two restartable statuses --
+            # CRASH and HALT -- are also in striim.TERMINAL_STATUSES: handing either straight to
+            # await_running makes it raise "reached terminal status CRASH" on the very state the
+            # START was issued to leave. This is the `kill` path's normal case, not an edge one.
+            # Waiting for the status to CHANGE is enough; await_running then does the real work.
+            left = _await_left_status(client, app, status, timeout=min(60.0, budget), poll=poll)
+            if left is not None:
+                say(f"recover: START accepted; {app} is now {left}")
+        elif status in _SELF_HEALING:
+            say(f"recover: {app} is {status}; it resolves without a START, waiting")
+        else:
+            say(f"recover: {app} is {status}; waiting for the platform to bring it back")
+    else:
+        say(f"recover: {app} is RUNNING; no START")
+
+
+def _await_back(client, app: str, budget: float, progress) -> None:
+    """Wait for RUNNING, or raise RecoveryError naming the status the app is stuck in."""
+    try:
+        client.await_running(app, timeout=budget, progress=progress)
+    except Exception as e:
+        # Name the state the app is stuck in: "did not reach RUNNING" alone sends the operator
+        # to the target's data when the cause is the app never restarting. The status read is
+        # guarded -- a node that never came back raises here too, and that must not replace the
+        # error that explains it. The cause leads: a terminal status is not a timeout.
+        try:
+            now = client.current_status(app)
+        except Exception as status_error:      # noqa: BLE001 -- the node itself is the news
+            now = f"unreadable ({status_error})"
+        raise RecoveryError(
+            f"{app} did not come back after the restore: {e} (status now {now}; the wait was "
+            f"{budget:.0f}s -- SLT_RECOVER_RESTORE_TIMEOUT raises it if the cluster genuinely "
+            f"needs longer)") from e
+
+
 def restore(client, ctx, app: str, mode: str, timeout: int, settle: float = 0.0,
             expect_running: bool = True, run=None, report=None, progress=None,
-            poll: float = 2.0, at_running=None, record=None, expect_halt: bool = False) -> str:
+            poll: float = 2.0, at_running=None, record=None, expect_halt: bool = False,
+            others=()) -> str:
     """Bring `app` back to RUNNING after `interrupt`, then pause `settle` seconds.
+
+    `others` (`recover.restore_all`) are the case's other applications, brought back and watched
+    through the settle with it.
 
     With `expect_halt` (manifest `recover:` + `expect_halt: true`) the app is started as usual
     but RUNNING is not awaited and there is no settle: the restart is expected to halt it, and
@@ -484,41 +569,13 @@ def restore(client, ctx, app: str, mode: str, timeout: int, settle: float = 0.0,
     if expect_halt:
         return _restore_expecting_halt(client, app, budget, poll=poll, say=_say)
 
-    # An app under RECOVERY may restart itself once its node is back, so a START would race
-    # with the platform. Ask first, and only start from a state where starting is meaningful.
-    status = client.current_status(app)
-    if status != "RUNNING":
-        if status in _RESTARTABLE:
-            _say(f"recover: app is {status}; START APPLICATION")
-            client.start_app(app)
-            # START is ASYNCHRONOUS, exactly as STOP is, so the next read can still return the
-            # status we started FROM. That matters only because two restartable statuses --
-            # CRASH and HALT -- are also in striim.TERMINAL_STATUSES: handing either straight to
-            # await_running makes it raise "reached terminal status CRASH" on the very state the
-            # START was issued to leave. This is the `kill` path's normal case, not an edge one.
-            # Waiting for the status to CHANGE is enough; await_running then does the real work.
-            left = _await_left_status(client, app, status, timeout=min(60.0, budget), poll=poll)
-            if left is not None:
-                _say(f"recover: START accepted; app is now {left}")
-        elif status in _SELF_HEALING:
-            _say(f"recover: app is {status}; it resolves without a START, waiting")
-        else:
-            _say(f"recover: app is {status}; waiting for the platform to bring it back")
-    try:
-        client.await_running(app, timeout=budget, progress=progress)
-    except Exception as e:
-        # Name the state the app is stuck in: "did not reach RUNNING" alone sends the operator
-        # to the target's data when the cause is the app never restarting. The status read is
-        # guarded -- a node that never came back raises here too, and that must not replace the
-        # error that explains it. The cause leads: a terminal status is not a timeout.
-        try:
-            now = client.current_status(app)
-        except Exception as status_error:      # noqa: BLE001 -- the node itself is the news
-            now = f"unreadable ({status_error})"
-        raise RecoveryError(
-            f"{app} did not come back after the restore: {e} (status now {now}; the wait was "
-            f"{budget:.0f}s -- SLT_RECOVER_RESTORE_TIMEOUT raises it if the cluster genuinely "
-            f"needs longer)") from e
+    # START every application before waiting for the first: one may need another to be up.
+    deadline = time.monotonic() + budget
+    for a in (app, *others):
+        _start_again(client, a, budget, poll, _say)
+    _await_back(client, app, budget, progress)
+    for a in others:
+        _await_back(client, a, max(1.0, deadline - time.monotonic()), progress)
 
     if at_running is not None:
         at_running()
@@ -529,4 +586,7 @@ def restore(client, ctx, app: str, mode: str, timeout: int, settle: float = 0.0,
     # HALT would otherwise be discovered only by the assertions timing out, which reports the
     # symptom (no data) and hides the cause (the app died again). With settle 0 (a cycle before
     # the last) the one read is still checked before the next interruption is aimed at it.
+    if others:
+        return watched_settle(lambda: all_status(client, (app, *others)), settle,
+                              app="an application", report=_say)
     return watched_settle(lambda: client.current_status(app), settle, app=app, report=_say)

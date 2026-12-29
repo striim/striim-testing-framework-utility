@@ -29,7 +29,7 @@ FRAMEWORK = pathlib.Path(__file__).resolve().parents[1] / "regression" / "framew
 # checklist the gallery is measured against, so it should change only when someone edits it
 # deliberately, not because a refactor moved a set around.
 ASSERT_TIERS = {"smoke", "data", "diff", "file", "gcs", "json", "bigtable", "kafka_equal", "monitor",
-                "checkpoint_history", "jmx", "placement"}
+                "checkpoint_history", "jmx", "placement", "running"}
 
 # Features with no framework example YET. Every entry states what would have to be built,
 # because "why is this exempt" is the question a reader arrives with. Shrinking this list to

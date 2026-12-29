@@ -1,0 +1,33 @@
+name: framework-wait-for-spanner
+depth: smoke
+purpose: wait_for counts rows in Spanner tables, with a condition, and the seed runs only once both counts hold
+
+tql: app.tql
+
+ddl:
+  - {file: spanner_ddl.sql, db: spanner-google}
+
+seed:
+  - {file: seed.sql, db: spanner-google, when: post_start}
+  # The tables are ordinary DDL: no `lifecycle:` block owns them.
+  - file: second.sql
+    db: spanner-google
+    when: post_start
+    wait_for:
+      timeout: 120s
+      poll: 2s
+      counts:
+        - {db: spanner-google, table: '${TID}tgt', where: "msg = 'first'", rows: 2}
+        - {db: spanner-google, table: '${TID}tgt', min_rows: 3}
+
+topology: single
+requires: [spanner]
+
+assert:
+  smoke: true
+  data:
+    - {target: '${TID}tgt', target_db: spanner-google, match: expected/tgt.csv, rows: 3}
+  running: true
+
+timeout: 300
+tags: [framework, spanner, googlesql, regression]

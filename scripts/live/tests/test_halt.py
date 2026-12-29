@@ -184,6 +184,8 @@ def test_skipped_by_startup_halt_names_post_start_seeds_and_asserts(tmp_path):
           smoke: true
     """)
     assert skipped_by_startup_halt(m) == ["seed dml.sql (post_start)", "assert: smoke"]
+    m.action_specs = [{"type": "run_script", "file": "step.sh"}]
+    assert skipped_by_startup_halt(m) == ["seed dml.sql (post_start)", "action: run_script", "assert: smoke"]
 
 def test_startup_failure_with_seed_and_asserts_and_no_contains_fails():
     # The app never started, so the post_start seed and the data assert never ran: not a pass.
