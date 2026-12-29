@@ -46,6 +46,11 @@ public class UUID implements java.io.Serializable {
         return time;
     }
 
+    /** The real class's 36-character text. */
+    public String getUUIDString() {
+        return new java.util.UUID(time, clockSeqAndNode).toString();
+    }
+
     @Override
     public boolean equals(Object o) {
         if (this == o) {

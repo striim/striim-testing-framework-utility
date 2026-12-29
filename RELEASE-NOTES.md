@@ -298,6 +298,9 @@ the last release; the release makes it that version's entry.
 
 **New**
 
+- Integration tier: the stand-in event has `timeStamp` and `key`, and the stand-in `UUID` has
+  `getUUIDString()`, as in the platform. A module that uses them no longer fails with `NoSuchFieldError`
+  or `NoSuchMethodError`.
 - **A live case may assert that the restart after `recover:` halts the app.** `recover:` now
   combines with `expect_halt: true` and a required `expect_halt_contains`: the app is interrupted
   while RUNNING, restarted without waiting for RUNNING, and must then reach a terminal status

@@ -31,6 +31,8 @@ public class WAEvent extends Event {
     public UUID sourceUUID;
     /** The source's commit clock, epoch millis; {@code SimpleEvent} on the real class. Zero means none. */
     public long originTimeStamp;
+    public long timeStamp;
+    public String key;
 
     public WAEvent() {
     }
