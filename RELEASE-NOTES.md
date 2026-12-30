@@ -298,6 +298,17 @@ the last release; the release makes it that version's entry.
 
 **New**
 
+- **`wait_for:` holds a seed until stated table counts hold, all in one poll.** It works on `post_start`
+  and `post_recover` seeds, on `recover.while_down` and on `run_script`, for any table the route can
+  read, including a Spanner table the case did not create. If the counts never hold, the case fails
+  with the counts it saw. ([TEST-YAML.md](docs/TEST-YAML.md), "`wait_for:`")
+- **`recover.while_down` runs seeds while one application is held stopped**, and can wait for counts
+  before it is started again.
+- **`recover.restore_all: true` brings back every application of the case after a `kill`**, not only `${APP}`, and
+  requires each to be RUNNING before it. **`assert: running: true`** checks at the end of any case that
+  every application the TQL creates is RUNNING.
+- **`action: run_script` runs a bash script of the case** between a `wait_for:` and the assertions, with a
+  stated environment, a time limit and masked secrets. A non-zero exit fails the case.
 - Integration tier: the stand-in event has `timeStamp` and `key`, and the stand-in `UUID` has
   `getUUIDString()`, as in the platform. A module that uses them no longer fails with `NoSuchFieldError`
   or `NoSuchMethodError`.

@@ -101,7 +101,7 @@ def _load(path: Path):
 def _case_dir(tmp: Path, raw: dict) -> Path:
     d = tmp / "case"
     d.mkdir(parents=True, exist_ok=True)
-    (d / str(raw.get("tql") or "app.tql")).write_text("-- snippet\n")
+    (d / str(raw.get("tql") or "app.tql")).write_text("CREATE APPLICATION ${APP};\n")
     return d
 
 

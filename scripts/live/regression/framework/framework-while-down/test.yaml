@@ -1,0 +1,40 @@
+name: framework-while-down
+depth: smoke
+purpose: One application is held stopped while seeds run and the other delivers them, and it is started again once the stated counts hold
+
+tql: app.tql
+
+ddl:
+  - {file: ddl_source.sql, db: postgres-source}
+  - {file: ddl_target.sql, db: postgres-target}
+  - {file: slot.sql, db: postgres-source}
+
+topology: single
+requires: [postgres]
+
+seed:
+  - {file: seed.sql, db: postgres-source, when: post_start}
+
+recover:
+  mode: stop
+  app: '${APP}_child'
+  after: 10
+  settle: 20
+  while_down:
+    seed:
+      - {file: late.sql, db: postgres-source, after: 2s}     # counted from the stop
+    wait_for:                                                # held before the restart
+      timeout: 120s
+      counts:
+        - {db: postgres-target, table: '${PG_TARGET_SCHEMA}.${TID}parent', rows: 2}   # the running application delivered
+        - {db: postgres-target, table: '${PG_TARGET_SCHEMA}.${TID}child', rows: 1}    # the stopped one did not
+
+assert:
+  smoke: ["", "_child"]      # both applications reached RUNNING before the seeds
+  data:
+    - {target: '${PG_TARGET_SCHEMA}.${TID}parent', target_db: postgres-target, rows: 2}
+    - {target: '${PG_TARGET_SCHEMA}.${TID}child', target_db: postgres-target, rows: 2}
+  running: true              # every application app.tql creates, read last
+
+timeout: 300
+tags: [framework, recover, postgres, regression]

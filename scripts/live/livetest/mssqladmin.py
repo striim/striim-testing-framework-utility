@@ -3,7 +3,7 @@ import os
 import re
 import time
 from livetest.assertions import NotYetReadable
-from livetest.sqlutil import coerce_cell
+from livetest.sqlutil import coerce_cell, where_clause
 
 # SQL Server admin for pytest's own connection (setup + diff/data reads), backed by
 # pymssql. Mirrors OraAdmin: split-and-run statements with autocommit, str-coerced reads,
@@ -314,7 +314,7 @@ class MssqlAdmin:
         finally:
             conn.close()
 
-    def count_rows_committed(self, table: str) -> int:
+    def count_rows_committed(self, table: str, where: str | None = None) -> int:
         # The dirty count above says the writer has EXECUTED its rows; this says it has COMMITTED
         # them. An exact `rows:` assertion confirms with this once the dirty count is satisfied, so
         # a transaction that later rolls back cannot have passed it.
@@ -324,7 +324,7 @@ class MssqlAdmin:
         try:
             cur = conn.cursor()
             cur.execute("SET LOCK_TIMEOUT 5000; SET DEADLOCK_PRIORITY LOW; "
-                        f"SELECT COUNT(*) FROM {_check_table(table)}")
+                        f"SELECT COUNT(*) FROM {_check_table(table)}{where_clause(where)}")
             return int(cur.fetchone()[0])
         except Exception as e:
             if e.args and e.args[0] in (_LOCK_TIMEOUT, _DEADLOCK_VICTIM):

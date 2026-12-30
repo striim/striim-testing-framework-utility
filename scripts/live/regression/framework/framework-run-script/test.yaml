@@ -1,0 +1,37 @@
+name: framework-run-script
+depth: smoke
+purpose: The run_script action runs a script of the case between two checks - the counts that must hold before it and the assertions after it
+
+tql: app.tql
+
+ddl:
+  - {file: ddl_source.sql, db: postgres-source}
+  - {file: ddl_target.sql, db: postgres-target}
+  - {file: slot.sql, db: postgres-source}
+
+seed:
+  - {file: seed.sql, db: postgres-source, when: post_start}
+
+topology: single
+requires: [postgres]
+
+action:
+  - type: run_script
+    file: check.sh
+    args: ['${TID}tgt']
+    env: {EXPECTED_SCHEMA: '${PG_TARGET_SCHEMA}'}   # the script sees these and a short list of host variables
+    timeout: 30s
+    wait_for:
+      timeout: 120s
+      counts:
+        - {db: postgres-target, table: '${PG_TARGET_SCHEMA}.${TID}tgt', rows: 3}
+
+assert:
+  smoke: true
+  data:
+    - target: ${PG_TARGET_SCHEMA}.${TID}tgt
+      target_db: postgres-target
+      rows: 3
+
+timeout: 300
+tags: [framework, postgres, regression]

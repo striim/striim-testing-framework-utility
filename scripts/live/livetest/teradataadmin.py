@@ -2,7 +2,7 @@ from __future__ import annotations
 import re
 import time
 from livetest.assertions import NotYetReadable
-from livetest.sqlutil import coerce_cell, split_sql_statements
+from livetest.sqlutil import coerce_cell, split_sql_statements, where_clause
 
 # Teradata admin for pytest's own connection (setup + DDL/seed + diff/data reads), backed
 # by teradatasql. The framework ships no Teradata service: this
@@ -217,13 +217,13 @@ class TeradataAdmin:
         _, rows = self._query(f"LOCKING TABLE {t} FOR ACCESS SELECT COUNT(*) FROM {t}")
         return int(rows[0][0])
 
-    def count_rows_committed(self, table: str) -> int:
+    def count_rows_committed(self, table: str, where: str | None = None) -> int:
         # The ACCESS count above can include rows a writer has not committed; an exact `rows:`
         # assertion confirms with this (assertions/data.py _committed). NOWAIT fails at once if
         # the writer still holds the table, which the poll loop treats as "not yet".
         t = self._qualified(table)
         try:
-            _, rows = self._query(f"LOCKING TABLE {t} FOR READ NOWAIT SELECT COUNT(*) FROM {t}")
+            _, rows = self._query(f"LOCKING TABLE {t} FOR READ NOWAIT SELECT COUNT(*) FROM {t}{where_clause(where)}")
         except Exception as e:
             if "[Error 7423]" in str(e):
                 raise NotYetReadable(f"{t} is locked by a writer") from e

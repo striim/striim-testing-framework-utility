@@ -1,7 +1,7 @@
 from __future__ import annotations
 import re
 import time
-from livetest.sqlutil import coerce_cell as _coerce
+from livetest.sqlutil import coerce_cell as _coerce, where_clause
 
 _IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 # A role password safe to inline into CREATE ROLE (letters/digits/underscore).
@@ -372,8 +372,8 @@ class PgAdmin:
         finally:
             conn.close()
 
-    def count_rows(self, table: str) -> int:
-        _, rows = self._query(f"SELECT count(*) FROM {self._qualified(table)}")
+    def count_rows(self, table: str, where: str | None = None) -> int:
+        _, rows = self._query(f"SELECT count(*) FROM {self._qualified(table)}{where_clause(where)}")
         return int(rows[0][0])
 
     def select_rows(self, table: str) -> list[dict]:

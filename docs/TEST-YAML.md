@@ -22,10 +22,10 @@ A test is a folder containing a `test.yaml` (this schema) plus whatever it refer
 | `tokens` | mapping | no | `{}` | manifest-declared `${NAME}` values, rendered wherever the harness renders tokens (TQL, DDL/seed, `server_files`, `assert` targets, `kafka_cleanup_topics`, `op.upload` names). Names match `[A-Z][A-Z0-9_]*`; values are strings (numbers are cast) and may not themselves contain `${...}`. A name the harness sets -- `NS`/`APP`/`APP_BARE`/`TID*`, the placement and `STRIIM_*` tokens, a module's `${<TOKEN>_JAR}`/`_NAME`, any service's `provides:` (e.g. `MSSQL_URL`), and the reserved `SENTINEL_*` / `SENTINEL_RECOVERY_*` prefixes -- is refused at load, so merge order never decides. Lets one shipped app serve several manifests that differ in a value (e.g. `TrailFilePattern: '${SRC_TRAIL}'`, `k10*` vs `t10*`) |
 | `kafka_cleanup_topics` | list[string] | no | `[]` | extra Kafka topics the test's **app** creates that the framework didn't derive itself — e.g. a persisted stream's derived `<ns>_<streamName>` data topic and its `<topic>_CHECKPOINT` companion. Each entry is `${...}`-token-rendered (embed `${NS}`/`${TID}` for per-test uniqueness) and appended to the same per-test topic delete that already removes the derived `${KAFKA_SRC_TOPIC}`/`${KAFKA_TGT_TOPIC}` at teardown; a delete that fails fails the case's cleanup. Requires `kafka` in `requires` (loader fails loud otherwise). Absent/empty (every test that doesn't set it) is a strict no-op |
 | `ddl` | string \| list | no | none | schema setup, run once before seed/deploy. Plain string (or a bare list item) → the default `postgres-source` route. List form — entries in the same style `upload:`/`server_files:` use: `- file: <name>` plus an optional `db: <route>` (default `postgres-source`), applied in order. Routes are `<svc>-source`/`<svc>-target` (fixed `qasource`/`qatarget` schemas) plus the emulator routes (`spanner-*`, `gcs`, `kafka`) — see `SERVICES.md`. **Deprecated** (still parses, warns naming the file): the route-keyed entry `{source_db\|target_db: <route>, file: <name>}` — the route value already carries the direction; write `db:` |
-| `seed` | string \| list | no | none | data setup, same shape/back-compat as `ddl`, plus two per-entry keys `ddl` does not take: **`when`** (`pre_deploy` (default) \| `post_start` \| `post_recover`) and **`after`** — see below |
+| `seed` | string \| list | no | none | data setup, same shape/back-compat as `ddl`, plus three per-entry keys `ddl` does not take: **`when`** (`pre_deploy` (default) \| `post_start` \| `post_recover`), **`after`** and **`wait_for`** — see below |
 | `setup` | mapping | no | none | tables and topics the case creates before its DDL and deploy: `bigtable:` (a list of `{table, families, gc, seed, db}`) and `kafka:` (a list of `{topic, partitions, replication, config}`), dropped at teardown unless kept — see the `setup` section |
-| `action` | list | no | `[]` | app lifecycle operations run in order after every `post_start` seed and before every assertion tier. Five types: **`stop_start_cycle`** (`cycles`, default 1; `delay_before_stop`, default 3 s; `stop_duration`, default 2 s; each STOP must leave the app DEPLOYED, STOPPED or CREATED within half the case `timeout` (at least 120 s) or the case fails, `stop_duration` counts from then, and each cycle writes a `recovery` record of the status it settled on; optional `concurrent:` SQL loops on background threads, each `{db, file, loop_interval}` with `loop_interval` (default 1 s) the pause between iterations: `db` must be a route of a `requires:` service, and the case fails if a loop never succeeds or any of its statements errors); **`drop_recreate_app`** (`app` — token-rendered so a multi-app manifest names just the piece it rebuilds; `delay_before_stop`, `recreate_wait`, `seed`, and `capture`/`stopped_seed`/`tokens`, see [below](#action-drop_recreate_app--rebuild-the-app-from-its-tql)) which STOPs, `DROP APPLICATION … FORCE`s via `StriimClient._force_drop`, then rebuilds the app from its own `CREATE OR REPLACE APPLICATION … END` block in the rendered TQL and waits for RUNNING; **`service_outage`** (see [below](#action-service_outage--take-a-required-service-down-mid-run)) which stops a required service's container mid-run and starts it again; **`capture`** ([below](#action-capture--read-a-value-into-a-token)), which reads a `DESCRIBE` or `MON` field into a token; and **`alter_recompile`** ([below](#action-alter_recompile--replace-components-in-place)), the in-place `ALTER APPLICATION … RECOMPILE` upgrade. Gallery: `framework-action`, `framework-drop-recreate` |
-| `assert` | mapping | **yes** | — | at least one tier (`smoke`, `data`, `diff`, `file`, `gcs`, `json`, `bigtable`, `kafka_equal`, `monitor`, `checkpoint_history`, `jmx`, `placement`) — see below |
+| `action` | list | no | `[]` | app lifecycle operations run in order after every `post_start` seed and before every assertion tier. Six types: **`stop_start_cycle`** (`cycles`, default 1; `delay_before_stop`, default 3 s; `stop_duration`, default 2 s; each STOP must leave the app DEPLOYED, STOPPED or CREATED within half the case `timeout` (at least 120 s) or the case fails, `stop_duration` counts from then, and each cycle writes a `recovery` record of the status it settled on; optional `concurrent:` SQL loops on background threads, each `{db, file, loop_interval}` with `loop_interval` (default 1 s) the pause between iterations: `db` must be a route of a `requires:` service, and the case fails if a loop never succeeds or any of its statements errors); **`drop_recreate_app`** (`app` — token-rendered so a multi-app manifest names just the piece it rebuilds; `delay_before_stop`, `recreate_wait`, `seed`, and `capture`/`stopped_seed`/`tokens`, see [below](#action-drop_recreate_app--rebuild-the-app-from-its-tql)) which STOPs, `DROP APPLICATION … FORCE`s via `StriimClient._force_drop`, then rebuilds the app from its own `CREATE OR REPLACE APPLICATION … END` block in the rendered TQL and waits for RUNNING; **`service_outage`** (see [below](#action-service_outage--take-a-required-service-down-mid-run)) which stops a required service's container mid-run and starts it again; **`capture`** ([below](#action-capture--read-a-value-into-a-token)), which reads a `DESCRIBE` or `MON` field into a token; **`alter_recompile`** ([below](#action-alter_recompile--replace-components-in-place)), the in-place `ALTER APPLICATION … RECOMPILE` upgrade; and **`run_script`** ([below](#action-run_script--run-a-script-of-the-case)), which runs a bash script of the case. Gallery: `framework-action`, `framework-drop-recreate` |
+| `assert` | mapping | **yes** | — | at least one tier (`smoke`, `data`, `diff`, `file`, `gcs`, `json`, `bigtable`, `kafka_equal`, `monitor`, `checkpoint_history`, `jmx`, `placement`, `running`) — see below |
 | `example` | string | no | none | app directory, relative to the project root (`SLT_PROJECT_ROOT`, this clone when unset), with or without an OP/UDF. When set, `tql`/`ddl`/`seed`/`upload` are read from THERE; only `expected/*.csv` and entries marked [`local: true`](#local-true--test-only-files-beside-an-example) stay test-local. Absent → everything is relative to the test dir (self-contained regression style) |
 | `op` | mapping \| list | no | none | build + upload OpenProcessor jar(s), registered via `LOAD OPEN PROCESSOR` — single mapping or a list, see below |
 | `udf` | mapping \| list | no | none | build + upload UDF jar(s), registered via a global `LOAD` (`client.load_jar`) — single mapping or a list, see below |
@@ -39,7 +39,7 @@ A test is a folder containing a `test.yaml` (this schema) plus whatever it refer
 | `xfail` | string \| dict | no | — | the test is **expected to fail on its assertion** — a committed defect repro that asserts the CORRECT behaviour. String form is the reason; dict form `{reason, strict, tiers, releases}`. `strict: true` (default `false`) turns an unexpected pass into a failure. **`tiers`** names which `assert:` tiers the failure may come from (`data`, `diff`, `file`, `gcs`, `json`, `bigtable`, `kafka_equal`, `monitor`, `halt`, `checkpoint_history`, `jmx`; default all of them; **never `smoke`**): only an assertion failure on a named tier is reported XFAIL — a deploy error, a provisioning timeout, an app that never reached RUNNING, a failure on an unnamed tier, or a spec problem is reported as a **real failure**, exactly as it would be without the marker. Before this narrowing an xfail said green for a TQL typo. Run with `--runxfail` to see every outcome as it is. See the section below. |
 | `expect_halt` | bool | no | `false` | `true` => the app is expected to reach a terminal status (HALT/CRASH/TERMINATED/DEPLOY_FAILED) instead of RUNNING -- a raise-path test. This can be satisfied at any phase: a synchronous failure during DEPLOY/START itself (the TQL-import call raises before the app is even running), the app never reaching RUNNING during startup, or a later terminal transition while the app is running (polled the same way as any other `assert:` tier). Alone, `expect_halt: true` satisfies the manifest's "at least one assertion" requirement -- no `assert:` block is needed. To also pin *why* it halted, add `expect_halt_contains`. A DEPLOY/START failure skips everything the case declares to run after start: `post_start` seeds, generate specs and server files, `lifecycle:`, and every `assert:` tier. If the case declares any of these, a DEPLOY/START failure fails the case and names them, unless `expect_halt_contains` matches the failure text. Set `expect_halt_contains` when a startup refusal is the expected outcome. The passing record then lists what was skipped. `expect_halt: true` without `expect_halt_contains` is deprecated: it loads with a warning, which `striim-test doctor` shows, and becomes an error in a later release. With `recover:`, the halt must follow the restore and `expect_halt_contains` is required ([A restart that must halt](#a-restart-that-must-halt-expect_halt)). Worked case: [19-expect-halt](../samples/live/19-expect-halt/README.md). |
 | `expect_halt_contains` | string \| list[string] | no | — | narrows `expect_halt` from "any terminal status for any reason" to "a halt whose reason names these substrings". A list means **ALL** substrings must be present (AND), not any-of — pick the one substring that's stable across Striim versions if the phrasing varies. Requires `expect_halt: true` (set alone it would be a silent no-op, and is rejected at load). Where the reason text comes from depends on the phase: a synchronous DEPLOY/START failure matches against the raised import error, which is always available; a **polled** terminal transition matches against the app-node server-log tail, which only exists in **docker** mode — on native single-node the test still PASSES but its record detail says `halt reason not checked (native mode)`, so grep `.slt.json` for that string if you need to know whether the reason was actually verified. In docker mode a log that cannot be read, or that has no text since the case deployed, FAILS the case, and the failure says why. It is a failure, not an assertion record, so an `xfail` on the `halt` tier does not absorb it. On the polled/docker path only the server-log text written since this case deployed is searched (a node whose log size could not be read at deploy is not searched; if no node can be read, the halt fails), and only in log records that name this case's namespace (`${NS}`). A record is a line that starts with a timestamp (`YYYY-MM-DD HH:MM:SS`) plus every line after it up to the next such line, so a stack trace belongs to the line that began it. Each app node's log is split separately: a record never continues from one node's log into another's, and lines before a node's first timestamped line are a record of their own. Each substring may come from a different record of this namespace. A sibling test's identical error text, in a record naming its own namespace, does not count. Pick a substring unique to your scenario, not a generic phrase. |
-| `recover` | mapping | no | — | interrupt the app after `post_start` work begins and before every assertion, restore it, then assert -- so the assertions describe what SURVIVED the interruption. See **`recover:`** below. Requires an assertion beyond `smoke` (which only re-checks RUNNING, something the phase already waits for), unless `expect_halt: true` asserts that the restart halts the app ([A restart that must halt](#a-restart-that-must-halt-expect_halt)). |
+| `recover` | mapping | no | — | interrupt the app after `post_start` work begins and before every assertion, restore it, then assert -- so the assertions describe what SURVIVED the interruption. See **`recover:`** below. Requires an assertion beyond `smoke` and `running` (which only re-check RUNNING, something the phase already waits for), unless `expect_halt: true` asserts that the restart halts the app ([A restart that must halt](#a-restart-that-must-halt-expect_halt)). |
 | `exact` | mapping | no | none | turns on exact comparison for the `data`, `diff` and `file` specs that carry their own `exact:`: every row counted, values compared by declared type. See **`exact:`** below |
 | `audit` | mapping | no | none | `{version: 1}` enables audited exact specs; each names its append writer, and Spanner also names its sink-generated delivery key |
 | `transactions` | list | no | `[]` | ordered Postgres session steps; see `transactions:` below |
@@ -522,7 +522,8 @@ seed:
 - `ddl` entries take neither key and reject both: schema has to exist before the reader and
   writer start, so it has exactly one lifecycle point.
 
-Reach for `after` when the app needs to settle past RUNNING before data arrives — a reader that
+Use [`wait_for`](#wait_for--run-once-stated-table-counts-hold) when rows somewhere show that the time has
+come. Reach for `after` when the app needs to settle past RUNNING before data arrives — a reader that
 has to establish a change stream or finish a snapshot, for example. It is a blunt instrument: a
 fixed sleep makes the test slower and can still be too short on a loaded machine, so prefer an
 assertion that waits for a condition where the framework offers one.
@@ -532,6 +533,50 @@ when the source's reader cannot report that it is reading and no `lifecycle:` pr
 RUNNING is not reading, and an Oracle seed committed 1 s after RUNNING was measured missed. A
 source whose driver waits for its reader, or a `lifecycle:` case, seeds without the floor; an
 explicit `after` replaces it.
+
+### `wait_for:` — run once stated table counts hold
+
+A seed with `when: post_start` or `post_recover` can wait for rows instead of time:
+
+<!-- snippet: fragment -->
+```yaml
+requires: [postgres, spanner]
+seed:
+  - file: parents.sql
+    db: postgres-source
+    when: post_start
+    wait_for:
+      timeout: 60s        # optional; default: the case's `timeout`
+      poll: 2s            # optional; default 1s, the pause between polls
+      counts:             # required: every count must hold in the same poll
+        - {db: spanner-google, table: '${TID}held', where: "kind = 'order'", rows: 30}
+        - {db: spanner-google, table: '${TID}parent', rows: 0}
+```
+
+`wait_for:` has the same form on [`recover.while_down`](#seeds-while-an-application-is-stopped-while_down)
+and its seeds, and on [`action: run_script`](#action-run_script--run-a-script-of-the-case).
+
+- **A count** needs `db` (a route of a service in `requires:`), `table`, and exactly one of `rows` (this
+  many) and `min_rows` (at least this many, 1 or more). `where` is one SQL condition. `table` and `where`
+  are token-rendered. Write `table` as an `assert.data` target is written: `${PG_TARGET_SCHEMA}.${TID}orders`
+  on Postgres, with the schema, and `${TID}orders` on Spanner. It can be any table the route's user can read;
+  the case need not have created it. It must exist at the first poll: a missing table fails the case at once,
+  so create in `ddl` a table the app would otherwise create on first use.
+- **Routes:** Postgres, Oracle, SQL Server, MySQL, Teradata, Vertica and Spanner. Only committed rows are
+  counted. A Kafka, GCS, Bigtable or BigQuery route is refused.
+- **Order:** the entry's `after` (or the 5 s floor below) passes first, then the counts are polled.
+- **When they do not hold in time**, the case fails and names every count: `wait_for before seed
+  parents.sql: the counts did not hold within 60s; last complete poll: spanner-google held where ...: 28 (wanted
+  30); ...`. A poll that ends after the time limit does not count. The seed does not run, and `xfail:`
+  does not absorb the failure. Any read error other than a time-out or a writer's lock fails the case at
+  once, and so does an app in `smoke`'s list that halts or crashes.
+- **One poll is not one snapshot.** The counts are read one after another. State counts that stay true
+  once reached.
+- `rows: 0` alone holds at the first poll. Pair it with a count that proves the work was done.
+- The wait is recorded as a `wait_for` assertion record with the counts it read.
+- `pre_deploy` seeds, `ddl` and action seeds do not take `wait_for`.
+
+Gallery: `framework-wait-for`, `framework-wait-for-spanner`.
 
 ### Postgres fixture SQL deadlines
 
@@ -626,6 +671,8 @@ in flight at the interruption are never replayed. `recover:` is how a test asks 
 | `sentinel` | Optional `true`, with the declared lifecycle sentinel |
 | `node` | Optional exact container role or hosting-flow selector; unavailable with `quiesce` |
 | `app` | `${APP}`; the application `stop` or `quiesce` interrupts and restores, token-rendered (`'${APP}_line'`). Only with `stop` and `quiesce`; refused with `node`, `trigger` and `sentinel` |
+| `while_down` | Optional: seeds and counts between the stop and the restart ([below](#seeds-while-an-application-is-stopped-while_down)). Only with `stop` and `quiesce` without `node`, `times: 1` and `expect_running: true` |
+| `restore_all` | Optional, only `true`: a `kill` brings back every application the TQL creates ([below](#every-application-after-a-kill-restore_all)). Only with `kill` without `node`; refused with `sentinel`, `expect_halt` and `expect_running: false` |
 
 <!-- snippet: fragment -->
 ```yaml
@@ -697,6 +744,44 @@ pass and would prove nothing. To prove the restart replayed a given seed, add
 
 Example: `scripts/live/regression/framework/framework-recover`, a writer on a tight commit policy
 that survives a `STOP`.
+
+### Seeds while an application is stopped (`while_down`)
+
+<!-- snippet: shape the seed file must exist in the test dir -->
+```yaml
+requires: [postgres]
+recover:
+  mode: stop
+  app: '${APP}_child'         # the application held; the others go on
+  while_down:
+    seed:
+      - {file: late.sql, db: postgres-source, after: 5s}    # counted from the stop
+    wait_for:                 # must hold before the application is started again
+      counts:
+        - {db: postgres-target, table: '${PG_TARGET_SCHEMA}.${TID}parent', rows: 2}
+assert:
+  data:
+    - {target: '${PG_TARGET_SCHEMA}.${TID}child', target_db: postgres-target, rows: 2}
+```
+
+At least one of `seed` and `wait_for` is needed. Each seed's file and route are checked at load. The seeds run in order, each after its own `after` and
+[`wait_for`](#wait_for--run-once-stated-table-counts-hold); then the block's `wait_for` is held; then the
+application is started. A seed entry takes `file`, `db`, `local`, `after` and `wait_for`, and no `when`.
+The application must stay stopped (DEPLOYED, STOPPED, CREATED or QUIESCED) throughout: if it is anything
+else before a seed, at a poll or before the restart, the case fails. Gallery: `framework-while-down`.
+
+### Every application after a kill (`restore_all`)
+
+`kill` takes down every application on the nodes. By default the framework waits only for `${APP}` and starts
+only that one if Striim has not brought it back itself (5.4.0.6 did in our runs). With `restore_all: true`:
+
+- the TQL must create at least two applications, or the case is refused at load;
+- every application the TQL creates must be RUNNING when the nodes are killed, or the case fails;
+- after the nodes are back, each one that is down and can be started is started in the TQL's order, and all must reach
+  RUNNING within the one restore time limit;
+- the `settle` and the gap between `times` cycles watch all of them.
+
+Pair it with [`assert: running: true`](#running--every-application-is-up). Gallery: `framework-restore-all`.
 
 ### A restart that must halt (`expect_halt`)
 
@@ -1202,6 +1287,50 @@ CREATE OR REPLACE SOURCE ChangeSource USING Global.MyCdcReaderV2 (
   `START`/`STOP`/`END APPLICATION`, `CREATE APPLICATION`; `--` comments are ignored), and unknown
   keys.
 - The fragment is rendered when the action runs, so it can use tokens captured before it.
+
+## `action: run_script` — run a script of the case
+
+Runs one bash script between two checks: the counts in `wait_for`, and the assertions after the actions.
+Use it for a step the product under test ships as a script, such as a repair.
+
+<!-- snippet: shape the script must exist in the test dir -->
+```yaml
+action:
+  - type: run_script
+    file: repair.sh                     # required, ends in .sh; in source_dir, or the test dir with local: true
+    args: ['--table', '${TID}parent']   # optional, token-rendered
+    env: {PG_URL: '${PG_URL}', PGPASSWORD: '${PG_TARGET_PASSWORD}'}   # optional, token-rendered
+    timeout: 5m                         # optional; default: the case's `timeout`
+    wait_for:                           # optional: held before the script starts
+      counts:
+        - {db: postgres-target, table: '${PG_TARGET_SCHEMA}.${TID}held', rows: 4}
+```
+
+- **What it can reach:** the script runs on the host, as the user running the tests, with that user's
+  files, network and Docker. It is not sandboxed. A path outside the test dir (or the example dir) is
+  refused at load.
+- **Isolation:** the checks for untokenized names do not read scripts. Pass every object name in `args` or
+  `env`, and touch only `${TID}`-named objects: a fixed name reaches other cases' rows in a parallel run.
+  Nothing the script creates is recorded or cleaned up, so drop it in the script.
+- **Start:** `bash <file> <args>`, in the test dir (without `local: true`, the example's dir if the
+  case has one), also for a script in a subfolder, with no input. The script's text
+  is not token-rendered.
+- **Environment:** `PATH`, `HOME`, `USER`, `LOGNAME`, `TMPDIR`, `TZ`, `LANG`, `LC_ALL` and `LC_CTYPE` from the
+  host, and what `env` names. Nothing else is inherited, `SLT_` settings and credentials included.
+- **Secrets:** pass them in `env`, under a name that says so (`..._PASSWORD`, `..._TOKEN`). The value is then
+  masked in the output, the failure message and the evidence. An argument with a credential token is
+  refused, because the process list shows arguments. Only the token's name is checked: do
+  not pass a URL that holds a password in `args` either. An encoded secret, such as base64, is not masked. The
+  record holds the names in `env`, never the values.
+- **Output:** stdout and stderr appear in the run's output line by line, up to 200 lines. The last 40 lines are
+  kept in the failure message and the `run_script` record.
+- **End:** exit 0 passes. Any other exit status, or no exit within `timeout`, fails the case before the
+  assertions, and `xfail:` does not absorb it. The script's process group is ended when it finishes or
+  runs out of time; a container it started, or a process that left the group, is not. A background process
+  that keeps the script's output open holds the step until `timeout`, which then fails it, even if the script
+  itself exited 0: redirect its output or wait for it.
+
+Gallery: `framework-run-script`.
 
 ## `xfail:` — expected to fail, on a named tier only
 
@@ -1871,8 +2000,8 @@ seeding before its reader starts and failing for a reason the manifest does not 
 
 The same rule applies to `assert:` tier names in live and integration cases alike. In a live
 case it also applies inside `op:`/`udf:` entries, `ddl:`, `seed:`, `server_files:` and
-`generate:` entries, `action:` entries (including `stop_start_cycle` and its `concurrent:`
-loops), `setup: bigtable:` and `setup: kafka:` entries, and every `data`, `diff`, `file`, `gcs`, `json`,
+`generate:` entries, `recover.while_down`, every `wait_for:`, `action:` entries (including `stop_start_cycle`
+and its `concurrent:` loops), `setup: bigtable:` and `setup: kafka:` entries, and every `data`, `diff`, `file`, `gcs`, `json`,
 `bigtable` and `kafka_equal` assertion spec. Those specs are also
 checked for their required keys at load (a `data` spec with no `min_rows`/`rows`/`match`, say,
 or a typed `exact` spec without the `target`, `path` or `source`/`target` its reader reads),
@@ -2024,6 +2153,20 @@ After the last tier of every case, smoke-only included, the status of each app i
 CRASH, HALT, TERMINATED or DEPLOY_FAILED fails the case (`entered terminal status ... after the last
 assertion`). Under `expect_halt` this read is skipped. An app that exits after that read, while the
 case is being torn down, is not seen.
+
+### `running` — every application is up
+
+<!-- snippet: fragment -->
+```yaml
+assert:
+  running: true
+```
+
+Every application the TQL creates must be RUNNING in one poll, within the case `timeout`. It is read after
+all other tiers, so it describes the applications as the case leaves them. CRASH, HALT, TERMINATED or
+DEPLOY_FAILED fails at once. The failure names each application that is not RUNNING, with its status. Only `true` is
+accepted; it cannot be combined with `expect_halt` or `recover.expect_running: false`, or named in `xfail:`.
+A bounded source that ends COMPLETED does not pass it.
 
 ### `placement` — live flow ownership
 

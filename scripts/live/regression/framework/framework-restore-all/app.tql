@@ -1,0 +1,50 @@
+-- Two applications, each with its own source table, replication slot and target table.
+CREATE NAMESPACE ${NS};
+USE ${NS};
+
+CREATE OR REPLACE APPLICATION ${APP} RECOVERY 10 SECOND INTERVAL;
+
+CREATE OR REPLACE SOURCE ParentSource USING Global.PostgreSQLReader (
+  ConnectionURL: '${PG_URL}',
+  Username: '${PG_SOURCE_USER}',
+  Password: '${PG_SOURCE_PASSWORD}',
+  Tables: '${PG_SOURCE_SCHEMA}.${TID}parent',
+  ReplicationSlotName: '${PG_SLOT}'
+) OUTPUT TO ParentStream;
+
+CREATE OR REPLACE TARGET ParentTarget USING Global.DatabaseWriter (
+  ConnectionURL: '${PG_URL}',
+  Username: '${PG_TARGET_USER}',
+  Password: '${PG_TARGET_PASSWORD}',
+  Tables: '${PG_SOURCE_SCHEMA}.${TID}parent,${PG_TARGET_SCHEMA}.${TID}parent',
+  BatchPolicy: 'EventCount:100,Interval:1',
+  CommitPolicy: 'EventCount:100,Interval:1'
+) INPUT FROM ParentStream;
+
+END APPLICATION ${APP};
+
+CREATE OR REPLACE APPLICATION ${APP}_child RECOVERY 10 SECOND INTERVAL;
+
+CREATE OR REPLACE SOURCE ChildSource USING Global.PostgreSQLReader (
+  ConnectionURL: '${PG_URL}',
+  Username: '${PG_SOURCE_USER}',
+  Password: '${PG_SOURCE_PASSWORD}',
+  Tables: '${PG_SOURCE_SCHEMA}.${TID}child',
+  ReplicationSlotName: '${PG_SLOT}_child'
+) OUTPUT TO ChildStream;
+
+CREATE OR REPLACE TARGET ChildTarget USING Global.DatabaseWriter (
+  ConnectionURL: '${PG_URL}',
+  Username: '${PG_TARGET_USER}',
+  Password: '${PG_TARGET_PASSWORD}',
+  Tables: '${PG_SOURCE_SCHEMA}.${TID}child,${PG_TARGET_SCHEMA}.${TID}child',
+  BatchPolicy: 'EventCount:100,Interval:1',
+  CommitPolicy: 'EventCount:100,Interval:1'
+) INPUT FROM ChildStream;
+
+END APPLICATION ${APP}_child;
+
+DEPLOY APPLICATION ${APP};
+START APPLICATION ${APP};
+DEPLOY APPLICATION ${APP}_child;
+START APPLICATION ${APP}_child;

@@ -32,6 +32,11 @@ def coerce_cell(v):
     return str(v)
 
 
+def where_clause(where: str | None) -> str:
+    """The end of a count over a table; ``where`` is one condition, or None for every row."""
+    return f" WHERE {where}" if where else ""
+
+
 def split_sql_statements(sql: str) -> list[str]:
     """Split a plain-SQL script into individual statements on ``;`` — but NOT a ``;`` that
     sits inside a single-quoted string literal (Standard-SQL ``''`` escape honored). ``--`` line

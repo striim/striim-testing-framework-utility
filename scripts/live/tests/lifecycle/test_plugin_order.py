@@ -35,7 +35,7 @@ def test_hook_markers_full_order():
         "ledger.claim_exact_file(ctx",                                  # H7 exact claims
         "_deploy_tql_once_retrying(",                                   # deploy
         "_slt_lifecycle.smoke_and_ready(",                              # H3 readiness
-        "_post_seed = [(db, f, a)",                                     # ordered changes
+        "_post_seed = [(e[0], e[1], e[3],",                                     # ordered changes
         "_slt_lifecycle.complete(",                                     # H4 completion + stability
         "assert_data(",                                                 # assertions
         "cleanup = _slt_ownership.run_cleanup(",                        # H8 cleanup in the finally

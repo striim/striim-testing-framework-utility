@@ -1,0 +1,39 @@
+name: framework-wait-for
+depth: smoke
+purpose: A seed with wait_for runs only once the stated table counts hold, so a change to the target follows the delivery instead of a guessed delay
+
+tql: app.tql
+
+ddl:
+  - {file: ddl_source.sql, db: postgres-source}
+  - {file: ddl_target.sql, db: postgres-target}
+  - {file: slot.sql, db: postgres-source}
+
+seed:
+  - file: seed.sql
+    db: postgres-source
+    when: post_start
+  # Runs once both counts hold in the same poll. If they never do, the case fails with the counts it saw.
+  - file: second.sql
+    db: postgres-target
+    when: post_start
+    wait_for:
+      timeout: 120s
+      poll: 2s
+      counts:
+        - {db: postgres-target, table: '${PG_TARGET_SCHEMA}.${TID}tgt', rows: 3}
+        - {db: postgres-target, table: '${PG_TARGET_SCHEMA}.${TID}tgt', where: "id <= '2'", min_rows: 2}
+
+topology: single
+requires: [postgres]
+
+assert:
+  smoke: true
+  data:
+    - target: ${PG_TARGET_SCHEMA}.${TID}tgt
+      target_db: postgres-target
+      match: expected/tgt.csv     # second.sql found all three rows
+      rows: 3
+
+timeout: 300
+tags: [framework, postgres, regression]

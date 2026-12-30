@@ -205,6 +205,7 @@ tier, and in the integration tier stops the run at collection. `striim-test doct
 | `seed:` `after:` delays, `post_recover` | **supported, not exercised here** (`framework-seed-after`, `framework-seed-phases`) |
 | `recover:` `stop`, `quiesce` | **supported, not exercised here** (`framework-recover`, `framework-recover-quiesce`) |
 | `recover:` `kill` | **supported, not exercised here**, Docker mode only (`framework-recover-kill`). Without `node:` it kills all app-node containers; with `node:` it selects one. Other apps on affected nodes are interrupted |
+| `wait_for:` on seeds, `recover:` `while_down` and `restore_all`, `assert: running`, `action:` `run_script` | **tested** on Postgres and the Spanner emulator, Striim 5.4.0.6, Docker on a Mac: `framework-wait-for`, `framework-wait-for-spanner`, `framework-while-down`, `framework-restore-all`, `framework-run-script`. In those runs Striim brought the killed apps back itself, so `restore_all`'s own START has hermetic coverage only |
 | `xfail:` | **supported, not exercised here** |
 | `disabled:` | **supported, not exercised here** |
 | `action:` (`stop_start_cycle`, `drop_recreate_app`) | **supported, not exercised here** |

@@ -25,6 +25,7 @@ from livetest.striim import StriimClient, probe_reachable, TERMINAL_STATUSES, PO
 from livetest.assertions import AssertionFailed, ExpectedAssertionFailure
 from livetest.resultschema import write_sidecar
 from livetest.assertions.smoke import SETTLE_SECONDS as _SMOKE_SETTLE_SECONDS, assert_smoke
+from livetest.assertions.running import assert_running
 from livetest.assertions.data import assert_data, parse_data_specs
 from livetest.assertions.diff import assert_diff, parse_diff_specs
 from livetest.assertions.file import assert_file, parse_file_specs
@@ -45,6 +46,7 @@ from livetest import recovery
 from livetest import poisonrecovery as _poison
 from livetest import outage
 from livetest import appactions
+from livetest import waitfor
 from livetest import tryout as _tryout
 from livetest.striimfile import (
     read_server_files, clear_server_files, clear_server_dir, clear_op_checkpoints, ensure_server_dir,
@@ -208,8 +210,10 @@ def _cluster_provision_lock() -> Path:
 
 def _restore_then_post_recover(restore, run_files, seeds, settle, last,
                                 sleep=time.sleep, now=time.monotonic, hb=None, report=None, post_restore=None, after_restore=None,
-                                status=None, app="the app"):
+                                status=None, app="the app", wait_counts=None):
     """Restore one recovery cycle and seed after the last restore when configured.
+
+    A seed is (db, file, after), or (db, file, after, wait_for); `wait_counts(spec, what)` runs the latter.
 
     `status`, a reader of the app's current status, watches the settle that follows post-recover
     inputs the way restore() watches its own (recovery.watched_settle): a crash during it fails
@@ -229,11 +233,13 @@ def _restore_then_post_recover(restore, run_files, seeds, settle, last,
         hb = lambda _label: lambda _elapsed, _total: None
 
     _pr0 = now()
-    for _db, _f, _after in _post_rec:
+    for _db, _f, _after, *_wait in _post_rec:
         _hb_pr = hb(f"waiting to seed {_f} after the restore")
         while now() - _pr0 < _after:
             _hb_pr(now() - _pr0, _after)
             sleep(max(0.0, min(2.0, _after - (now() - _pr0))))
+        if _wait and _wait[0]:
+            wait_counts(_wait[0], f"seed {_f}")
         run_files([(_db, _f)])
     _hb_s = hb("recover: settling after the post-recover seed")
     if status is not None:
@@ -3458,7 +3464,7 @@ class LiveItem(pytest.Item):
                 smoke_spec = m.assert_.get("smoke")
                 smoke_apps = [f"{app}{suffix}" for suffix in smoke_spec] if isinstance(smoke_spec, list) else [app]
 
-                def _terminal_probe(after_last=False):
+                def _terminal_probe(after_last=False, when="during assertion polling"):
                     # Under expect_halt the halt is the EXPECTED end state, and a data/diff
                     # assertion is then a question about what the target holds after it --
                     # "did a fragment of the failed transaction land?" -- so the poll must
@@ -3469,8 +3475,20 @@ class LiveItem(pytest.Item):
                     for a in smoke_apps:
                         st = client.current_status(a)
                         if st in TERMINAL_STATUSES:
-                            when = "after the last assertion" if after_last else "during assertion polling"
+                            when = "after the last assertion" if after_last else when
                             raise AssertionError(f"{m.name}: {a} entered terminal status {st!r} {when}")
+
+                def _all_apps() -> list:
+                    return recovery.tql_applications(render((m.source_dir / m.tql).read_text(), tokens), ns)
+
+                def _wait_counts(spec, what, probe=None):
+                    if spec is None:
+                        return
+                    _report(m.name, f"waiting for {len(spec['counts'])} table count(s) before {what}")
+                    waitfor.wait(spec, what=what, admins=admins, tokens=tokens, default_timeout=m.timeout,
+                                 record=self._slt_records.append,
+                                 status_probe=probe or (lambda: _terminal_probe(when=f"before {what}")),
+                                 progress=_hb(f"waiting for table counts before {what}"))
 
                 ran = False
 
@@ -3583,8 +3601,8 @@ class LiveItem(pytest.Item):
                     _cp_spec = (parse_checkpoint_history_spec(m.assert_["checkpoint_history"])
                                 if (m.assert_ or {}).get("checkpoint_history") is not None else None)
                     _cp_witness = CheckpointWitness(client, app) if isinstance(_cp_spec, dict) else None
-                    _post_seed = [(db, f, a) for db, f, when, a in m.seed_files
-                                  if when == "post_start"]
+                    _post_seed = [(e[0], e[1], e[3], getattr(e, "wait_for", None)) for e in m.seed_files
+                                  if e[2] == "post_start"]
                     if _post_seed and _await_running_for_seed():
                         for _svc, _drv, _mode, _mark in reader_waits:
                             # RUNNING is not reading: StartPosition NOW misses a row committed
@@ -3602,7 +3620,7 @@ class LiveItem(pytest.Item):
                         # settle went to 1 s, its 5 s covered this for every such case.
                         _floor = _post_start_seed_floor(bool(reader_waits), m.lifecycle is not None,
                                                         _smoke_settled)
-                        for _db, _f, _after in _post_seed:
+                        for _db, _f, _after, _wait_for in _post_seed:
                             if not _after and _floor:
                                 _after = _floor
                             if _after:
@@ -3616,6 +3634,7 @@ class LiveItem(pytest.Item):
                                     # is indistinguishable from a hung run in the console.
                                     _hb_wait(_elapsed, _after)
                                     time.sleep(min(2.0, _left))
+                            _wait_counts(_wait_for, f"seed {_f}")
                             if _cp_witness is not None and _f == _cp_spec["predates"]:
                                 _cp_witness.capture("seed")
                             _run_files([(_db, _f)])
@@ -3657,6 +3676,14 @@ class LiveItem(pytest.Item):
                         _rc = m.recover
                         # The application stop/quiesce acts on: recover.app, else ${APP}.
                         _rc_app = render(_rc["app"], tokens) if "app" in _rc else app
+                        _rc_others = []       # recover.restore_all: every other application
+                        if _rc.get("restore_all"):
+                            _rc_others = _all_apps()
+                            _rc_app = app if app in _rc_others else _rc_others[0]
+                            _rc_others.remove(_rc_app)
+                        def _rc_status():
+                            return recovery.all_status(client, (_rc_app, *_rc_others)) if _rc_others \
+                                else client.current_status(_rc_app)
                         from livetest.recovery_sentinel import run as _post_recovery_sentinel
                         _ok, _why = recovery.supported(_rc["mode"], ctx, node=_rc.get("node"))
                         if not _ok:
@@ -3677,7 +3704,7 @@ class LiveItem(pytest.Item):
                             if _wait:
                                 # Cycles 2..N watch the app the previous cycle restored.
                                 _wait_before_interrupt(
-                                    _wait, status=(lambda: client.current_status(_rc_app)) if _i else None,
+                                    _wait, status=_rc_status if _i else None,
                                     hb=_hb(f"waiting to {_rc['mode']} the app{_tag}"), app=_rc_app)
                             _report(m.name, f"recover: interrupting {'app' if _rc_app == app else _rc_app} ({_rc['mode']}){_tag}")
                             # verify_timeout tracks the manifest's own timeout instead of
@@ -3710,6 +3737,9 @@ class LiveItem(pytest.Item):
                                 if _rc.get("expect_halt"):
                                     recovery.require_running_before_interrupt(
                                         client, dict.fromkeys([_rc_app, *smoke_apps]))
+                                if _rc_others:
+                                    recovery.require_running_before_interrupt(
+                                        client, (_rc_app, *_rc_others), why=recovery.RESTORE_ALL_NEEDS_RUNNING)
                             def _issue_interrupt():
                                 nonlocal log_marks
                                 if _rc.get("expect_halt"):
@@ -3731,17 +3761,36 @@ class LiveItem(pytest.Item):
                                 before_issue=_before_fault)
                             if _rc.get("trigger", {}).get("kind") == "checkpoint" and "above" not in _rc["trigger"]:
                                 _progress_baseline = _progress_observed["value"]
+                            if _rc.get("while_down"):
+                                _down_at = time.monotonic()
+                                def _still_down(what):
+                                    _terminal_probe(when=f"before {what}")
+                                    _st = client.current_status(_rc_app)
+                                    if _st not in recovery.STOPPED:
+                                        raise recovery.RecoveryError(
+                                            f"{_rc_app} is {_st} before {what}: recover.while_down needs it to "
+                                            f"stay stopped until the restart")
+                                _steps = [(f"seed {_f}", _db, _f, _a, _w) for _db, _f, _a, _w in _rc["while_down"]["seed"]]
+                                _steps.append(("the restart", None, None, 0, _rc["while_down"]["wait_for"]))
+                                for _what, _db, _f, _a, _w in _steps:
+                                    _wait_before_interrupt(_down_at + _a - time.monotonic(),
+                                                           hb=_hb(f"recover: {_rc_app} is stopped, waiting for {_what}"))
+                                    _wait_counts(_w, _what, probe=lambda: _still_down(_what))
+                                    _still_down(_what)
+                                    if _f is not None:
+                                        _report(m.name, f"recover: seeding {_f} while {_rc_app} is stopped")
+                                        _run_files([(_db, _f)])
                             _report(m.name, f"recover: restoring {'app' if _rc_app == app else _rc_app}{_tag}")
                             # `when: post_recover` seeds: after the LAST
                             # restore reaches RUNNING, before the settle -- a parent that
                             # arrives only after the restart. Their `after` counts from RUNNING.
-                            _post_rec = [(db, f, a) for db, f, when, a in m.seed_files
-                                         if when == "post_recover"]
+                            _post_rec = [(e[0], e[1], e[3], getattr(e, "wait_for", None)) for e in m.seed_files
+                                         if e[2] == "post_recover"]
                             def _restore_cycle(_settle):
                                 status = _fault_target.restore(expect_running=_rc["expect_running"], settle=_settle) \
                                     if _fault_target is not None else recovery.restore(
                                     client, ctx, _rc_app, _rc["mode"], timeout=m.timeout,
-                                    settle=_settle,
+                                    settle=_settle, **({"others": _rc_others} if _rc_others else {}),
                                     expect_running=_rc["expect_running"],
                                     expect_halt=_rc.get("expect_halt", False),
                                     record=self._slt_records.append,
@@ -3767,8 +3816,9 @@ class LiveItem(pytest.Item):
                                 settle=_rc["settle"],
                                 last=_last,
                                 hb=_hb,
-                                status=(lambda: client.current_status(_rc_app)) if _rc["expect_running"] else None,
-                                app=_rc_app,
+                                status=_rc_status if _rc["expect_running"] else None,
+                                app="an application" if _rc_others else _rc_app,
+                                wait_counts=_wait_counts,
                                 report=lambda msg: _report(m.name, msg))
                         # The outage and the post_recover inputs are not lag: the diff's clock
                         # restarts when the last of them landed.
@@ -4089,6 +4139,18 @@ class LiveItem(pytest.Item):
                                     _report(m.name, f"action: seeding after the recompile "
                                                     f"({len(action_spec['seed'])} file(s))")
                                     _run_action_seeds(action_spec["seed"], _ar_running_at, _ar_app)
+                            elif action_spec["type"] == "run_script":
+                                _rs_file = action_spec["file"]
+                                _wait_counts(action_spec["wait_for"], f"script {_rs_file}")
+                                _rs_path = m.file_path(_rs_file)
+                                self._slt_inputs.record("script", _rs_file, path=_rs_path)
+                                _report(m.name, f"action: run_script {_rs_file}")
+                                appactions.run_script(
+                                    action_spec, _rs_path.resolve(),
+                                    (m.dir if _rs_file in m.local_files else m.source_dir).resolve(),
+                                    tokens, m.timeout, record=self._slt_records.append,
+                                    report=lambda msg: _report(m.name, msg))
+                                _report(m.name, f"action: {_rs_file} finished")
                             elif action_spec["type"] == "service_outage":
                                 _so_svc = action_spec["service"]
                                 _so_cycles = action_spec["cycles"]
@@ -4363,6 +4425,12 @@ class LiveItem(pytest.Item):
                             xspecs, ns, timeout=m.timeout, status_probe=_terminal_probe,
                             progress=_hb("asserting jmx"))
                         ran = True
+                    if m.assert_.get("running"):
+                        # Last, so it describes the applications as the case leaves them.
+                        _report(m.name, "asserting: running")
+                        self._slt_records += assert_running(client, _all_apps(), timeout=m.timeout,
+                                                            progress=_hb("asserting running"))
+                        ran = True
                     # A polling tier reads the status only before each read, and smoke only through
                     # its settle: an app that dies after the last passing read would pass. One read
                     # after the last tier closes that window (skipped under expect_halt).
@@ -4374,7 +4442,7 @@ class LiveItem(pytest.Item):
                     self._slt_records.extend(e.records)
                     raise
             if not ran:
-                pytest.fail(f"{m.name}: no supported assertion ran (supported: smoke, data, diff, file, gcs, json, bigtable, kafka_equal, monitor, checkpoint_history, jmx)")
+                pytest.fail(f"{m.name}: no supported assertion ran (supported: smoke, data, diff, file, gcs, json, bigtable, kafka_equal, monitor, checkpoint_history, jmx, running)")
             succeeded = True
         finally:
             _tx_cleanup_error = None

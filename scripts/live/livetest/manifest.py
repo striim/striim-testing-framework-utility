@@ -28,7 +28,7 @@ XFAIL_TIERS_DEFAULT = XFAIL_TIERS_ALLOWED - {"placement"}
 # The `assert:` tiers runtest reads; any other key would check nothing.
 VALID_ASSERT_TIERS = frozenset(
     {"smoke", "data", "diff", "file", "gcs", "json", "bigtable", "kafka_equal", "monitor", "checkpoint_history",
-     "jmx", "placement"})
+     "jmx", "placement", "running"})
 VALID_SEED_WHEN = {"pre_deploy", "post_start", "post_recover"}
 _SETUP_KINDS = frozenset({"bigtable", "kafka"})
 # Every key load_manifest reads. Anything else is a typo or a key dropped in a schema change,
@@ -72,7 +72,8 @@ _TOKEN_NAME = re.compile(r"[A-Z][A-Z0-9_]*\Z")
 #              CONTROL arm: a test that loses data under `stop` and not under `quiesce` has
 #              localised the fault to the shutdown path rather than to the pipeline.
 VALID_RECOVER_MODES = {"kill", "stop", "quiesce", "restart"}
-_RECOVER_KEYS = {"mode", "after", "settle", "expect_running", "times", "every", "trigger", "sentinel", "node", "app"}
+_RECOVER_KEYS = {"mode", "after", "settle", "expect_running", "times", "every", "trigger", "sentinel", "node", "app",
+                 "while_down", "restore_all"}
 _SERVICE_OUTAGE_KEYS = {"type", "service", "cycles", "delay_before", "down_for", "signal",
                         "ready_timeout", "settle", "concurrent", "halts", "member"}
 _SERVICE_OUTAGE_HALTS_KEYS = {"contains", "timeout", "restart"}
@@ -91,6 +92,7 @@ _SERVER_FILE_KEYS = {"file", "dest", "when", "load", "on_agent"}
 _GENERATE_KEYS = {"kind", "workload", "dest", "when", "on_agent"}
 _CONCURRENT_KEYS = {"db", "file", "loop_interval"}
 _STOP_START_CYCLE_KEYS = {"type", "cycles", "delay_before_stop", "stop_duration", "concurrent"}
+_RUN_SCRIPT_KEYS = {"type", "file", "local", "args", "env", "timeout", "wait_for"}
 # How alter_recompile takes the app down before the swap: STOP (no flush) or QUIESCE (the drain).
 _ALTER_RECOMPILE_INTERRUPTS = ("stop", "quiesce")
 # Statements alter_recompile writes itself around the fragment. A fragment carrying one would
@@ -317,6 +319,19 @@ def _parse_zeroable_duration(value, field_name: str, path=None) -> float:
             None: amount, "s": amount}[m.group(2)]
 
 
+def _parse_positive_duration(value, field_name: str, path=None) -> float:
+    seconds = _parse_zeroable_duration(value, field_name, path)
+    if seconds <= 0:
+        raise ManifestError(f"{path}: '{field_name}' must be greater than 0, got {value!r}")
+    return seconds
+
+
+class SeedEntry(tuple):
+    """A `seed:` entry with `wait_for:`. It unpacks and compares as the (db, file, when, after) tuple every
+    other entry is; the runner reads ``getattr(entry, "wait_for", None)``."""
+    wait_for = None
+
+
 def _normalize_file_specs(raw, field_name: str, path=None, allow_when: bool = False,
                           refs_out: list | None = None) -> list:
     # ddl/seed accept a plain string (→ the default "postgres-source" route) or a list
@@ -372,9 +387,10 @@ def _normalize_file_specs(raw, field_name: str, path=None, allow_when: bool = Fa
                 raise ManifestError(
                     f"'{field_name}' list items need a 'file' (plus an optional 'db' "
                     f"route): {item!r}")
-            unknown = sorted(str(k) for k in item if k not in _FILE_ENTRY_KEYS | {"when", "after"})
+            unknown = sorted(str(k) for k in item if k not in _FILE_ENTRY_KEYS | {"when", "after"}
+                             | ({"wait_for"} if allow_when else set()))
             if unknown:
-                allowed = _FILE_ENTRY_KEYS | ({"when", "after"} if allow_when else set())
+                allowed = _FILE_ENTRY_KEYS | ({"when", "after", "wait_for"} if allow_when else set())
                 raise ManifestError(
                     f"{path}: '{field_name}' entry has unknown key(s) {unknown} -- allowed: "
                     f"{sorted(allowed)}: {item!r}")
@@ -416,7 +432,16 @@ def _normalize_file_specs(raw, field_name: str, path=None, allow_when: bool = Fa
                         f"start, or after the recover: restore), so it is only meaningful with "
                         f"'when: post_start' or 'when: post_recover': {item!r}")
                 after = _parse_after(item["after"], field_name, path)
-            out.append((route or "postgres-source", item["file"], when, after))
+            entry = (route or "postgres-source", item["file"], when, after)
+            if "wait_for" in item:
+                if when == "pre_deploy":
+                    raise ManifestError(
+                        f"{path}: '{field_name}' entry sets 'wait_for' with 'when: pre_deploy': no app runs "
+                        f"yet, so no count can change; use 'when: post_start' or 'when: post_recover': {item!r}")
+                from livetest import waitfor
+                entry = SeedEntry(entry)
+                entry.wait_for = waitfor.normalize(item["wait_for"], f"'{field_name}' entry {item['file']!r}", path)
+            out.append(entry)
         return out
     raise ManifestError(f"'{field_name}' must be a string or a list of {{file, db}}")
 
@@ -742,6 +767,82 @@ def _normalize_module_entry(mod: dict, key: str, i: int | None, path) -> dict:
             "agent-side placement")
     return {"jar": jar, "token": token, "kind": key, "upload": upload, "on_agent": on_agent}
 
+def _check_route(db, label: str, path, requires) -> None:
+    """Refuse a `db:` that is not a route of a service in `requires:`."""
+    from livetest import registry
+    try:   # by a service's name first; a family is read only when no name matches
+        owned = (any(db == s or str(db).startswith(f"{s}-") for s in requires)
+                 or any(registry.owns_route(s, str(db)) for s in requires))
+    except registry.RegistryError as e:
+        raise ManifestError(f"{path}: {label}: {e}") from e
+    if not owned:
+        raise ManifestError(
+            f"{path}: {label} db {db!r} is not a route of a "
+            f"service in 'requires' {requires} (routes are '<service>-<role>' or "
+            f"'<family>-<role>', e.g. postgres-source)")
+
+
+def _check_wait_routes(seed_files, recover, action_specs, requires, path) -> None:
+    down = (recover or {}).get("while_down") or {"seed": [], "wait_for": None}
+    waits = [(f"'seed' entry {e[1]!r}", getattr(e, "wait_for", None)) for e in seed_files]
+    waits += [(f"'recover.while_down.seed' entry {e[1]!r}", e[3]) for e in down["seed"]]
+    waits += [("'recover.while_down'", down["wait_for"])]
+    waits += [(f"action[{i}] 'run_script'", a.get("wait_for")) for i, a in enumerate(action_specs)]
+    for label, spec in waits:
+        for j, c in enumerate(spec["counts"] if spec else []):
+            _check_route(c["db"], f"{label} 'wait_for' counts[{j}]", path, requires)
+
+
+def _check_tql_applications(tql_path, path, *, running: bool, restore_all: bool) -> None:
+    if not (running or restore_all):
+        return
+    from livetest.recovery import tql_applications
+    try:
+        text = tql_path.read_text()
+    except OSError:
+        return      # a missing TQL file is reported where it is read
+    apps = tql_applications(text, "${NS}")
+    if running and not apps:
+        raise ManifestError(f"{path}: 'assert.running' covers the applications {tql_path.name} creates, and it "
+                            f"creates none")
+    if restore_all and len(apps) < 2:
+        raise ManifestError(f"{path}: 'recover.restore_all' brings back every application {tql_path.name} creates, "
+                            f"and it creates {len(apps)}; without it 'mode: kill' already brings back ${{APP}}")
+
+
+def _normalize_run_script(action: dict, label: str, path, source_dir, refs_out: list) -> dict:
+    """The `run_script` step: a bash script of the case or its example, with the arguments and environment
+    the step names."""
+    from livetest import waitfor
+    unknown = sorted(str(k) for k in action if k not in _RUN_SCRIPT_KEYS)
+    if unknown:
+        raise ManifestError(f"{path}: {label} has unknown key(s) {unknown} -- "
+                            f"allowed: {sorted(_RUN_SCRIPT_KEYS - {'type'})}")
+    name = action.get("file")
+    if not isinstance(name, str) or not name.endswith(".sh"):
+        raise ManifestError(f"{path}: {label} needs a 'file', a bash script ending in .sh, got {name!r}")
+    local = _parse_local(action, label, path)
+    _test_dir_file(name, label, path, path.parent if local else source_dir)
+    refs_out.append((name, local))
+    args = action.get("args", [])
+    if not isinstance(args, list) or not all(isinstance(a, (str, int, float)) and not isinstance(a, bool) for a in args):
+        raise ManifestError(f"{path}: {label} 'args' must be a list of strings or numbers, got {args!r}")
+    from livetest.evidence import _SECRET_NAME
+    for a in args:      # the process list shows arguments
+        named = [n for n in re.findall(r"\$\{([^}]*)\}", str(a)) if _SECRET_NAME.search(n)]
+        if named:
+            raise ManifestError(f"{path}: {label} 'args' carries the credential {named}; pass it in 'env'")
+    env = action.get("env", {})
+    if not isinstance(env, dict) or not all(
+            isinstance(k, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k)
+            and isinstance(v, (str, int, float)) and not isinstance(v, bool) for k, v in env.items()):
+        raise ManifestError(f"{path}: {label} 'env' must map variable names to strings or numbers")
+    return {"type": "run_script", "file": name,
+            "args": [str(a) for a in args], "env": {k: str(v) for k, v in env.items()},
+            "timeout": _parse_positive_duration(action["timeout"], "run_script timeout", path) if "timeout" in action else None,
+            "wait_for": waitfor.normalize(action["wait_for"], label, path) if "wait_for" in action else None}
+
+
 def _parse_concurrent(action: dict, i: int, path, requires) -> list:
     """An action's optional `concurrent:` SQL loops, run on background threads."""
     concurrent_raw = action.get("concurrent", [])
@@ -763,17 +864,7 @@ def _parse_concurrent(action: dict, i: int, path, requires) -> list:
             if not op_db:
                 raise ManifestError(
                     f"{path}: action[{i}] concurrent[{j}] must have 'db' key")
-            from livetest import registry
-            try:   # by a service's name first; a family is read only when no name matches
-                owned = (any(op_db == s or str(op_db).startswith(f"{s}-") for s in requires)
-                         or any(registry.owns_route(s, str(op_db)) for s in requires))
-            except registry.RegistryError as e:
-                raise ManifestError(f"{path}: action[{i}] concurrent[{j}]: {e}") from e
-            if not owned:
-                raise ManifestError(
-                    f"{path}: action[{i}] concurrent[{j}] db {op_db!r} is not a route of a "
-                    f"service in 'requires' {requires} (routes are '<service>-<role>' or "
-                    f"'<family>-<role>', e.g. postgres-source)")
+            _check_route(op_db, f"action[{i}] concurrent[{j}]", path, requires)
             op_file = op.get("file")
             if not op_file:
                 raise ManifestError(
@@ -788,7 +879,38 @@ def _parse_concurrent(action: dict, i: int, path, requires) -> list:
     return concurrent_ops
 
 
-def _normalize_recover(raw, path) -> dict | None:
+def _normalize_while_down(raw, path, refs_out: list | None) -> dict:
+    """`recover.while_down` -> {"seed": [(db, file, after, wait_for or None)], "wait_for": spec or None}."""
+    from livetest import waitfor
+    label = "recover.while_down"
+    if not isinstance(raw, dict) or not raw:
+        raise ManifestError(f"{path}: '{label}' must be a mapping with 'seed' and/or 'wait_for', got {raw!r}")
+    unknown = sorted(str(k) for k in raw if k not in ("seed", "wait_for"))
+    if unknown:
+        raise ManifestError(f"{path}: '{label}' has unknown key(s) {unknown} -- allowed: ['seed', 'wait_for']")
+    seeds = []
+    if "seed" in raw:
+        items = raw["seed"] if isinstance(raw["seed"], list) else [raw["seed"]]
+        if not items or None in items:
+            raise ManifestError(f"{path}: '{label}.seed' must name at least one file")
+        for item in items:
+            wait, after = None, 0.0
+            if isinstance(item, dict):
+                if "when" in item:
+                    raise ManifestError(f"{path}: '{label}.seed' entry has 'when'; it runs while the app is "
+                                        f"stopped -- use 'after' to delay it: {item!r}")
+                if "wait_for" in item:
+                    wait = waitfor.normalize(item["wait_for"], f"'{label}.seed' entry {item.get('file')!r}", path)
+                if "after" in item:
+                    after = _parse_after(item["after"], f"{label}.seed", path)
+                item = {k: v for k, v in item.items() if k not in ("wait_for", "after")}
+            (db, file), = _normalize_file_specs([item], f"{label}.seed", path, refs_out=refs_out)
+            seeds.append((db, file, after, wait))
+    wait = waitfor.normalize(raw["wait_for"], f"'{label}'", path) if "wait_for" in raw else None
+    return {"seed": seeds, "wait_for": wait}
+
+
+def _normalize_recover(raw, path, refs_out: list | None = None) -> dict | None:
     """Normalize the `recover:` block into {mode, after, settle, expect_running} or None.
 
     Absent means no recovery phase, which is every existing test -- the phase is opt-in and
@@ -893,6 +1015,27 @@ def _normalize_recover(raw, path) -> dict | None:
             raise ManifestError(
                 f"{path}: 'recover.app' cannot be combined with {', '.join(clash)} -- those read ${{APP}}")
         result["app"] = rec_app.strip()
+    if "while_down" in raw:
+        if mode not in ("stop", "quiesce") or "node" in raw:
+            raise ManifestError(
+                f"{path}: 'recover.while_down' needs mode stop or quiesce without 'node' -- it runs while one "
+                f"application is stopped and the rest go on")
+        if times > 1 or not expect_running:
+            raise ManifestError(
+                f"{path}: 'recover.while_down' needs 'times: 1' and 'expect_running: true' -- its seeds run "
+                f"once, between the stop and the restart")
+        result["while_down"] = _normalize_while_down(raw["while_down"], path, refs_out)
+    if "restore_all" in raw:
+        if raw["restore_all"] is not True:
+            raise ManifestError(f"{path}: 'recover.restore_all' must be true when given, got {raw['restore_all']!r}")
+        if mode != "kill" or "node" in raw:
+            raise ManifestError(
+                f"{path}: 'recover.restore_all' needs 'mode: kill' without 'node' -- only that stops every "
+                f"application")
+        if not expect_running or "sentinel" in raw:
+            raise ManifestError(
+                f"{path}: 'recover.restore_all' cannot be combined with 'expect_running: false' or 'sentinel'")
+        result["restore_all"] = True
     if "sentinel" in raw:
         if raw["sentinel"] is not True or not expect_running:
             raise ManifestError(f"{path}: invalid-post-recovery-sentinel: sentinel must be true and expect_running must be true")
@@ -923,7 +1066,8 @@ def _check_recover_halt(raw: dict, recover: dict, contains: tuple, path) -> None
             f"{path}: 'recover.times: {recover['times']}' cannot be combined with 'expect_halt: "
             f"true' -- {why}, so there is no second cycle to interrupt")
     rec_raw = raw.get("recover") or {}
-    refused = [f"recover.{k}" for k in ("expect_running", "settle", "sentinel", "node") if k in rec_raw]
+    refused = [f"recover.{k}" for k in ("expect_running", "settle", "sentinel", "node",
+                                        "while_down", "restore_all") if k in rec_raw]
     if any(w == "post_recover" for _db, _f, w, _a in
            _normalize_file_specs(raw.get("seed"), "seed", path, allow_when=True)):
         refused.append("a 'when: post_recover' seed")
@@ -1479,7 +1623,9 @@ def load_manifest(path: Path) -> TestManifest:
                           "expect_halt_contains to the halt reason. This becomes an error in a "
                           "later release.")
 
-    recover = _normalize_recover(raw.get("recover"), path)
+    # Every ddl/seed/upload/script name with its `local:` flag, gathered as each block is parsed.
+    file_refs: list = []
+    recover = _normalize_recover(raw.get("recover"), path, file_refs)
     # `when: post_recover` seeds run after the (last) recover: restore reaches RUNNING, before
     # the settle -- e.g. a parent that arrives only after the restart.
     if not recover and any(w == "post_recover" for _db, _f, w, _a in
@@ -1570,10 +1716,17 @@ def load_manifest(path: Path) -> TestManifest:
     # A recover phase whose result nothing inspects proves nothing: the app was interrupted
     # and restarted, and no claim was made about what survived. `smoke: true` alone does not
     # count -- it only re-asserts RUNNING, which `recover` already waits for.
-    if recover and not expect_halt and not (set(assert_ or {}) - {"smoke"}):
+    if recover and not expect_halt and not (set(assert_ or {}) - {"smoke", "running"}):
         raise ManifestError(
-            f"{path}: 'recover' requires an assertion beyond 'smoke' -- the point of the "
-            f"phase is what survived the interruption, and smoke only re-checks RUNNING")
+            f"{path}: 'recover' requires an assertion beyond 'smoke' and 'running' -- the point of the "
+            f"phase is what survived the interruption, and those only re-check RUNNING")
+    if "running" in (assert_ or {}):
+        if assert_["running"] is not True:
+            raise ManifestError(f"{path}: 'assert.running' must be true, got {assert_['running']!r}; it covers "
+                                f"every application the TQL creates")
+        if expect_halt or (recover and not recover["expect_running"]):
+            raise ManifestError(f"{path}: 'assert.running' cannot be combined with 'expect_halt' or "
+                                f"'recover.expect_running: false', which leave an application stopped")
     _check_counted_specs(raw, assert_, path, recover, expect_halt)
     _check_stable_windows(assert_, path)
 
@@ -1731,15 +1884,13 @@ def load_manifest(path: Path) -> TestManifest:
 
     source_dir = _root(example) if example else path.parent
     spanner_emulator = _spanner_emulator(raw, requires, source_dir / tql, path)
-    # Every ddl/seed/upload name with its `local:` flag, gathered as each block is parsed.
-    file_refs: list = []
     ddl_files = _normalize_file_specs(raw.get("ddl"), "ddl", path, refs_out=file_refs)
     seed_files = _normalize_file_specs(raw.get("seed"), "seed", path, allow_when=True,
                                        refs_out=file_refs)
     file_refs += [(u["from"], u.get("local", False)) for u in op_uploads]
 
     # Parse action section: list of actions (stop_start_cycle, drop_recreate_app, service_outage,
-    # capture, alter_recompile) to run between seed and assertions, in order.
+    # capture, alter_recompile, run_script) to run between seed and assertions, in order.
     action_raw = raw.get("action", [])
     action_specs = []
     if action_raw:
@@ -1852,6 +2003,9 @@ def load_manifest(path: Path) -> TestManifest:
                     "seed": _normalize_action_seeds(action.get("seed"), f"action[{i}] seed", path,
                                                     refs_out=file_refs),
                 })
+            elif action_type == "run_script":
+                action_specs.append(_normalize_run_script(
+                    action, f"action[{i}] 'run_script'", path, source_dir, file_refs))
             elif action_type == "service_outage":
                 unknown = sorted(set(action) - _SERVICE_OUTAGE_KEYS)
                 if unknown:
@@ -1967,6 +2121,12 @@ def load_manifest(path: Path) -> TestManifest:
                 raise ManifestError(f"{path}: action[{i}] unknown type {action_type!r}")
     _check_capture_tokens(action_specs, modules, tokens, path)
     local_files = _check_local_files(file_refs, example, path)
+    _check_wait_routes(seed_files, recover, action_specs, requires, path)
+    for db, name, *_ in ((recover or {}).get("while_down") or {}).get("seed", []):
+        _check_route(db, f"'recover.while_down.seed' entry {name!r}", path, requires)
+        _test_dir_file(name, "recover.while_down.seed", path, path.parent if name in local_files else source_dir)
+    _check_tql_applications(source_dir / tql, path, running=bool((assert_ or {}).get("running")),
+                            restore_all=bool((recover or {}).get("restore_all")))
     if _monitor_recaptures:
         _reserved = _reserved_tokens(modules)
         for cap in _monitor_recaptures:
